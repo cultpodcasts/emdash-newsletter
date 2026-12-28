@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 
 export const REGISTRY = "https://npm.pkg.github.com";
-// Core first: the providers declare it as a peer dependency.
+// Core first: the transports declare it as a peer dependency.
 export const PACKAGE_DIRS = ["core", "ses", "postmark", "resend"];
 
 // Both flags are needed: an "@cultpodcasts:registry" line in any .npmrc beats a bare
@@ -12,7 +12,7 @@ const REGISTRY_ARGS = ["--registry", REGISTRY, `--@cultpodcasts:registry=${REGIS
 export const viewArgs = (name, version) => ["view", `${name}@${version}`, "version", ...REGISTRY_ARGS];
 export const publishArgs = (name) => ["publish", "--workspace", name, ...REGISTRY_ARGS];
 
-/** Prereleases are not supported: the providers' peer range would not accept a prerelease core. */
+/** Prereleases are not supported: the transports' peer range would not accept a prerelease core. */
 export const isReleaseVersion = (version) => /^\d+\.\d+\.\d+$/.test(version);
 
 /** "published" or "missing"; throws on anything else (auth, network). */

@@ -1,17 +1,17 @@
 # emdash-newsletter
 
-Newsletter plugin for [EmDash CMS](https://github.com/emdash-cms/emdash), with separate provider packages.
+Newsletter plugin for [EmDash CMS](https://github.com/emdash-cms/emdash), with separate transport packages.
 
-**Status: in development.** The core package stores subscribers and handles signup with email confirmation; see [its README](packages/core/README.md). The provider packages are still empty.
+**Status: in development.** The core package stores subscribers and handles signup with email confirmation; see [its README](packages/core/README.md). The transport packages are still empty.
 
 Data is kept through EmDash's plugin storage, so no particular database is assumed.
 
 | Package | Folder | Will hold |
 |---------|--------|-----------|
-| `@cultpodcasts/emdash-newsletter` | `packages/core` | Plugin: subscribers, signup, unsubscribe, sending, MCP tools, provider interface |
-| `@cultpodcasts/emdash-newsletter-ses` | `packages/ses` | Amazon SES provider |
-| `@cultpodcasts/emdash-newsletter-postmark` | `packages/postmark` | Postmark provider |
-| `@cultpodcasts/emdash-newsletter-resend` | `packages/resend` | Resend provider |
+| `@cultpodcasts/emdash-newsletter` | `packages/core` | Plugin: subscribers, signup, unsubscribe, sending, MCP tools, transport interface |
+| `@cultpodcasts/emdash-newsletter-ses` | `packages/ses` | Amazon SES transport |
+| `@cultpodcasts/emdash-newsletter-postmark` | `packages/postmark` | Postmark transport |
+| `@cultpodcasts/emdash-newsletter-resend` | `packages/resend` | Resend transport |
 
 ## Develop
 
@@ -32,7 +32,7 @@ Packages go to the GitHub Packages npm feed, not npmjs.com.
 
 Versions already on the feed are skipped. Each package is rebuilt from a clean `dist/` as it is packed.
 
-Versions must be plain `x.y.z`: prereleases are not supported, and a GitHub pre-release does not publish. The provider packages accept core `>=0.0.1 <0.1.0`; raise that range with each breaking core release.
+Versions must be plain `x.y.z`: prereleases are not supported, and a GitHub pre-release does not publish. The transport packages accept core `>=0.0.1 <0.1.0`; raise that range with each breaking core release.
 
 After the first publish, check that each package's visibility is public on GitHub.
 

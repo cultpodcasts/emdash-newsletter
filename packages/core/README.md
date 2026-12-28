@@ -2,20 +2,20 @@
 
 Newsletter plugin for [EmDash CMS](https://github.com/emdash-cms/emdash) 1.8. Subscriber addresses stay in your own database, encrypted, whichever database EmDash is using: the plugin reads and writes only through EmDash's plugin storage and settings.
 
-**Works now:** several newsletters, signup, confirmation by email, consent records, the provider interface.
-**Not yet:** unsubscribe links, real providers, sending newsletters, list management, export and erasure of one person, MCP tools. Do not invite real subscribers until unsubscribe links exist.
+**Works now:** several newsletters, signup, confirmation by email, consent records, the transport interface.
+**Not yet:** unsubscribe links, real transports, sending newsletters, list management, export and erasure of one person, MCP tools. Do not invite real subscribers until unsubscribe links exist.
 
 ## Set up
 
-No provider ships with this package, and the provider packages are not written yet. Signup answers "unavailable" until the site passes one in, from a module of its own:
+No transport ships with this package, and the transport packages are not written yet. Signup answers "unavailable" until the site passes one in, from a module of its own:
 
 ```ts
 // src/newsletter.ts
 import { createNewsletterPlugin, type NewsletterOptions } from "@cultpodcasts/emdash-newsletter";
-import { myProvider } from "./my-provider";
+import { myTransport } from "./my-transport";
 
 export const createPlugin = (options: NewsletterOptions) =>
-  createNewsletterPlugin(options, { providers: [myProvider] });
+  createNewsletterPlugin(options, { transports: [myTransport] });
 ```
 
 ```js
@@ -42,9 +42,9 @@ export default defineConfig({
 
 Then:
 
-1. Set `EMDASH_ENCRYPTION_KEY` as a secret of the site (`npx emdash secrets generate` makes one). Signup is refused without it. It encrypts addresses and provider keys, so keep a copy somewhere safe: without it they cannot be read.
+1. Set `EMDASH_ENCRYPTION_KEY` as a secret of the site (`npx emdash secrets generate` makes one). Signup is refused without it. It encrypts addresses and transport keys, so keep a copy somewhere safe: without it they cannot be read.
 2. Make sure the site URL is set. Confirmation links use it, never the request's host. EmDash reads it when the server starts, so restart after first-time setup.
-3. In the plugin's settings in the admin, choose the provider and enter the from address and the provider's keys.
+3. In the plugin's settings in the admin, choose the transport and enter the from address and the transport's keys.
 4. Set up the [scheduled purge](#scheduled-purge) and a [per-visitor limit](#limiting-abuse).
 
 ### Changing the key
@@ -120,17 +120,17 @@ Add a per-visitor control in front of `POST /_emdash/api/plugins/emdash-newslett
 - New, waiting and subscribed addresses get the same answer, so the form does not say who is subscribed. A subscribed address gets a "you are already subscribed" email instead of a link. A request inside the resend limits sends nothing and answers faster, which shows that the address was emailed recently.
 - Confirming takes a button press, so mail scanners that open links confirm nothing.
 - Tokens are random and work once. A resend carries the same link, so an earlier email still works; asking for more newsletters makes a new link.
-- A provider has 10 seconds to answer. A failed send counts towards the limits and can be retried after a minute. Until a send succeeds, further requests are answered with `SEND_FAILED`, not "check your email".
+- A transport has 10 seconds to answer. A failed send counts towards the limits and can be retried after a minute. Until a send succeeds, further requests are answered with `SEND_FAILED`, not "check your email".
 - When a request adds a newsletter, the new link replaces the old one before the email is sent. If that send fails, the earlier link no longer works; trying again sends the new one.
 
-## Writing a provider
+## Writing a transport
 
-Implement `EmailProvider`:
+Implement `EmailTransport`:
 
 ```ts
-import type { EmailProvider } from "@cultpodcasts/emdash-newsletter";
+import type { EmailTransport } from "@cultpodcasts/emdash-newsletter";
 
-export const myProvider: EmailProvider = {
+export const myTransport: EmailTransport = {
   id: "example",
   name: "Example Mail",
   allowedHosts: ["api.example.com"],
@@ -147,7 +147,7 @@ export const myProvider: EmailProvider = {
 };
 ```
 
-Turn off open and click tracking in the provider. `createFakeProvider()` from `@cultpodcasts/emdash-newsletter/testing` keeps messages in memory for tests.
+Turn off open and click tracking at the delivery service. `createFakeTransport()` from `@cultpodcasts/emdash-newsletter/testing` keeps messages in memory for tests.
 
 ## Stored data
 

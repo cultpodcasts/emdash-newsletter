@@ -8,7 +8,7 @@ import {
   type SettingField,
 } from "emdash";
 import { resolveOptions, type NewsletterOptions } from "./options.js";
-import type { EmailProvider } from "./provider.js";
+import type { EmailTransport } from "./transport.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
 import { confirm, errorName, PURGE_TASK, signup, type SignupConfig } from "./signup.js";
 import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
@@ -21,7 +21,7 @@ export const VERSION = "0.0.1";
 export interface DescriptorOptions extends NewsletterOptions {
   /**
    * Module exporting `createPlugin(options)`. Point this at a file in your site that passes your
-   * providers to `createNewsletterPlugin`; the default has none, so it cannot send.
+   * transports to `createNewsletterPlugin`; the default has none, so it cannot send.
    */
   entrypoint?: string;
 }
@@ -39,10 +39,10 @@ export function newsletter({ entrypoint, ...options }: DescriptorOptions = {}): 
 }
 
 export interface PluginDependencies {
-  providers?: EmailProvider[];
+  transports?: EmailTransport[];
   /** For tests. */
   now?: () => number;
-  /** How long to wait for a provider. Defaults to 10 seconds. */
+  /** How long to wait for a transport. Defaults to 10 seconds. */
   sendTimeoutMs?: number;
   /** How long one scheduled purge run works before leaving the rest to the next. Defaults to 20 seconds. */
   purgeBudgetMs?: number;
@@ -58,20 +58,20 @@ function formValues(input: unknown, name: string): string[] {
   return entries.filter((e) => e.name === name && typeof e.value === "string").map((e) => e.value as string);
 }
 
-function settingsSchema(providers: EmailProvider[]): Record<string, SettingField> {
+function settingsSchema(transports: EmailTransport[]): Record<string, SettingField> {
   const schema: Record<string, SettingField> = {};
-  if (providers.length) {
-    schema["provider"] = {
+  if (transports.length) {
+    schema["transport"] = {
       type: "select",
-      label: "Email provider",
-      options: providers.map(({ id, name }) => ({ value: id, label: name })),
+      label: "Email transport",
+      options: transports.map(({ id, name }) => ({ value: id, label: name })),
     };
   }
-  schema["fromAddress"] = { type: "email", label: "From address", description: "Must be verified with the provider." };
+  schema["fromAddress"] = { type: "email", label: "From address", description: "Must be verified with the email service." };
   schema["fromName"] = { type: "string", label: "From name" };
-  for (const provider of providers) {
-    for (const [key, field] of Object.entries(provider.settings ?? {})) {
-      schema[`${provider.id}_${key}`] = { ...field, label: `${provider.name}: ${field.label}` };
+  for (const transport of transports) {
+    for (const [key, field] of Object.entries(transport.settings ?? {})) {
+      schema[`${transport.id}_${key}`] = { ...field, label: `${transport.name}: ${field.label}` };
     }
   }
   return schema;
@@ -79,14 +79,14 @@ function settingsSchema(providers: EmailProvider[]): Record<string, SettingField
 
 export function createNewsletterPlugin(
   options: NewsletterOptions = {},
-  { providers = [], now = Date.now, sendTimeoutMs = 10_000, purgeBudgetMs = 20_000 }: PluginDependencies = {},
+  { transports = [], now = Date.now, sendTimeoutMs = 10_000, purgeBudgetMs = 20_000 }: PluginDependencies = {},
 ): ResolvedPlugin {
-  const ids = providers.map(({ id }) => id);
+  const ids = transports.map(({ id }) => id);
   if (ids.some((id) => !/^[a-z0-9-]+$/.test(id)) || new Set(ids).size !== ids.length) {
-    throw new Error("newsletter: provider ids must be unique, lower-case letters, digits and hyphens");
+    throw new Error("newsletter: transport ids must be unique, lower-case letters, digits and hyphens");
   }
-  const config: SignupConfig = { options: resolveOptions(options), providers, now, sendTimeoutMs, purgeBudgetMs };
-  const allowedHosts = [...new Set(providers.flatMap((provider) => provider.allowedHosts ?? []))];
+  const config: SignupConfig = { options: resolveOptions(options), transports, now, sendTimeoutMs, purgeBudgetMs };
+  const allowedHosts = [...new Set(transports.flatMap((transport) => transport.allowedHosts ?? []))];
 
   /** Plain HTML forms get sent back to the site's page, since plugin routes cannot return HTML. */
   const redirect = (result: string) =>
@@ -113,7 +113,7 @@ export function createNewsletterPlugin(
       subscribers: { indexes: SUBSCRIBER_INDEXES },
       counters: { indexes: COUNTER_INDEXES },
     },
-    admin: { settingsSchema: settingsSchema(providers) },
+    admin: { settingsSchema: settingsSchema(transports) },
     hooks: {
       cron: {
         // EmDash's default is 5 seconds. A run stops itself well before this.

@@ -1,7 +1,7 @@
 {
   "name": "@cultpodcasts/emdash-newsletter-resend",
   "version": "0.0.1",
-  "description": "Resend provider for the EmDash newsletter plugin",
+  "description": "Resend transport for the EmDash newsletter plugin",
   "license": "MIT",
   "type": "module",
   "exports": {

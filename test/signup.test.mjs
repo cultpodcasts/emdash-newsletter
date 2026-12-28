@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { createNewsletterPlugin, newsletter, PLUGIN_ID, VERSION } from "@cultpodcasts/emdash-newsletter";
 import { newsletterPages } from "@cultpodcasts/emdash-newsletter/astro";
 import { GET } from "@cultpodcasts/emdash-newsletter/page";
-import { createFakeProvider } from "@cultpodcasts/emdash-newsletter/testing";
+import { createFakeTransport } from "@cultpodcasts/emdash-newsletter/testing";
 import { PluginManager } from "emdash";
 import { runMigrations } from "emdash/db";
 import { createDialect } from "emdash/db/sqlite";
@@ -40,13 +40,13 @@ function restoreKeyAfter(t) {
 async function site({
   options,
   settings = { fromAddress: "news@example.com" },
-  providers,
+  transports,
   siteUrl = SITE,
   sendTimeoutMs,
   purgeBudgetMs,
   breakSettings = false,
 } = {}) {
-  const fake = createFakeProvider();
+  const fake = createFakeTransport();
   const clock = { now: Date.parse("2030-01-01T00:00:00Z") };
   const logs = [];
   const scheduled = [];
@@ -54,7 +54,7 @@ async function site({
   await runMigrations(db);
   const plugin = createNewsletterPlugin(
     { newsletters: TYPES, ...options },
-    { providers: providers ?? [fake], now: () => clock.now, sendTimeoutMs, purgeBudgetMs },
+    { transports: transports ?? [fake], now: () => clock.now, sendTimeoutMs, purgeBudgetMs },
   );
   const record = (level) => (message, data) => logs.push(`${level} ${message} ${JSON.stringify(data)}`);
   const cron = {
@@ -412,13 +412,13 @@ test("the scheduled purge works through every batch", async () => {
 });
 
 test("nothing is stored or sent while signup is not configured", async () => {
-  const two = [createFakeProvider(), createFakeProvider({ id: "other" })];
+  const two = [createFakeTransport(), createFakeTransport({ id: "other" })];
   for (const setup of [
     { settings: {} },
-    { providers: [] },
+    { transports: [] },
     { siteUrl: "" },
-    { providers: two },
-    { settings: { fromAddress: "news@example.com", provider: "gone" } },
+    { transports: two },
+    { settings: { fromAddress: "news@example.com", transport: "gone" } },
   ]) {
     const s = await site(setup);
     assert.equal((await s.signup({ email: EMAIL })).error.code, "UNAVAILABLE", JSON.stringify(setup));
@@ -426,22 +426,22 @@ test("nothing is stored or sent while signup is not configured", async () => {
   }
 });
 
-test("the admin chooses the provider, which gets its own settings with secrets decrypted", async () => {
-  const first = createFakeProvider();
-  const second = createFakeProvider({
+test("the admin chooses the transport, which gets its own settings with secrets decrypted", async () => {
+  const first = createFakeTransport();
+  const second = createFakeTransport({
     id: "second",
     name: "Second",
     allowedHosts: ["api.example.com"],
     settings: { key: { type: "secret", label: "Key" } },
   });
   const s = await site({
-    providers: [first, second],
-    settings: { fromAddress: "news@example.com", fromName: "News", provider: "second", second_key: "made-up-value" },
+    transports: [first, second],
+    settings: { fromAddress: "news@example.com", fromName: "News", transport: "second", second_key: "made-up-value" },
   });
   assert.deepEqual(s.plugin.capabilities, ["network:request"]);
   assert.deepEqual(s.plugin.allowedHosts, ["api.example.com"]);
   assert.equal(s.plugin.admin.settingsSchema.second_key.type, "secret");
-  assert.deepEqual(s.plugin.admin.settingsSchema.provider.options.map((o) => o.value), ["fake", "second"]);
+  assert.deepEqual(s.plugin.admin.settingsSchema.transport.options.map((o) => o.value), ["fake", "second"]);
   await s.signup({ email: EMAIL });
   assert.equal(first.sent.length, 0);
   assert.deepEqual(second.sent[0].settings, { key: "made-up-value" });
@@ -451,14 +451,14 @@ test("the admin chooses the provider, which gets its own settings with secrets d
 test("failed sends count towards the limits, keep the link, and can be retried after a minute", async () => {
   let failing = true;
   const messages = [];
-  const provider = createFakeProvider({
+  const transport = createFakeTransport({
     async send(message) {
       messages.push(message);
       if (failing) throw new Error("rejected");
       return {};
     },
   });
-  const s = await site({ providers: [provider] });
+  const s = await site({ transports: [transport] });
   const failed = await s.signup({ email: EMAIL });
   assert.equal(failed.error.code, "SEND_FAILED");
   assert.equal(failed.status, 502);
@@ -481,27 +481,27 @@ test("failed sends count towards the limits, keep the link, and can be retried a
   assert.equal(await s.confirm(tokens[0]), CONFIRMED, "the message may have arrived, so its link works");
 });
 
-test("a provider that does not answer is given up on", async () => {
+test("a transport that does not answer is given up on", async () => {
   let signal;
-  const provider = createFakeProvider({
+  const transport = createFakeTransport({
     send: (_message, context) => {
       signal = context.signal;
       return new Promise(() => {});
     },
   });
-  const s = await site({ providers: [provider], sendTimeoutMs: 20 });
+  const s = await site({ transports: [transport], sendTimeoutMs: 20 });
   assert.equal((await s.signup({ email: EMAIL })).error.code, "SEND_FAILED");
   assert.ok(signal.aborted);
   assert.equal((await s.all())[0].sendFailed, true);
 });
 
-test("logs carry no address or link from a provider error", async () => {
-  const provider = createFakeProvider({
+test("logs carry no address or link from a transport error", async () => {
+  const transport = createFakeTransport({
     async send(message) {
       throw new Error(`bounced ${message.to.toUpperCase()} ${encodeURIComponent(message.to)} ${message.text}`);
     },
   });
-  const s = await site({ providers: [provider] });
+  const s = await site({ transports: [transport] });
   await s.signup({ email: EMAIL });
   assert.ok(s.logs.some((line) => line.includes("newsletter email failed")));
   assert.doesNotMatch(s.logs.join("\n"), /reader|token=/i);
@@ -562,7 +562,7 @@ test("the descriptor, plugin and Astro integration agree", () => {
   assert.throws(() => newsletter({ pagePath: "//evil.example" }), /pagePath/);
   assert.throws(() => newsletter({ privacyUrl: "javascript:alert(1)" }), /privacyUrl/);
   assert.throws(() => newsletter({ confirmHours: 169 }), /168/);
-  assert.throws(() => createNewsletterPlugin({}, { providers: [createFakeProvider(), createFakeProvider()] }), /unique/);
+  assert.throws(() => createNewsletterPlugin({}, { transports: [createFakeTransport(), createFakeTransport()] }), /unique/);
   const routes = [];
   newsletterPages().hooks["astro:config:setup"]({ injectRoute: (route) => routes.push(route) });
   assert.deepEqual(routes, [{ pattern: "/newsletter", entrypoint: "@cultpodcasts/emdash-newsletter/page", prerender: false }]);

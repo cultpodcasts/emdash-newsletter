@@ -2,7 +2,7 @@ import { PluginRouteError, type PluginContext, type RouteContext } from "emdash"
 import { createToken, sha256, TOKEN_PATTERN } from "./crypto.js";
 import { alreadySubscribedMessage, confirmationMessage, type MessageBody } from "./messages.js";
 import type { ResolvedOptions } from "./options.js";
-import type { EmailProvider } from "./provider.js";
+import type { EmailTransport } from "./transport.js";
 import { hit, type Counters } from "./rate-limit.js";
 import {
   DAY_MS,
@@ -20,7 +20,7 @@ import { openVaults, type Vault } from "./vault.js";
 
 export interface SignupConfig {
   options: ResolvedOptions;
-  providers: EmailProvider[];
+  transports: EmailTransport[];
   now: () => number;
   sendTimeoutMs: number;
   purgeBudgetMs: number;
@@ -64,53 +64,53 @@ function requestedNewsletters(value: unknown, { newsletters }: ResolvedOptions):
 const unavailable = () => new PluginRouteError("UNAVAILABLE", "Signup is not available", 503);
 const sendFailed = () => new PluginRouteError("SEND_FAILED", "The email could not be sent, try again later", 502);
 
-/** An error's kind only: messages from providers can carry addresses and links. */
+/** An error's kind only: messages from transports can carry addresses and links. */
 export const errorName = (error: unknown) => (error instanceof Error ? error.name : "unknown");
 
-/** The keys, provider and sender, or an error. Nothing is stored while any is missing. */
+/** The keys, transport and sender, or an error. Nothing is stored while any is missing. */
 async function createMailer(ctx: RouteContext, config: SignupConfig) {
-  const { providers } = config;
+  const { transports } = config;
   let vaults: Vault[] = [];
   try {
     vaults = await openVaults();
   } catch (error) {
     ctx.log.error("EMDASH_ENCRYPTION_KEY is invalid", { error: errorName(error) });
   }
-  const chosen = await ctx.settings.get<string>("provider");
-  const provider = chosen ? providers.find(({ id }) => id === chosen) : providers.length === 1 ? providers[0] : undefined;
+  const chosen = await ctx.settings.get<string>("transport");
+  const transport = chosen ? transports.find(({ id }) => id === chosen) : transports.length === 1 ? transports[0] : undefined;
   const fromAddress = await ctx.settings.get<string>("fromAddress");
   const fromName = await ctx.settings.get<string>("fromName");
   // Links must use the configured address, never the request's Host header.
-  if (!vaults.length || !provider || !fromAddress || !/^https?:\/\//.test(ctx.site.url)) {
+  if (!vaults.length || !transport || !fromAddress || !/^https?:\/\//.test(ctx.site.url)) {
     const missing = [
       !vaults.length && "EMDASH_ENCRYPTION_KEY",
       !/^https?:\/\//.test(ctx.site.url) && "site URL",
-      !provider && "email provider",
+      !transport && "email transport",
       !fromAddress && "from address",
     ].filter(Boolean);
     ctx.log.error(`signup unavailable, missing: ${missing.join(", ")}`);
     throw unavailable();
   }
   const settings: Record<string, unknown> = {};
-  for (const key of Object.keys(provider.settings ?? {})) {
-    settings[key] = await ctx.settings.get(`${provider.id}_${key}`);
+  for (const key of Object.keys(transport.settings ?? {})) {
+    settings[key] = await ctx.settings.get(`${transport.id}_${key}`);
   }
   const send = async (to: string, message: MessageBody) => {
     const abort = new AbortController();
     const fetch = async (url: string, init?: RequestInit) => {
-      if (!ctx.http) throw new Error(`${provider.id}: list its hosts in allowedHosts`);
+      if (!ctx.http) throw new Error(`${transport.id}: list its hosts in allowedHosts`);
       return ctx.http.fetch(url, { signal: abort.signal, ...init });
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         abort.abort();
-        reject(Object.assign(new Error("the provider did not answer in time"), { name: "TimeoutError" }));
+        reject(Object.assign(new Error("the transport did not answer in time"), { name: "TimeoutError" }));
       }, config.sendTimeoutMs);
     });
     const from = { email: fromAddress, ...(fromName ? { name: fromName } : {}) };
     try {
-      await Promise.race([provider.send({ from, to, ...message }, { settings, fetch, signal: abort.signal }), timeout]);
+      await Promise.race([transport.send({ from, to, ...message }, { settings, fetch, signal: abort.signal }), timeout]);
     } finally {
       clearTimeout(timer);
     }
