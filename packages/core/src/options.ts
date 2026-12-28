@@ -1,0 +1,79 @@
+export interface NewsletterType {
+  /** Lower-case letters, digits and hyphens. Saved on subscribers, so never change it. */
+  id: string;
+  /** Shown to subscribers in emails. */
+  name: string;
+}
+
+export interface ConsentWording {
+  /** Saved with each consent. Change it whenever `text` changes. */
+  version: string;
+  /** What the subscriber agrees to, shown in the confirmation email. */
+  text: string;
+}
+
+/** Plain JSON only: EmDash serialises these into the site's build. Never put keys here. */
+export interface NewsletterOptions {
+  /** Newsletters people can sign up to. */
+  newsletters?: NewsletterType[];
+  consent?: ConsentWording;
+  /** Your privacy notice, as an absolute URL or a site path. Linked from emails. */
+  privacyUrl?: string;
+  /** Site path of the confirmation and result page. */
+  pagePath?: string;
+  /** How long a confirmation link works, up to 168. It never outlives the 7-day deletion. */
+  confirmHours?: number;
+  /** Shortest gap between two emails to one address. */
+  resendMinutes?: number;
+  /** Most emails to one address in 24 hours. */
+  emailsPerAddressPerDay?: number;
+  /** Signups accepted from everyone together in an hour. */
+  signupsPerHour?: number;
+}
+
+export type ResolvedOptions = Required<NewsletterOptions>;
+
+export const WEEKLY_ROUND_UP: NewsletterType = { id: "weekly", name: "Weekly round-up" };
+
+export const DEFAULT_CONSENT: ConsentWording = {
+  version: "1",
+  text: "I want to receive the newsletters named in this email, sent to this address. I can unsubscribe at any time.",
+};
+
+export function resolveOptions(options: NewsletterOptions = {}): ResolvedOptions {
+  // An explicit undefined, such as from an unset environment variable, keeps the default.
+  const given = Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
+  const resolved: ResolvedOptions = {
+    newsletters: [WEEKLY_ROUND_UP],
+    consent: DEFAULT_CONSENT,
+    privacyUrl: "",
+    pagePath: "/newsletter",
+    confirmHours: 48,
+    resendMinutes: 10,
+    emailsPerAddressPerDay: 3,
+    signupsPerHour: 100,
+    ...given,
+  };
+  const { newsletters, consent, pagePath, privacyUrl } = resolved;
+  if (newsletters.length === 0) throw new Error("newsletter: list at least one newsletter");
+  for (const { id, name } of newsletters) {
+    if (!/^[a-z0-9-]{1,32}$/.test(id) || !name) throw new Error(`newsletter: invalid newsletter "${id}"`);
+  }
+  if (new Set(newsletters.map(({ id }) => id)).size !== newsletters.length) {
+    throw new Error("newsletter: newsletter ids must be unique");
+  }
+  if (!consent.version || !consent.text) throw new Error("newsletter: consent needs a version and a text");
+  if (!/^(\/[A-Za-z0-9_-]+)+\/?$/.test(pagePath)) {
+    throw new Error(`newsletter: pagePath must be a plain site path, got "${pagePath}"`);
+  }
+  if (privacyUrl && !/^(https?:\/\/|\/(?!\/))\S+$/.test(privacyUrl)) {
+    throw new Error("newsletter: privacyUrl must be an http(s) URL or a site path");
+  }
+  for (const key of ["confirmHours", "resendMinutes", "emailsPerAddressPerDay", "signupsPerHour"] as const) {
+    if (!Number.isSafeInteger(resolved[key]) || resolved[key] < 1) {
+      throw new Error(`newsletter: ${key} must be a whole number of at least 1`);
+    }
+  }
+  if (resolved.confirmHours > 168) throw new Error("newsletter: confirmHours cannot be more than 168 (7 days)");
+  return resolved;
+}

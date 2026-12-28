@@ -1,0 +1,122 @@
+import type { PluginContext, StorageCollection } from "emdash";
+type WhereClause = NonNullable<NonNullable<Parameters<SubscriberStore["query"]>[0]>["where"]>;
+import type { Sealed } from "./vault.js";
+
+/** Which way a signup arrived. */
+export type SignupSource = "form" | "json";
+
+/** A request for one newsletter that has not been confirmed yet. */
+export interface ConsentRequest {
+  /** When the latest email asking to confirm it was sent. */
+  requestedAt: string;
+  /** Version of the consent wording shown in that email. */
+  textVersion: string;
+  source: SignupSource;
+}
+
+/** Proof that the person agreed to one newsletter. */
+export interface Consent extends ConsentRequest {
+  confirmedAt: string;
+}
+
+/**
+ * One document per address, stored under a keyed hash of the address, so one compare-and-set
+ * changes everything about a subscriber and no address can be stored twice.
+ */
+export interface Subscriber {
+  /** The address, encrypted with the document id as context. */
+  email: Sealed;
+  keyId: string;
+  /** "active" once any subscription is confirmed. */
+  status: "pending" | "active";
+  createdAt: string;
+  updatedAt: string;
+  /** Confirmed subscriptions by newsletter id. */
+  subscriptions: Record<string, Consent>;
+  /** What the outstanding token confirms, by newsletter id. */
+  pending: Record<string, ConsentRequest>;
+  /** When the oldest unconfirmed request was made; it is deleted within 7 days of this. */
+  pendingSince: number | null;
+  /** SHA-256 of the outstanding confirmation token. */
+  tokenHash: string | null;
+  /** The token encrypted, so that a resend carries the same link as the earlier email. */
+  token: Sealed | null;
+  tokenExpiresAt: number | null;
+  /** When emails were sent, or tried, in the last 24 hours, for the resend limits. */
+  emailTimes: number[];
+  /** Newsletters named by signups emailed within the current resend gap. */
+  asked: string[];
+  sendFailed: boolean;
+}
+
+export const SUBSCRIBER_INDEXES = ["status", "createdAt", "tokenHash", "tokenExpiresAt", "pendingSince"];
+
+/**
+ * The record store underneath a future subscriber provider: all the plugin needs from wherever subscriber
+ * records are kept. A null revision in `compareAndSet` means insert if absent.
+ */
+export type SubscriberStore = Pick<
+  StorageCollection<Subscriber>,
+  "getVersioned" | "compareAndSet" | "compareAndDelete" | "query"
+>;
+
+/** The store for this site: the plugin's own EmDash storage. */
+export const storeFor = (ctx: PluginContext): SubscriberStore => ctx.storage["subscribers"] as StorageCollection<Subscriber>;
+
+export const HOUR_MS = 60 * 60 * 1000;
+export const DAY_MS = 24 * HOUR_MS;
+
+/** How often the scheduled purge runs. */
+export const PURGE_EVERY_MS = HOUR_MS / 4;
+/**
+ * An unconfirmed request is due for deletion this long after it was made: 7 days, less an hour, which
+ * is several purge runs.
+ */
+export const MAX_PENDING_MS = 7 * DAY_MS - HOUR_MS;
+
+export const NO_PENDING = { pending: {}, pendingSince: null, tokenHash: null, token: null, tokenExpiresAt: null };
+
+/**
+ * Deletes signups that were never confirmed, and drops unconfirmed requests from subscribers.
+ * Needs no key. A run stops cleanly once `budgetMs` has passed, and the next one carries on. Signups
+ * past the age limit go first. `maxBatches` further bounds the work done as part of a request.
+ */
+export async function purgeExpiredSignups(
+  subscribers: SubscriberStore,
+  now: number,
+  { budgetMs, maxBatches = Infinity }: { budgetMs: number; maxBatches?: number },
+): Promise<void> {
+  const deadline = Date.now() + budgetMs;
+  const tooOld = { lte: now - MAX_PENDING_MS };
+  const expired = { lte: now };
+  const clauses: WhereClause[] = [{ pendingSince: tooOld }, { tokenExpiresAt: expired }];
+  for (const where of clauses) {
+    let cursor: string | undefined;
+    for (let batch = 0; batch < maxBatches; batch++) {
+      const page = await subscribers.query({ where, limit: 100, ...(cursor ? { cursor } : {}) });
+      for (const { id } of page.items) {
+        await purgeOne(subscribers, id, now);
+        // Checked after the work, so that every run makes progress.
+        if (Date.now() >= deadline) break;
+      }
+      if (Date.now() >= deadline) break;
+      cursor = page.hasMore ? page.cursor : undefined;
+      if (!cursor) break;
+    }
+  }
+}
+
+async function purgeOne(subscribers: SubscriberStore, id: string, now: number): Promise<void> {
+  const current = await subscribers.getVersioned(id);
+  if (!current) return;
+  const record = current.value;
+  const tooOld = record.pendingSince !== null && record.pendingSince <= now - MAX_PENDING_MS;
+  const expired = record.tokenExpiresAt !== null && record.tokenExpiresAt <= now;
+  if (!tooOld && !expired) return;
+  if (record.status === "active") {
+    await subscribers.compareAndSet(id, current.revision, { ...record, ...NO_PENDING });
+  } else if (tooOld || !record.emailTimes.some((time) => time > now - DAY_MS)) {
+    // An expired signup is otherwise kept while its emails still count towards the daily limit.
+    await subscribers.compareAndDelete(id, current.revision);
+  }
+}

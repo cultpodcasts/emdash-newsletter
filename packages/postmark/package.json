@@ -1,7 +1,7 @@
 {
   "name": "@cultpodcasts/emdash-newsletter-postmark",
   "version": "0.0.1",
-  "description": "Postmark email transport for the EmDash newsletter plugin (scaffold, no features yet)",
+  "description": "Postmark email transport for the EmDash newsletter plugin (placeholder, not implemented yet)",
   "license": "MIT",
   "type": "module",
   "exports": {

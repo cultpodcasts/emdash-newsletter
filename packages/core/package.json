@@ -1,13 +1,25 @@
 {
   "name": "@cultpodcasts/emdash-newsletter",
   "version": "0.0.1",
-  "description": "Core newsletter plugin for EmDash CMS (scaffold, no features yet)",
+  "description": "Newsletter signup plugin for EmDash CMS, with email confirmation and consent records (in development)",
   "license": "MIT",
   "type": "module",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./astro": {
+      "types": "./dist/astro.d.ts",
+      "default": "./dist/astro.js"
+    },
+    "./page": {
+      "types": "./dist/page.d.ts",
+      "default": "./dist/page.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "default": "./dist/testing.js"
     }
   },
   "files": [
@@ -29,5 +41,12 @@
   "publishConfig": {
     "registry": "https://npm.pkg.github.com",
     "@cultpodcasts:registry": "https://npm.pkg.github.com"
+  },
+  "peerDependencies": {
+    "emdash": ">=1.8.0 <2"
+  },
+  "devDependencies": {
+    "emdash": "1.8.0",
+    "kysely": "^0.29.10"
   }
 }
