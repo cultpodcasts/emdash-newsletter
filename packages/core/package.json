@@ -27,6 +27,7 @@
     "directory": "packages/core"
   },
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com"
+    "registry": "https://npm.pkg.github.com",
+    "@cultpodcasts:registry": "https://npm.pkg.github.com"
   }
 }

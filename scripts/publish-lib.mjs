@@ -30,14 +30,15 @@ export function readManifests() {
 
 /**
  * `view` runs npm and returns its { status, stdout, stderr }; `publish` runs npm and throws on failure.
- * Every version is checked before anything is published.
+ * Every version is checked first, then `build` runs, before anything is published.
  */
-export function publishAll({ manifests, view, publish, log = console.log }) {
+export function publishAll({ manifests, build, view, publish, log = console.log }) {
   for (const { name, version } of manifests) {
     if (!isReleaseVersion(version)) {
       throw new Error(`${name}@${version}: only x.y.z versions can be published (no prereleases)`);
     }
   }
+  build();
   for (const { name, version } of manifests) {
     if (classifyView(view(viewArgs(name, version))) === "published") {
       log(`skip ${name}@${version}: already published`);

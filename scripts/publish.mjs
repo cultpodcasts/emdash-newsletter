@@ -11,6 +11,8 @@ const cwd = fileURLToPath(new URL("..", import.meta.url));
 
 publishAll({
   manifests: readManifests(),
+  // Built here because "ignore-scripts=true" in npm config skips the prepack scripts.
+  build: () => execFileSync(process.execPath, ["scripts/build.mjs"], { cwd, stdio: "inherit" }),
   view: (args) => spawnSync(process.execPath, [npm, ...args], { cwd, encoding: "utf8" }),
   publish: (args) => execFileSync(process.execPath, [npm, ...args], { cwd, stdio: "inherit" }),
 });

@@ -20,6 +20,8 @@ for (const dir of PACKAGE_DIRS) {
   test(`${dir}: publishes to GitHub Packages only, under @cultpodcasts`, () => {
     assert.match(manifest.name, /^@cultpodcasts\//);
     assert.equal(manifest.publishConfig.registry, REGISTRY);
+    // Without this, an .npmrc scope mapping redirects a direct "npm publish".
+    assert.equal(manifest.publishConfig["@cultpodcasts:registry"], REGISTRY);
     assert.equal(manifest.repository.directory, `packages/${dir}`);
   });
 
@@ -58,6 +60,7 @@ const fakeNpm = (published) => {
         ? { status: 0, stdout: "0.0.1\n", stderr: "" }
         : { status: 1, stdout: "", stderr: "npm error code E404" };
     },
+    build: () => calls.push("build"),
     publish: (args) => calls.push(args),
     log: () => {},
   };
@@ -72,6 +75,7 @@ test("publishAll skips published versions and pins the registry on every npm cal
   const npm = fakeNpm(["@cultpodcasts/a@0.0.1"]);
   publishAll({ manifests, ...npm });
   assert.deepEqual(npm.calls, [
+    "build",
     ["view", "@cultpodcasts/a@0.0.1", "version", ...registryArgs],
     ["view", "@cultpodcasts/b@0.0.2", "version", ...registryArgs],
     ["publish", "--workspace", "@cultpodcasts/b", ...registryArgs],

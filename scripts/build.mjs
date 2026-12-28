@@ -1,6 +1,8 @@
 // Clean build: "node scripts/build.mjs [package dir ...]", all packages by default.
 // dist/ is deleted first, so outputs of removed sources are never packed. Each package's
-// prepack script runs this, so "npm pack" and "npm publish" cannot ship a missing or stale dist/.
+// prepack script runs this for "npm pack" and "npm publish", but npm skips prepack under
+// "ignore-scripts=true", so "npm run publish:github" also runs it itself. A direct
+// "npm publish" with ignore-scripts set is not covered.
 import { execFileSync } from "node:child_process";
 import { rmSync } from "node:fs";
 import { createRequire } from "node:module";
