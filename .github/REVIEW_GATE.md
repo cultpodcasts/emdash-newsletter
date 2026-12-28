@@ -65,6 +65,8 @@ After a start, the gate is red until a later completion. It then stays red until
 
 Pushes, label changes and PR comments run the workflow at once. A PR review, a thread reply and resolving a thread do not. They are picked up by the scheduled sweep (every 15 minutes, sometimes later) or by the next push, label change or PR comment.
 
+GitHub disables scheduled workflows in public repositories after 60 days without repository activity; if that happens, the repository owner re-enables the workflow under Actions.
+
 The workflow and script always run from the default branch, so a PR that edits the gate does not change its own result.
 
 ## Testing the scripts
@@ -82,4 +84,4 @@ The `Workflow scripts tests` check runs the same command on every pull request t
 Agents must not do these.
 
 - **Actions event policy.** GitHub blocks `pull_request_target` by default in public repositories. The repository owner creates a policy for `.github/workflows/review-gate.yml` that allows `pull_request_target`, `issue_comment` and `schedule`.
-- **Required check.** The gate only reports until the repository owner makes `review-gate` a required status check, with its source pinned to **GitHub Actions**. Do that after a successful run. The CI checks to require with it are `test` and `Workflow scripts tests`. A pull request opened before these workflows reached `main` needs a new push or branch update before it reports them.
+- **Required check.** The gate only reports until the repository owner makes `review-gate` a required status check, with its source pinned to **GitHub Actions**. Do that after a successful run. The CI checks to require with it are `test` and `Workflow scripts tests`. A pull request opened before these workflows reached `main` needs a new push or branch update before it reports `Workflow scripts tests`.
