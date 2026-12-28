@@ -1,4 +1,4 @@
-/** Web Crypto only, so this runs on Workers and Node. For confirmation tokens; see vault.ts for addresses. */
+/** Web Crypto only, no Node APIs; so far run only on Node. For confirmation tokens; see vault.ts for addresses. */
 
 export async function sha256(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));

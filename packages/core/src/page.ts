@@ -2,10 +2,10 @@ import { TOKEN_PATTERN } from "./crypto.js";
 import { PLUGIN_ID } from "./plugin.js";
 
 const MESSAGES: Record<string, [title: string, text: string]> = {
-  "check-email": ["Check your email", "We have sent you an email. Follow the link in it to finish."],
+  "check-email": ["Check your email", "If there is a signup to confirm, we have emailed you a link. If none arrives, you may already be subscribed or have been emailed recently."],
   confirmed: ["Subscription confirmed", "You are subscribed."],
   "invalid-link": ["Link not valid", "This link has expired or has already been used. If you have already pressed Confirm, you are subscribed. Otherwise sign up again."],
-  "invalid-signup": ["Signup not accepted", "Check the email address and try again."],
+  "invalid-signup": ["Signup not accepted", "Check the email address and the newsletters chosen, then try again."],
   "rate-limited": ["Too many signups", "Please try again later."],
   unavailable: ["Signup unavailable", "Please try again later."],
 };

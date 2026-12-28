@@ -1,3 +1,5 @@
 # @cultpodcasts/emdash-newsletter-postmark
 
-Postmark transport for the EmDash newsletter plugin. Scaffold only: it has no features yet.
+Postmark email transport for the EmDash newsletter plugin.
+
+**Placeholder: it cannot send anything yet.** See the [repository README](https://github.com/cultpodcasts/emdash-newsletter#readme).

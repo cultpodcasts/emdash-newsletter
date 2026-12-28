@@ -67,7 +67,7 @@ function settingsSchema(transports: EmailTransport[]): Record<string, SettingFie
       options: transports.map(({ id, name }) => ({ value: id, label: name })),
     };
   }
-  schema["fromAddress"] = { type: "email", label: "From address", description: "Must be verified with the email service." };
+  schema["fromAddress"] = { type: "email", label: "From address", description: "An address your email service lets you send from." };
   schema["fromName"] = { type: "string", label: "From name" };
   for (const transport of transports) {
     for (const [key, field] of Object.entries(transport.settings ?? {})) {

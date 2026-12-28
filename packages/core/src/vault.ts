@@ -1,5 +1,5 @@
 /**
- * Keeps addresses unreadable in the database and its backups. Two keys are derived from
+ * Keeps addresses unreadable, without the key, in the database and its backups. Two keys are derived from
  * `EMDASH_ENCRYPTION_KEY`, which lives in the site's secrets and never in the database: one
  * encrypts, the other turns an address into its document id.
  */

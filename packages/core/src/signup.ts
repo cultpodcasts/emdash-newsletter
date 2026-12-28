@@ -157,7 +157,7 @@ async function findRecord(subscribers: SubscriberStore, vaults: Vault[], email: 
 /**
  * Records a signup and emails the address. New, waiting and subscribed addresses get the same
  * answer, so the form does not say who is subscribed. Within the resend limits nothing changes
- * and nothing is sent, and the answer is an error if the last attempt to send failed. Both depend
+ * and nothing is sent (except that another newsletter may be asked for within the gap), and the answer is an error if the last attempt to send failed. Both depend
  * only on earlier signups, not on the subscription.
  */
 export async function signup(ctx: RouteContext, config: SignupConfig, request: SignupRequest): Promise<void> {

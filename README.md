@@ -1,21 +1,322 @@
 # emdash-newsletter
 
-Newsletter plugin for [EmDash CMS](https://github.com/emdash-cms/emdash), with separate transport packages.
+A newsletter signup plugin for [EmDash CMS](https://github.com/emdash-cms/emdash). It takes signups, confirms them by email (double opt-in), records consent and keeps addresses encrypted in your site's own database.
 
-**Status: in development.** The core package stores subscribers and handles signup with email confirmation; see [its README](packages/core/README.md). The transport packages are still empty.
+## Status: in development
 
-Data is kept through EmDash's plugin storage, so no particular database is assumed.
+**It does not send newsletters yet, and you should not invite real subscribers with it: there is no way to unsubscribe.** Nothing has been released to the package feed.
 
-| Package | Folder | Will hold |
-|---------|--------|-----------|
-| `@cultpodcasts/emdash-newsletter` | `packages/core` | Plugin: subscribers, signup, unsubscribe, sending, MCP tools, transport interface |
-| `@cultpodcasts/emdash-newsletter-ses` | `packages/ses` | Amazon SES transport |
-| `@cultpodcasts/emdash-newsletter-postmark` | `packages/postmark` | Postmark transport |
-| `@cultpodcasts/emdash-newsletter-resend` | `packages/resend` | Resend transport |
+| Works now | Not built yet |
+|-----------|---------------|
+| Several newsletters | Unsubscribe links |
+| Signup by HTML form or JSON | Writing and sending newsletters |
+| Confirmation by email, consent records | Subscriber list in the admin |
+| Deletion of unconfirmed signups | Export and erasure of one person |
+| Interface for email transports, and a fake one for tests | Amazon SES, Postmark and Resend transports |
+| | MCP tools |
 
-## Develop
+Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not been tried](#what-has-not-been-tried).
 
-Needs Node 22.23.5 or later.
+## Two providers
+
+- **Subscriber provider**: who holds the list. Today there is one, built in: EmDash's plugin storage, in whatever database your site uses. You cannot plug in another; an optional external one is only planned.
+- **Email transport**: who sends the email. You pass one or more into the plugin and choose in the admin.
+
+| Email transport | State |
+|-----------------|-------|
+| Amazon SES (`packages/ses`) | Empty placeholder package |
+| Postmark (`packages/postmark`) | Empty placeholder package |
+| Resend (`packages/resend`) | Empty placeholder package |
+| Your own | Works: [write one](#writing-an-email-transport) |
+
+**So to send real email today you have to write the transport yourself.**
+
+## Install
+
+Needs Node 22.23.5 or later and an EmDash site on EmDash 1.8.0 or a later 1.x (only 1.8.0 has been tried).
+
+**Nothing has been published yet, so the registry steps below cannot work today.** Until a release, build from a clone and install the tarball:
+
+```sh
+# in a clone of this repo
+npm ci
+npm run build
+npm pack --workspace @cultpodcasts/emdash-newsletter
+
+# in your site, with the path to the file just made
+npm install ../emdash-newsletter/cultpodcasts-emdash-newsletter-0.0.1.tgz
+```
+
+After a release, packages will come from the GitHub Packages npm feed, not npmjs.com. That feed needs a token even for public packages. In your site's `.npmrc`:
+
+```ini
+@cultpodcasts:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
+```
+
+Set `NODE_AUTH_TOKEN` to a personal access token (classic) with `read:packages`, then `npm install @cultpodcasts/emdash-newsletter`. In GitHub Actions, give the job `packages: read` and pass `GITHUB_TOKEN`. Never commit a token.
+
+## Set up
+
+This starts from a working EmDash site.
+
+### 1. Make an email transport
+
+No transport ships with the plugin. To try it out, use one that prints each email to the server's log:
+
+```ts
+// src/console-transport.ts
+import type { EmailTransport } from "@cultpodcasts/emdash-newsletter";
+
+// For trying the plugin out: prints the email instead of sending it.
+// The printed link confirms the signup, so never use this on a real site.
+export const consoleTransport: EmailTransport = {
+  id: "console",
+  name: "Console (sends nothing)",
+  async send(message) {
+    console.log(`To: ${message.to}\nSubject: ${message.subject}\n\n${message.text}`);
+    return {};
+  },
+};
+```
+
+### 2. Pass it to the plugin
+
+EmDash loads plugins from a module, so transports are passed in from a file in your site:
+
+```ts
+// src/newsletter.ts
+import { createNewsletterPlugin, type NewsletterOptions } from "@cultpodcasts/emdash-newsletter";
+import { consoleTransport } from "./console-transport";
+
+export const createPlugin = (options: NewsletterOptions) =>
+  createNewsletterPlugin(options, { transports: [consoleTransport] });
+```
+
+### 3. Register the plugin
+
+Add to your existing `astro.config.mjs`. Keep your adapter, database and storage as they are.
+
+```js
+import { fileURLToPath } from "node:url";
+import { newsletter } from "@cultpodcasts/emdash-newsletter";
+
+export default defineConfig({
+  // ...
+  integrations: [
+    // ...
+    emdash({
+      // ...
+      siteUrl: "http://localhost:4321", // your site's real address in production
+      plugins: [
+        newsletter({
+          entrypoint: fileURLToPath(new URL("./src/newsletter.ts", import.meta.url)),
+          privacyUrl: "/privacy", // your own page
+        }),
+      ],
+    }),
+  ],
+});
+```
+
+`siteUrl` is used for the links in emails, never the request's host. EmDash can also take it from the `EMDASH_SITE_URL` environment variable or its own site settings. It is read when the server starts, so restart after setting it in the admin.
+
+### 4. Add the confirmation page
+
+The emailed link opens `/newsletter`:
+
+```ts
+// src/pages/newsletter.ts
+export { GET } from "@cultpodcasts/emdash-newsletter/page";
+export const prerender = false;
+```
+
+The package also has an Astro integration, `newsletterPages()` from `@cultpodcasts/emdash-newsletter/astro`, that adds this page for you. **Use the file above instead for now:** with the integration, `astro build` failed with `Invalid URL` (seen with Astro 7.5.3 and `@astrojs/node`).
+
+### 5. Set the encryption key
+
+```sh
+npx emdash secrets generate
+```
+
+Put the result in `EMDASH_ENCRYPTION_KEY`, as a secret of the site: an environment variable on Node, `wrangler secret put EMDASH_ENCRYPTION_KEY` on Cloudflare. Signup is refused without it. It encrypts addresses and the transport keys entered in the admin, so keep a copy somewhere safe: without it they cannot be read. Never commit it.
+
+### 6. Fill in the settings
+
+In the admin, open **Plugins**, then the newsletter plugin's settings (`/_emdash/admin/plugins-manager/emdash-newsletter/settings`).
+
+| Setting | Needed | |
+|---------|--------|-|
+| Email transport | Only with more than one | With one transport it is used without being chosen, and the list shows blank. |
+| From address | Yes | Must be one your email service lets you send from. |
+| From name | No | |
+| Fields of each transport | As that transport requires | Fields of type `secret` are stored encrypted by EmDash. |
+
+### 7. Add a signup form
+
+The plugin does not add a form to your pages. Put one where you like:
+
+```html
+<form method="post" action="/_emdash/api/plugins/emdash-newsletter/signup-form">
+  <label>Email <input type="email" name="email" required></label>
+  <label><input type="checkbox" name="newsletter" value="weekly" required> Email me the Weekly round-up</label>
+  <p><a href="/privacy">Privacy notice</a></p>
+  <!-- Trap for bots: keep it, hidden from people. -->
+  <input type="text" name="website" tabindex="-1" autocomplete="off" aria-hidden="true" style="position:absolute;left:-9999px">
+  <button>Subscribe</button>
+</form>
+```
+
+Do not tick a newsletter for the visitor: a pre-ticked box is not consent under GDPR.
+
+Submit it, open the link in the email (with the console transport, in the server's log) and press **Confirm**.
+
+### 8. Before going further
+
+Set up the [scheduled purge](#scheduled-purge) and a [per-visitor limit](#limiting-abuse).
+
+## Options
+
+Passed to `newsletter()`. They are built into the site's code: never put a key or secret in them.
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `entrypoint` | the package itself, which has no transport | Your module from step 2. |
+| `newsletters` | `[{ id: "weekly", name: "Weekly round-up" }]` | What people can sign up to. An `id` is 1 to 32 lower-case letters, digits or hyphens; never change one. |
+| `consent` | version `1` | `{ version, text }`: the wording shown in the confirmation email. Only the version is saved with each consent, so keep a record of each wording and change `version` whenever `text` changes. |
+| `privacyUrl` | none | Your privacy notice, an http(s) URL or a site path, linked from emails. |
+| `pagePath` | `/newsletter` | Path of the confirmation page. Your page file (or `newsletterPages()`) must match it. |
+| `confirmHours` | 48 | How long a confirmation link works, at most 168. |
+| `resendMinutes` | 10 | Shortest gap between two emails to one address. A signup naming another newsletter is still emailed. |
+| `emailsPerAddressPerDay` | 3 | Most emails to one address in 24 hours. Past it a signup sends and records nothing new, though the visitor still sees "check your email". |
+| `signupsPerHour` | 100 | Signups from everyone together. |
+
+The default consent wording says "I can unsubscribe at any time". The plugin cannot do that for you yet.
+
+## Using the routes from code
+
+POST JSON to `/_emdash/api/plugins/emdash-newsletter/signup`:
+
+```json
+{ "email": "reader@example.org", "newsletters": ["weekly"] }
+```
+
+Success is `{ "success": true, "data": { "ok": true } }`. Errors are `{ "success": false, "error": { "code", "message" } }` with `INVALID_EMAIL` or `INVALID_NEWSLETTER` (400), `RATE_LIMITED` (429), `SEND_FAILED` (502) or `UNAVAILABLE` (503).
+
+The HTML form route instead redirects to `pagePath?result=` `check-email`, `invalid-signup`, `rate-limited` or `unavailable`.
+
+To build your own confirmation page: the link is `pagePath?token=...`; post `token` as a form field, from a button, to `/_emdash/api/plugins/emdash-newsletter/confirm`. That redirects to `pagePath?result=confirmed`, `invalid-link` or `unavailable`. Do not give that page `Referrer-Policy: no-referrer`: the browser then sends `Origin: null` and EmDash rejects the post.
+
+## Scheduled purge
+
+A signup that is never confirmed is deleted within 7 days, and usually sooner once its link has expired. An EmDash plugin task does this every 15 minutes, working for at most 20 seconds and leaving any rest to the next run. The task is created by the first signup.
+
+- **Node:** EmDash runs the task itself.
+- **Cloudflare:** tasks run only if the Worker has a `scheduled()` handler and a Cron Trigger. EmDash's own entry has one. In `src/worker.ts`:
+
+  ```ts
+  export { EmDashWorker as default, EmDashRoom, EmDashRoomSite, PluginBridge } from "@emdash-cms/cloudflare/worker";
+  ```
+
+  and in `wrangler.jsonc`, `"main": "./src/worker.ts"` and `"triggers": { "crons": ["* * * * *"] }`. `npx emdash doctor` checks this wiring. **Without it the 7-day limit is not kept** on a quiet site. Not tried with this plugin.
+
+As a backstop, the first signup of each hour also purges one batch.
+
+## Limiting abuse
+
+The plugin stores nothing about visitors' IP addresses, so **it has no per-visitor limit**. It limits emails per address and signups overall. One client can therefore use up the hourly allowance, which blocks other signups for up to an hour and sends that many confirmation emails.
+
+Add a per-visitor control in front of `POST /_emdash/api/plugins/emdash-newsletter/signup*`, such as a [Cloudflare rate limiting rule](https://developers.cloudflare.com/waf/rate-limiting-rules/) or a [Turnstile](https://developers.cloudflare.com/turnstile/) check in your own code. The plugin does not verify Turnstile tokens.
+
+## Privacy behaviour
+
+This describes what the code does. It is not legal advice, and it does not by itself make a site compliant.
+
+The `subscribers` collection holds one document per address:
+
+- its id, a keyed hash (HMAC) of the address;
+- the address, encrypted (AES-GCM), and which key was used;
+- `status` (`pending` or `active`) and created and updated times;
+- per newsletter, the consent: when it was asked for and confirmed, the wording version, and whether it came from the HTML form or JSON;
+- while a confirmation is outstanding, the token as a hash and encrypted, and its expiry;
+- what the resend limits need: times of recent emails, newsletters just asked for, and whether the last send failed.
+
+The `counters` collection holds one hourly total. The plugin stores no names, IP addresses or open or click tracking.
+
+- The email transport receives each address in order to send to it. Your host's logs may record visitors' IP addresses and the confirmation link's token; that is outside the plugin.
+- Confirmed subscribers are kept indefinitely: there is no unsubscribe or erasure yet.
+- New, waiting and subscribed addresses get the same answer, so the form does not say who is subscribed. A subscribed address gets an "already subscribed" email instead of a link. A request held back by the resend limits answers faster, which can show that the address was emailed recently.
+- Confirming takes a button press, so a mail scanner that only opens links confirms nothing.
+- Tokens are random and work once. A resend carries the same link; asking for more newsletters, or new consent wording, makes a new link and the old one stops working, even if the new email fails to send.
+- A transport has 10 seconds to answer. A failed send counts towards the limits and can be retried after a minute. Until then, and once the daily limit is used up, the answer is `SEND_FAILED` (on the form, `unavailable`), not "check your email".
+
+### Changing the key
+
+`EMDASH_ENCRYPTION_KEY` takes a comma-separated list: the first key is used for new subscribers, and existing ones are still found and read with the key they were stored under. **Keep every old key for as long as records made under it exist.** Removing one makes those addresses unreadable. There is no tool yet to move records to a new key. Change the keys on every running instance at once: instances with and without a new first key can each make a record for the same address.
+
+## Writing an email transport
+
+Implement `EmailTransport` and pass it in as in step 2:
+
+```ts
+import type { EmailTransport } from "@cultpodcasts/emdash-newsletter";
+
+export const myTransport: EmailTransport = {
+  id: "example",
+  name: "Example Mail",
+  allowedHosts: ["api.example.com"],
+  settings: { apiKey: { type: "secret", label: "API key" } },
+  async send(message, { settings, fetch }) {
+    const response = await fetch("https://api.example.com/send", {
+      method: "POST",
+      headers: { authorization: `Bearer ${settings.apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify(message),
+    });
+    if (!response.ok) throw new Error(`Example Mail answered ${response.status}`);
+    return {};
+  },
+};
+```
+
+The address and body are made up: use your service's API. `send` must throw if the service did not accept the message. Turn off open and click tracking at the service.
+
+## Testing
+
+`createFakeTransport()` keeps messages in memory and sends nothing:
+
+```ts
+import { createNewsletterPlugin } from "@cultpodcasts/emdash-newsletter";
+import { createFakeTransport } from "@cultpodcasts/emdash-newsletter/testing";
+
+const fake = createFakeTransport();
+const plugin = createNewsletterPlugin({}, { transports: [fake] });
+// Run a signup through EmDash, then read fake.sent; set fake.failing to make sends fail.
+```
+
+The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signup.test.mjs) does that in memory, using EmDash internals that may change.
+
+## Troubleshooting
+
+| Symptom | Cause |
+|---------|-------|
+| 503 `UNAVAILABLE` | The server log says what is missing, for example `signup unavailable, missing: site URL, from address`. |
+| `astro build` fails with `Invalid URL` | `newsletterPages()`: use the page file from step 4. |
+| "Check your email" but nothing arrives | A resend limit, an already confirmed address (which gets a different email), or the transport accepted the message and did not deliver it. |
+| "Link not valid" | The link expired, was used, or was replaced by a newer one. |
+| 403 `CSRF_REJECTED` | The post came from another origin. Use a form or script on the site itself. |
+| 405 on `signup` or `confirm` | These accept POST only. |
+| Unconfirmed signups stay on Cloudflare | No Cron Trigger: see [scheduled purge](#scheduled-purge). |
+| 401 or 403 from `npm.pkg.github.com` | Token missing or without `read:packages`. |
+
+## What has not been tried
+
+- Cloudflare Workers, including the Cron Trigger and D1.
+- Postgres and libSQL. The plugin uses only EmDash's plugin storage and settings, so it is not tied to a database, but only SQLite has been run.
+- Any real email service.
+- Installing from GitHub Packages; the publish workflow has never run.
+- EmDash versions other than 1.8.0.
+
+## Development
 
 ```sh
 npm ci
@@ -23,30 +324,20 @@ npm test
 npm run pack:check
 ```
 
-## Publish
+| Folder | Package |
+|--------|---------|
+| `packages/core` | `@cultpodcasts/emdash-newsletter`, the plugin |
+| `packages/ses` | `@cultpodcasts/emdash-newsletter-ses`, placeholder |
+| `packages/postmark` | `@cultpodcasts/emdash-newsletter-postmark`, placeholder |
+| `packages/resend` | `@cultpodcasts/emdash-newsletter-resend`, placeholder |
 
-Packages go to the GitHub Packages npm feed, not npmjs.com.
+## Publishing
 
-1. Raise `version` in each package you want to release, and merge to `main`.
-2. Publish a GitHub release (or run the **Publish packages** workflow on `main`).
+1. Raise `version` in each package you want to release, and merge to `main`. For core, also raise `VERSION` in `packages/core/src/plugin.ts`; a test checks they match.
+2. Publish a GitHub release, or run the **Publish packages** workflow on `main`.
 
-Versions already on the feed are skipped. Each package is rebuilt from a clean `dist/` as it is packed.
+Versions already on the feed are skipped. `npm run publish:github`, which the workflow runs, rebuilds every package from a clean `dist/` first. Versions must be plain `x.y.z`: prereleases are not supported, and a GitHub pre-release does not publish. The transport packages accept core `>=0.0.1 <0.1.0`; raise that range with each breaking core release. After the first publish, check that each package's visibility is public on GitHub.
 
-Versions must be plain `x.y.z`: prereleases are not supported, and a GitHub pre-release does not publish. The transport packages accept core `>=0.0.1 <0.1.0`; raise that range with each breaking core release.
-
-After the first publish, check that each package's visibility is public on GitHub.
-
-## Install
-
-GitHub's npm registry needs a token even for public packages. In the consuming project's `.npmrc`:
-
-```ini
-@cultpodcasts:registry=https://npm.pkg.github.com
-//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
-```
-
-Set `NODE_AUTH_TOKEN` in the environment to a token with `read:packages`. In GitHub Actions, give the job `packages: read` and pass `GITHUB_TOKEN`. Never commit a token.
-
-## Contributing
+## Contributing and licence
 
 This repo is public: never commit keys, tokens or subscriber data. Released under the [MIT licence](LICENSE).

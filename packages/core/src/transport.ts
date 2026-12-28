@@ -1,31 +1,31 @@
 import type { SettingField } from "emdash";
 
-/** One message to one recipient. Bulk sending calls `send` once per subscriber. */
+/** One message to one recipient. The plugin only sends signup emails so far. */
 export interface OutgoingEmail {
   from: { email: string; name?: string };
   to: string;
   subject: string;
   text: string;
   html: string;
-  /** Extra message headers, such as List-Unsubscribe. */
+  /** Extra message headers. The plugin sets none yet. */
   headers?: Record<string, string>;
 }
 
 export interface SendResult {
-  /** The delivery service's id for the message, for matching later bounce and complaint reports. */
+  /** The delivery service's id for the message. The plugin does not use it yet. */
   messageId?: string;
 }
 
 export interface TransportContext {
   /** This transport's values from the plugin's admin settings, keyed as in `settings`; secrets are decrypted. */
   settings: Record<string, unknown>;
-  /** HTTP limited to the hosts in `allowedHosts`. */
+  /** HTTP limited to the `allowedHosts` of all the transports passed to the plugin. */
   fetch: (url: string, init?: RequestInit) => Promise<Response>;
   /** Aborted when the plugin gives up waiting. `fetch` already uses it. */
   signal: AbortSignal;
 }
 
-/** A delivery service. Each transport lives in its own package and is passed to `createNewsletterPlugin`. */
+/** A delivery service. A transport is passed to `createNewsletterPlugin`. */
 export interface EmailTransport {
   /** Lower-case letters, digits and hyphens. Saved in the settings, so never change it. */
   id: string;
