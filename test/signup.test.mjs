@@ -12,6 +12,8 @@ import { runMigrations } from "emdash/db";
 import { createDialect } from "emdash/db/sqlite";
 import { createSettingsAccess, OptionsRepository, PluginStorageRepository } from "emdash/internal/plugins/host";
 import { Kysely } from "kysely";
+// The plugin does not export its key handling; tests use it to read addresses back.
+import { openVaults } from "../packages/core/dist/vault.js";
 
 const SITE = "https://news.example.com";
 const MINUTE = 60_000;
@@ -20,22 +22,56 @@ const DAY = 24 * HOUR;
 const TYPES = [
   { id: "weekly", name: "Weekly round-up" },
   { id: "extra", name: "Extra" },
+  { id: "third", name: "Third" },
 ];
 
-async function site({ options, settings = { fromAddress: "news@example.com" }, providers, siteUrl = SITE } = {}) {
+// Throwaway keys, made for this run.
+const newKey = () => `emdash_enc_v1_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}`;
+process.env.EMDASH_ENCRYPTION_KEY = newKey();
+
+/** Puts the key back after a test that changes it. */
+function restoreKeyAfter(t) {
+  const previous = process.env.EMDASH_ENCRYPTION_KEY;
+  t.after(() => {
+    process.env.EMDASH_ENCRYPTION_KEY = previous;
+  });
+}
+
+async function site({
+  options,
+  settings = { fromAddress: "news@example.com" },
+  providers,
+  siteUrl = SITE,
+  sendTimeoutMs,
+  breakSettings = false,
+} = {}) {
   const fake = createFakeProvider();
   const clock = { now: Date.parse("2030-01-01T00:00:00Z") };
+  const logs = [];
+  const scheduled = [];
   const db = new Kysely({ dialect: createDialect({ url: ":memory:" }) });
   await runMigrations(db);
   const plugin = createNewsletterPlugin(
     { newsletters: TYPES, ...options },
-    { providers: providers ?? [fake], now: () => clock.now },
+    { providers: providers ?? [fake], now: () => clock.now, sendTimeoutMs },
   );
-  // PluginManager has no site URL or name; the EmDash runtime does. Supply them here.
+  const record = (level) => (message, data) => logs.push(`${level} ${message} ${JSON.stringify(data)}`);
+  const cron = {
+    list: async () => scheduled,
+    schedule: async (name, { schedule }) => scheduled.push({ name, schedule }),
+  };
+  // PluginManager has no site URL, site name or cron; the EmDash runtime does. Supply them here.
   for (const route of Object.values(plugin.routes)) {
     const handler = route.handler;
     route.handler = (ctx) =>
-      handler({ ...ctx, site: { ...ctx.site, name: "Example News", url: siteUrl }, url: (path) => siteUrl + path });
+      handler({
+        ...ctx,
+        site: { ...ctx.site, name: "Example News", url: siteUrl },
+        url: (path) => siteUrl + path,
+        log: { debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") },
+        cron,
+        ...(breakSettings ? { settings: { get: async () => Promise.reject(new Error("storage down")) } } : {}),
+      });
   }
   const manager = new PluginManager({ db, trustedProxyHeaders: ["x-test-ip"] });
   manager.register(plugin);
@@ -53,16 +89,33 @@ async function site({ options, settings = { fromAddress: "news@example.com" }, p
       body,
     });
   const subscribers = new PluginStorageRepository(db, PLUGIN_ID, "subscribers", plugin.storage.subscribers.indexes);
-  const all = async () => (await subscribers.query({ limit: 100 })).items.map((item) => item.data);
+  const items = async () => (await subscribers.query({ limit: 100 })).items;
+  const all = async () => (await items()).map((item) => item.data);
+  const addresses = async () => {
+    const vaults = await openVaults();
+    return Promise.all(
+      (await items()).map(({ id, data }) => vaults.find((v) => v.keyId === data.keyId).open(data.email, id)),
+    );
+  };
+  const find = async (email) => (await all())[(await addresses()).indexOf(email)];
   const form = (fields) => ({ entries: fields.map(([name, value]) => ({ name, kind: "text", value })) });
+  const signup = ({ newsletters = ["weekly"], ...body }, ip) => invoke("signup", { newsletters, ...body }, ip);
   return {
     fake,
     clock,
     db,
     plugin,
+    logs,
+    scheduled,
     invoke,
     all,
-    signup: (body, ip) => invoke("signup", body, ip),
+    addresses,
+    find,
+    count: async () => (await subscribers.query({ limit: 100 })).items.length,
+    subscribers,
+    purge: () => manager.invokeCronHook(PLUGIN_ID, { name: "purge-unconfirmed", scheduledAt: new Date().toISOString() }),
+    dump: async () => JSON.stringify(await db.selectFrom("_plugin_storage").selectAll().execute()),
+    signup,
     signupForm: async (fields, ip) => location(await invoke("signup-form", form(fields), ip)),
     confirm: async (token) => location(await invoke("confirm", form([["token", token]]))),
     token: (index = -1) => fake.sent.at(index).message.text.match(/\?token=([A-Za-z0-9_-]+)/)[1],
@@ -74,68 +127,127 @@ function location(result) {
   return new Headers(result.data.headers).get("location");
 }
 
-test("signup stores a pending subscriber and emails a link; confirming subscribes", async () => {
+const CONFIRMED = "/newsletter?result=confirmed";
+const INVALID = "/newsletter?result=invalid-link";
+const EMAIL = "reader@example.org";
+
+test("signup stores a pending subscriber and emails a link; confirming records consent", async () => {
   const s = await site();
   const result = await s.signup({ email: "  Reader@Example.org " });
   assert.deepEqual(result.data, { ok: true });
   assert.equal(s.fake.sent.length, 1);
   const { message } = s.fake.sent[0];
-  assert.equal(message.to, "reader@example.org");
+  assert.equal(message.to, EMAIL);
   assert.deepEqual(message.from, { email: "news@example.com" });
   assert.match(message.text, /Weekly round-up/);
+  assert.match(message.text, /I want to receive the newsletters named in this email/);
   assert.ok(message.text.includes(`${SITE}/newsletter?token=`));
   assert.ok(message.html.includes(`href="${SITE}/newsletter?token=`));
 
   const token = s.token();
-  let [subscriber] = await s.all();
+  const requestedAt = new Date(s.clock.now).toISOString();
+  let subscriber = await s.find(EMAIL);
   assert.equal(subscriber.status, "pending");
   assert.deepEqual(subscriber.subscriptions, {});
-  assert.ok(!JSON.stringify(subscriber).includes(token), "the token is stored hashed");
+  assert.deepEqual(subscriber.pending, { weekly: { requestedAt, textVersion: "1", source: "json" } });
 
-  assert.equal(await s.confirm(token), "/newsletter?result=confirmed");
-  [subscriber] = await s.all();
+  s.clock.now += MINUTE;
+  assert.equal(await s.confirm(token), CONFIRMED);
+  subscriber = await s.find(EMAIL);
   assert.equal(subscriber.status, "active");
-  assert.deepEqual(Object.keys(subscriber.subscriptions), ["weekly"]);
-  assert.equal(subscriber.tokenHash, null);
-  assert.equal(await s.confirm(token), "/newsletter?result=invalid-link", "a token works once");
+  assert.deepEqual(subscriber.subscriptions, {
+    weekly: { requestedAt, textVersion: "1", source: "json", confirmedAt: new Date(s.clock.now).toISOString() },
+  });
+  assert.deepEqual([subscriber.tokenHash, subscriber.token, subscriber.pending], [null, null, {}]);
+  assert.equal(await s.confirm(token), INVALID, "a token works once");
+});
+
+test("the database holds no address, plain address hash, IP address or token", async () => {
+  const s = await site();
+  await s.signup({ email: EMAIL }, "198.51.100.77");
+  await s.signupForm([["email", "second@example.org"], ["newsletter", "weekly"]], "2001:db8::77");
+  const token = s.token();
+  const dump = await s.dump();
+  const sha = async (value) => Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
+  for (const secret of ["reader", "second@", "example.org", "198.51.100", "2001:db8", token, '"ip:']) {
+    assert.ok(!dump.includes(secret), secret);
+  }
+  for (const value of [EMAIL, "second@example.org", "198.51.100.77", "2001:db8::77"]) {
+    assert.ok(!dump.includes((await sha(value)).toString("hex")), value);
+  }
+  assert.deepEqual((await s.addresses()).sort(), [EMAIL, "second@example.org"]);
+  const counters = await s.db.selectFrom("_plugin_storage").select("id").where("collection", "=", "counters").execute();
+  assert.deepEqual(counters.map((row) => row.id), ["all"]);
+});
+
+test("without a usable key nothing is stored or sent", async (t) => {
+  restoreKeyAfter(t);
+  for (const key of [undefined, "", "not-a-key"]) {
+    if (key === undefined) delete process.env.EMDASH_ENCRYPTION_KEY;
+    else process.env.EMDASH_ENCRYPTION_KEY = key;
+    const s = await site();
+    assert.equal((await s.signup({ email: EMAIL })).error.code, "UNAVAILABLE", String(key));
+    assert.equal(s.fake.sent.length, 0);
+    assert.equal(await s.dump(), "[]");
+  }
+});
+
+test("adding a key keeps existing subscribers; new ones use the new key", async (t) => {
+  restoreKeyAfter(t);
+  const s = await site();
+  await s.signup({ email: EMAIL });
+  const oldKeyId = (await s.all())[0].keyId;
+  process.env.EMDASH_ENCRYPTION_KEY = `${newKey()},${process.env.EMDASH_ENCRYPTION_KEY}`;
+  s.clock.now += HOUR;
+  await s.signup({ email: EMAIL });
+  assert.equal(await s.count(), 1, "found under the old key");
+  assert.equal(await s.confirm(s.token()), CONFIRMED);
+  await s.signup({ email: "second@example.org" });
+  assert.notEqual((await s.find("second@example.org")).keyId, oldKeyId);
+  assert.equal((await s.find(EMAIL)).keyId, oldKeyId);
 });
 
 test("bad and expired tokens confirm nothing", async () => {
   const s = await site();
-  await s.signup({ email: "reader@example.org" });
-  for (const token of ["", "nonsense", "A".repeat(43)]) {
-    assert.equal(await s.confirm(token), "/newsletter?result=invalid-link");
-  }
+  await s.signup({ email: EMAIL });
+  for (const token of ["", "nonsense", "A".repeat(43)]) assert.equal(await s.confirm(token), INVALID);
   s.clock.now += 48 * HOUR;
-  assert.equal(await s.confirm(s.token()), "/newsletter?result=invalid-link");
+  assert.equal(await s.confirm(s.token()), INVALID);
   assert.equal((await s.all())[0].status, "pending");
+});
+
+test("simultaneous confirms succeed once", async () => {
+  const s = await site();
+  await s.signup({ email: EMAIL });
+  const results = await Promise.all([s.confirm(s.token()), s.confirm(s.token())]);
+  assert.deepEqual(results.sort(), [CONFIRMED, INVALID]);
 });
 
 test("the answer does not reveal whether an address is known", async () => {
   const s = await site();
-  const fresh = await s.signup({ email: "reader@example.org" });
+  const fresh = await s.signup({ email: EMAIL });
   s.clock.now += HOUR;
-  const pending = await s.signup({ email: "reader@example.org" });
+  const pending = await s.signup({ email: EMAIL });
   await s.confirm(s.token());
   s.clock.now += HOUR;
-  const subscribed = await s.signup({ email: "reader@example.org" });
-  const tooSoon = await s.signup({ email: "reader@example.org" });
+  const subscribed = await s.signup({ email: EMAIL });
+  const tooSoon = await s.signup({ email: EMAIL });
   assert.deepEqual([pending, subscribed, tooSoon], [fresh, fresh, fresh]);
   assert.equal(s.fake.sent.length, 3);
   assert.match(s.fake.sent[2].message.text, /already subscribed/);
   assert.doesNotMatch(s.fake.sent[2].message.text, /token=/);
 });
 
-test("one address gets one email per cooldown and three a day; a new link replaces the old", async () => {
+test("one address gets one email per cooldown and three a day, each resend with the same link", async () => {
   const s = await site();
-  const again = () => s.signup({ email: "reader@example.org" });
+  const again = () => s.signup({ email: EMAIL });
   await again();
   await again();
   assert.equal(s.fake.sent.length, 1);
   s.clock.now += 10 * MINUTE;
   await again();
   assert.equal(s.fake.sent.length, 2);
-  assert.equal(await s.confirm(s.token(0)), "/newsletter?result=invalid-link");
+  assert.equal(s.token(1), s.token(0));
   s.clock.now += 10 * MINUTE;
   await again();
   s.clock.now += 10 * MINUTE;
@@ -148,66 +260,129 @@ test("one address gets one email per cooldown and three a day; a new link replac
 
 test("simultaneous signups for one address send one email", async () => {
   const s = await site();
-  await Promise.all([1, 2, 3].map(() => s.signup({ email: "reader@example.org" })));
+  await Promise.all([1, 2, 3].map(() => s.signup({ email: EMAIL })));
   assert.equal(s.fake.sent.length, 1);
-  assert.equal((await s.all()).length, 1);
+  assert.equal(await s.count(), 1);
 });
 
-test("subscriptions are per newsletter", async () => {
+test("another newsletter asked for within the cooldown is not lost", async () => {
   const s = await site();
-  await s.signup({ email: "reader@example.org" });
-  s.clock.now += HOUR;
-  await s.signup({ email: "reader@example.org", newsletters: ["extra"] });
+  await s.signup({ email: EMAIL });
+  s.clock.now += MINUTE;
+  await s.signup({ email: EMAIL, newsletters: ["extra"] });
+  assert.equal(s.fake.sent.length, 2);
   assert.match(s.fake.sent[1].message.text, /Weekly round-up, Extra/, "the new link covers both, and says so");
-  await s.confirm(s.token());
-  assert.deepEqual(Object.keys((await s.all())[0].subscriptions).sort(), ["extra", "weekly"]);
-
-  await s.signup({ email: "second@example.org", newsletters: ["extra"] });
-  await s.confirm(s.token());
-  const second = (await s.all()).find((r) => r.email === "second@example.org");
-  assert.deepEqual(Object.keys(second.subscriptions), ["extra"]);
+  assert.equal(await s.confirm(s.token(0)), INVALID, "the earlier email did not list both");
+  await s.signup({ email: EMAIL, newsletters: ["extra"] });
+  await s.signup({ email: EMAIL, newsletters: ["weekly"] });
+  assert.equal(s.fake.sent.length, 2, "nothing new, so the cooldown holds");
+  assert.equal(await s.confirm(s.token(1)), CONFIRMED);
+  assert.deepEqual(Object.keys((await s.find(EMAIL)).subscriptions).sort(), ["extra", "weekly"]);
 });
 
-test("invalid addresses and unknown newsletters are refused", async () => {
+test("within the cooldown, whether an email goes out does not depend on the subscription", async () => {
+  const s = await site();
+  await s.signup({ email: EMAIL, newsletters: ["extra"] });
+  await s.confirm(s.token());
+  s.clock.now += HOUR;
+  await s.signup({ email: EMAIL });
+  await s.signup({ email: EMAIL, newsletters: ["extra"] });
+  assert.equal(s.fake.sent.length, 3, "sent although already subscribed, as it would be if not");
+});
+
+test("subscriptions are per newsletter, and one has to be chosen", async () => {
+  const s = await site();
+  await s.signup({ email: EMAIL, newsletters: ["extra"] });
+  await s.confirm(s.token());
+  assert.deepEqual(Object.keys((await s.find(EMAIL)).subscriptions), ["extra"]);
+  for (const newsletters of [[], null, "weekly", ["nope"]]) {
+    const refused = await s.invoke("signup", { email: "second@example.org", newsletters });
+    assert.equal(refused.error.code, "INVALID_NEWSLETTER", JSON.stringify(newsletters));
+  }
+  assert.equal(s.fake.sent.length, 1);
+});
+
+test("consent wording, its version and the privacy link come from options", async () => {
+  const s = await site({ options: { consent: { version: "2030-01", text: "Yes, please." }, privacyUrl: "/privacy" } });
+  await s.signup({ email: EMAIL });
+  assert.match(s.fake.sent[0].message.text, /Yes, please\./);
+  assert.ok(s.fake.sent[0].message.html.includes(`href="${SITE}/privacy"`));
+  await s.confirm(s.token());
+  assert.equal((await s.find(EMAIL)).subscriptions.weekly.textVersion, "2030-01");
+});
+
+test("invalid addresses are refused", async () => {
   const s = await site();
   for (const email of [undefined, "", "reader", "reader@localhost", "a@b.example\r\nBcc: x@y.example", "a b@example.org"]) {
     assert.equal((await s.signup({ email })).error.code, "INVALID_EMAIL", String(email));
   }
-  assert.equal((await s.signup({ email: "reader@example.org", newsletters: ["nope"] })).error.code, "INVALID_NEWSLETTER");
-  assert.equal((await s.signup({ email: "reader@example.org", newsletters: "weekly" })).error.code, "INVALID_NEWSLETTER");
   assert.equal(s.fake.sent.length, 0);
-  assert.deepEqual(await s.all(), []);
+  assert.equal(await s.count(), 0);
 });
 
 test("a filled honeypot field looks like success and does nothing", async () => {
   const s = await site();
-  assert.deepEqual((await s.signup({ email: "reader@example.org", website: "spam" })).data, { ok: true });
+  assert.deepEqual((await s.signup({ email: EMAIL, website: "spam" })).data, { ok: true });
   assert.equal(s.fake.sent.length, 0);
-  assert.deepEqual(await s.all(), []);
+  assert.equal(await s.count(), 0);
 });
 
-test("signups are limited per client and overall, and limits reset after an hour", async () => {
-  const s = await site({ options: { signupsPerIpPerHour: 2, signupsPerHour: 3 } });
+test("signups are limited overall, and the limit resets after an hour", async () => {
+  const s = await site({ options: { signupsPerHour: 2 } });
   let n = 0;
-  const from = async (ip) => (await s.signup({ email: `reader${++n}@example.org` }, ip)).error?.code ?? "ok";
-  assert.equal(await from("2001:db8:1:2::1"), "ok");
-  assert.equal(await from("2001:db8:1:2::2"), "ok");
-  assert.equal(await from("2001:0db8:0001:0002:ffff::3"), "RATE_LIMITED", "one /64 is one client");
-  assert.equal(await from("198.51.100.1"), "ok", "a refused client does not use up the overall limit");
-  assert.equal(await from("198.51.100.2"), "RATE_LIMITED");
-  assert.equal(await from(null), "RATE_LIMITED", "no IP still meets the overall limit");
+  const next = async () => (await s.signup({ email: `reader${++n}@example.org` })).error?.code ?? "ok";
+  assert.deepEqual([await next(), await next(), await next()], ["ok", "ok", "RATE_LIMITED"]);
   s.clock.now += HOUR;
-  assert.equal(await from("2001:db8:1:2::1"), "ok");
+  assert.equal(await next(), "ok");
 });
 
-test("unconfirmed addresses are deleted after their link expires", async () => {
+test("unconfirmed signups go on schedule, without any further signup or configuration", async () => {
   const s = await site();
   await s.signup({ email: "never@example.org" });
   await s.signup({ email: "kept@example.org" });
   await s.confirm(s.token());
+  assert.deepEqual(s.scheduled, [{ name: "purge-unconfirmed", schedule: "17 * * * *" }]);
   s.clock.now += 49 * HOUR;
-  await s.signup({ email: "later@example.org" });
-  assert.deepEqual((await s.all()).map((r) => r.email).sort(), ["kept@example.org", "later@example.org"]);
+  await s.purge();
+  assert.deepEqual(await s.addresses(), ["kept@example.org"]);
+});
+
+test("resending cannot keep an unconfirmed address beyond 7 days", async () => {
+  const s = await site({ options: { confirmHours: 168 } });
+  const start = s.clock.now;
+  for (let day = 0; day < 7; day++) {
+    s.clock.now = start + day * DAY;
+    await s.signup({ email: EMAIL });
+  }
+  assert.equal(s.fake.sent.length, 7);
+  assert.equal((await s.all())[0].tokenExpiresAt, start + 7 * DAY - HOUR);
+  s.clock.now = start + 7 * DAY - HOUR;
+  await s.purge();
+  assert.equal(await s.count(), 0);
+});
+
+test("an expired request for an extra newsletter is dropped from a subscriber", async () => {
+  const s = await site();
+  await s.signup({ email: EMAIL });
+  await s.confirm(s.token());
+  s.clock.now += HOUR;
+  await s.signup({ email: EMAIL, newsletters: ["extra"] });
+  s.clock.now += 49 * HOUR;
+  await s.purge();
+  const subscriber = await s.find(EMAIL);
+  assert.equal(subscriber.status, "active");
+  assert.deepEqual(
+    [subscriber.pending, subscriber.pendingSince, subscriber.tokenHash, subscriber.token],
+    [{}, null, null, null],
+  );
+});
+
+test("the scheduled purge works through every batch", async () => {
+  const s = await site({ options: { signupsPerHour: 1000 } });
+  for (let n = 0; n < 230; n++) await s.signup({ email: `reader${n}@example.org` });
+  s.clock.now += 7 * DAY;
+  await s.purge();
+  assert.equal(await s.count(), 0);
 });
 
 test("nothing is stored or sent while signup is not configured", async () => {
@@ -220,19 +395,12 @@ test("nothing is stored or sent while signup is not configured", async () => {
     { settings: { fromAddress: "news@example.com", provider: "gone" } },
   ]) {
     const s = await site(setup);
-    assert.equal((await s.signup({ email: "reader@example.org" })).error.code, "UNAVAILABLE", JSON.stringify(setup));
-    assert.deepEqual(await s.all(), []);
+    assert.equal((await s.signup({ email: EMAIL })).error.code, "UNAVAILABLE", JSON.stringify(setup));
+    assert.equal(await s.count(), 0);
   }
 });
 
-test("the admin chooses the provider, which gets its own settings with secrets decrypted", async (t) => {
-  // A throwaway key, made for this run.
-  const previous = process.env.EMDASH_ENCRYPTION_KEY;
-  process.env.EMDASH_ENCRYPTION_KEY = `emdash_enc_v1_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}`;
-  t.after(() => {
-    if (previous === undefined) delete process.env.EMDASH_ENCRYPTION_KEY;
-    else process.env.EMDASH_ENCRYPTION_KEY = previous;
-  });
+test("the admin chooses the provider, which gets its own settings with secrets decrypted", async () => {
   const first = createFakeProvider();
   const second = createFakeProvider({
     id: "second",
@@ -248,37 +416,81 @@ test("the admin chooses the provider, which gets its own settings with secrets d
   assert.deepEqual(s.plugin.allowedHosts, ["api.example.com"]);
   assert.equal(s.plugin.admin.settingsSchema.second_key.type, "secret");
   assert.deepEqual(s.plugin.admin.settingsSchema.provider.options.map((o) => o.value), ["fake", "second"]);
-  await s.signup({ email: "reader@example.org" });
+  await s.signup({ email: EMAIL });
   assert.equal(first.sent.length, 0);
   assert.deepEqual(second.sent[0].settings, { key: "made-up-value" });
   assert.deepEqual(second.sent[0].message.from, { email: "news@example.com", name: "News" });
 });
 
-test("a failed send says so, and can be retried at once", async () => {
-  const s = await site();
-  s.fake.failing = true;
-  const failed = await s.signup({ email: "reader@example.org" });
+test("failed sends count towards the limits, keep the link, and can be retried after a minute", async () => {
+  let failing = true;
+  const messages = [];
+  const provider = createFakeProvider({
+    async send(message) {
+      messages.push(message);
+      if (failing) throw new Error("rejected");
+      return {};
+    },
+  });
+  const s = await site({ providers: [provider] });
+  const failed = await s.signup({ email: EMAIL });
   assert.equal(failed.error.code, "SEND_FAILED");
   assert.equal(failed.status, 502);
-  assert.deepEqual(await s.all(), [], "nothing is kept for an address that was never emailed");
-  s.fake.failing = false;
-  assert.deepEqual((await s.signup({ email: "reader@example.org" })).data, { ok: true });
-  assert.equal(s.fake.sent.length, 1);
+  await s.signup({ email: EMAIL });
+  assert.equal(messages.length, 1, "not again within the minute");
+  s.clock.now += MINUTE;
+  await s.signup({ email: EMAIL });
+  s.clock.now += MINUTE;
+  await s.signup({ email: EMAIL });
+  s.clock.now += MINUTE;
+  failing = false;
+  await s.signup({ email: EMAIL });
+  assert.equal(messages.length, 3, "three a day, failed or not");
+  const tokens = messages.map((m) => m.text.match(/token=([\w-]+)/)[1]);
+  assert.equal(new Set(tokens).size, 1);
+  assert.equal(await s.confirm(tokens[0]), CONFIRMED, "the message may have arrived, so its link works");
+});
 
-  // A failed resend leaves the link from the earlier email working.
-  s.clock.now += HOUR;
-  s.fake.failing = true;
-  await s.signup({ email: "reader@example.org" });
-  assert.equal(await s.confirm(s.token()), "/newsletter?result=confirmed");
+test("a provider that does not answer is given up on", async () => {
+  let signal;
+  const provider = createFakeProvider({
+    send: (_message, context) => {
+      signal = context.signal;
+      return new Promise(() => {});
+    },
+  });
+  const s = await site({ providers: [provider], sendTimeoutMs: 20 });
+  assert.equal((await s.signup({ email: EMAIL })).error.code, "SEND_FAILED");
+  assert.ok(signal.aborted);
+  assert.equal((await s.all())[0].sendFailed, true);
+});
+
+test("logs carry no address or link from a provider error", async () => {
+  const provider = createFakeProvider({
+    async send(message) {
+      throw new Error(`bounced ${message.to.toUpperCase()} ${encodeURIComponent(message.to)} ${message.text}`);
+    },
+  });
+  const s = await site({ providers: [provider] });
+  await s.signup({ email: EMAIL });
+  assert.ok(s.logs.some((line) => line.includes("newsletter email failed")));
+  assert.doesNotMatch(s.logs.join("\n"), /reader|token=/i);
 });
 
 test("plain HTML forms are redirected to the site's page", async () => {
   const s = await site({ options: { pagePath: "/news/letter" } });
   const to = (result) => `/news/letter?result=${result}`;
-  assert.equal(await s.signupForm([["email", "reader@example.org"], ["newsletter", "weekly"], ["newsletter", "extra"]]), to("check-email"));
+  assert.equal(await s.signupForm([["email", EMAIL], ["newsletter", "weekly"], ["newsletter", "extra"]]), to("check-email"));
   assert.match(s.fake.sent[0].message.text, /Weekly round-up, Extra/);
   assert.ok(s.fake.sent[0].message.text.includes(`${SITE}/news/letter?token=`));
+  assert.equal((await s.all())[0].pending.weekly.source, "form");
   assert.equal(await s.signupForm([["email", "nope"]]), to("invalid-signup"));
+  assert.equal(await s.signupForm([["email", EMAIL]]), to("invalid-signup"), "no newsletter ticked");
+});
+
+test("an unexpected error still sends a form user to the page", async () => {
+  const s = await site({ breakSettings: true });
+  assert.equal(await s.signupForm([["email", EMAIL], ["newsletter", "weekly"]]), "/newsletter?result=unavailable");
 });
 
 test("only the public signup and confirm routes exist, all POST only", async () => {
@@ -299,6 +511,7 @@ test("the confirmation page asks for a button press and never reflects its input
   assert.ok(html.includes(`value="${token}"`));
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.equal(response.headers.get("referrer-policy"), "same-origin");
+  assert.match(response.headers.get("content-security-policy"), /frame-ancestors 'none'/);
   assert.equal(page("?result=confirmed").status, 200);
   for (const query of ["?token=<script>", "?result=<script>", "?result=toString", ""]) {
     const bad = page(query);
@@ -310,11 +523,15 @@ test("the confirmation page asks for a button press and never reflects its input
 test("the descriptor, plugin and Astro integration agree", () => {
   const descriptor = newsletter({ entrypoint: "/src/newsletter.ts", resendMinutes: 5 });
   assert.equal(descriptor.entrypoint, "/src/newsletter.ts");
+  assert.equal(newsletter({ entrypoint: "C:\\site\\src\\newsletter.ts" }).entrypoint, "C:/site/src/newsletter.ts");
   assert.deepEqual(descriptor.options, { resendMinutes: 5 });
   assert.equal(newsletter().entrypoint, "@cultpodcasts/emdash-newsletter");
   assert.equal(createNewsletterPlugin().version, descriptor.version);
+  assert.doesNotThrow(() => newsletter({ pagePath: undefined, newsletters: undefined }));
   assert.throws(() => newsletter({ newsletters: [] }), /at least one/);
   assert.throws(() => newsletter({ pagePath: "//evil.example" }), /pagePath/);
+  assert.throws(() => newsletter({ privacyUrl: "javascript:alert(1)" }), /privacyUrl/);
+  assert.throws(() => newsletter({ confirmHours: 169 }), /168/);
   assert.throws(() => createNewsletterPlugin({}, { providers: [createFakeProvider(), createFakeProvider()] }), /unique/);
   const routes = [];
   newsletterPages().hooks["astro:config:setup"]({ injectRoute: (route) => routes.push(route) });

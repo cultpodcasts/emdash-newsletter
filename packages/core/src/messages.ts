@@ -4,31 +4,57 @@ export interface MessageBody {
   html: string;
 }
 
+export interface MessageContext {
+  site: string;
+  newsletters: string[];
+  /** Absolute URL of the site's privacy notice, or "". */
+  privacyUrl: string;
+}
+
 const HTML_ENTITIES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
 export const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, (c) => HTML_ENTITIES[c] as string);
 
+type Part = string | { url: string; label: string };
+
 // Nothing a visitor typed goes into these emails, so the form cannot be used to write to others.
-function body(subject: string, paragraphs: string[], link?: { url: string; label: string }): MessageBody {
-  const text = [...paragraphs.slice(0, 1), ...(link ? [link.url] : []), ...paragraphs.slice(1)].join("\n\n");
-  const html = paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`);
-  if (link) html.splice(1, 0, `<p><a href="${escapeHtml(link.url)}">${escapeHtml(link.label)}</a></p>`);
+function body(subject: string, parts: Part[], { privacyUrl }: MessageContext): MessageBody {
+  if (privacyUrl) parts.push("How we handle your address:", { url: privacyUrl, label: "Privacy notice" });
+  const text = parts.map((part) => (typeof part === "string" ? part : part.url)).join("\n\n");
+  const html = parts.map((part) =>
+    typeof part === "string"
+      ? `<p>${escapeHtml(part)}</p>`
+      : `<p><a href="${escapeHtml(part.url)}">${escapeHtml(part.label)}</a></p>`,
+  );
   return { subject, text, html: `<!doctype html><html><body>${html.join("")}</body></html>` };
 }
 
-export function confirmationMessage(site: string, newsletters: string[], url: string, hours: number): MessageBody {
+export function confirmationMessage(
+  context: MessageContext,
+  url: string,
+  consentText: string,
+  hours: number,
+): MessageBody {
+  const { site, newsletters } = context;
   return body(
     `Confirm your subscription to ${site}`,
     [
-      `Someone, hopefully you, asked for this address to receive ${newsletters.join(", ")} from ${site}. Open this link and press Confirm:`,
-      `The link works for ${hours} hours. If you did not ask for this, ignore this email and you will not be subscribed.`,
+      `Someone, hopefully you, asked for this address to receive ${newsletters.join(", ")} from ${site}. By pressing Confirm on the page this link opens, you agree to this:`,
+      `"${consentText}"`,
+      { url, label: "Confirm your subscription" },
+      `The link works for ${hours} ${hours === 1 ? "hour" : "hours"}. If you did not ask for this, ignore this email and you will not be subscribed.`,
     ],
-    { url, label: "Confirm your subscription" },
+    context,
   );
 }
 
-export function alreadySubscribedMessage(site: string, newsletters: string[]): MessageBody {
-  return body(`You are already subscribed to ${site}`, [
-    `Someone, hopefully you, signed this address up for ${newsletters.join(", ")} from ${site}. It is already subscribed, so there is nothing to do.`,
-  ]);
+export function alreadySubscribedMessage(context: MessageContext): MessageBody {
+  const { site, newsletters } = context;
+  return body(
+    `You are already subscribed to ${site}`,
+    [
+      `Someone, hopefully you, signed this address up for ${newsletters.join(", ")} from ${site}. It is already subscribed, so there is nothing to do.`,
+    ],
+    context,
+  );
 }

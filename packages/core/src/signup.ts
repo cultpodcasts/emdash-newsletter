@@ -1,15 +1,27 @@
-import { PluginRouteError, type RouteContext } from "emdash";
+import { PluginRouteError, type PluginContext, type RouteContext } from "emdash";
 import { createToken, sha256, TOKEN_PATTERN } from "./crypto.js";
 import { alreadySubscribedMessage, confirmationMessage, type MessageBody } from "./messages.js";
 import type { ResolvedOptions } from "./options.js";
 import type { EmailProvider } from "./provider.js";
-import { hit, ipKey, purgeExpiredCounters, type Counters } from "./rate-limit.js";
-import { DAY_MS, purgeExpiredSignups, type Subscriber, type Subscribers } from "./subscribers.js";
+import { hit, type Counters } from "./rate-limit.js";
+import {
+  DAY_MS,
+  HOUR_MS,
+  MAX_PENDING_MS,
+  NO_PENDING,
+  purgeExpiredSignups,
+  type ConsentRequest,
+  type SignupSource,
+  type Subscriber,
+  type Subscribers,
+} from "./subscribers.js";
+import { openVaults, type Vault } from "./vault.js";
 
 export interface SignupConfig {
   options: ResolvedOptions;
   providers: EmailProvider[];
   now: () => number;
+  sendTimeoutMs: number;
 }
 
 export interface SignupRequest {
@@ -17,7 +29,14 @@ export interface SignupRequest {
   newsletters: unknown;
   /** A field people never see; only bots fill it in. */
   website: unknown;
+  source: SignupSource;
 }
+
+export const PURGE_TASK = "purge-unconfirmed";
+/** Hourly, at an arbitrary minute; see PURGE_EVERY_MS. */
+const PURGE_SCHEDULE = "17 * * * *";
+/** How soon a send that failed may be tried again. */
+const RETRY_AFTER_FAILURE_MS = 60_000;
 
 const EMAIL_PATTERN = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
@@ -29,118 +48,194 @@ export function normaliseEmail(value: unknown): string {
   return email;
 }
 
+/** Nothing is chosen for the visitor: a signup has to name what it asks for. */
 function requestedNewsletters(value: unknown, { newsletters }: ResolvedOptions): string[] {
-  if (value === undefined || (Array.isArray(value) && value.length === 0)) return [newsletters[0]!.id];
   const known = new Set(newsletters.map(({ id }) => id));
-  if (!Array.isArray(value) || !value.every((id) => typeof id === "string" && known.has(id))) {
-    throw new PluginRouteError("INVALID_NEWSLETTER", "Unknown newsletter", 400);
+  if (!Array.isArray(value) || value.length === 0 || !value.every((id) => typeof id === "string" && known.has(id))) {
+    throw new PluginRouteError("INVALID_NEWSLETTER", "Choose a newsletter", 400);
   }
   return [...new Set(value as string[])];
 }
 
 const unavailable = () => new PluginRouteError("UNAVAILABLE", "Signup is not available", 503);
 
-/** The provider and sender chosen in the admin, or an error. Nothing is stored while either is missing. */
-async function createSender(ctx: RouteContext, providers: EmailProvider[]) {
+/** An error's kind only: messages from providers can carry addresses and links. */
+export const errorName = (error: unknown) => (error instanceof Error ? error.name : "unknown");
+
+/** The keys, provider and sender, or an error. Nothing is stored while any is missing. */
+async function createMailer(ctx: RouteContext, config: SignupConfig) {
+  const { providers } = config;
+  let vaults: Vault[] = [];
+  try {
+    vaults = await openVaults();
+  } catch (error) {
+    ctx.log.error("EMDASH_ENCRYPTION_KEY is invalid", { error: errorName(error) });
+  }
   const chosen = await ctx.settings.get<string>("provider");
   const provider = chosen ? providers.find(({ id }) => id === chosen) : providers.length === 1 ? providers[0] : undefined;
   const fromAddress = await ctx.settings.get<string>("fromAddress");
   const fromName = await ctx.settings.get<string>("fromName");
   // Links must use the configured address, never the request's Host header.
-  if (!provider || !fromAddress || !/^https?:\/\//.test(ctx.site.url)) {
-    ctx.log.error("signup unavailable: set the site URL, an email provider and a from address");
+  if (!vaults.length || !provider || !fromAddress || !/^https?:\/\//.test(ctx.site.url)) {
+    const missing = [
+      !vaults.length && "EMDASH_ENCRYPTION_KEY",
+      !/^https?:\/\//.test(ctx.site.url) && "site URL",
+      !provider && "email provider",
+      !fromAddress && "from address",
+    ].filter(Boolean);
+    ctx.log.error(`signup unavailable, missing: ${missing.join(", ")}`);
     throw unavailable();
   }
   const settings: Record<string, unknown> = {};
   for (const key of Object.keys(provider.settings ?? {})) {
     settings[key] = await ctx.settings.get(`${provider.id}_${key}`);
   }
-  const fetch = async (url: string, init?: RequestInit) => {
-    if (!ctx.http) throw new Error(`${provider.id}: list its hosts in allowedHosts`);
-    return ctx.http.fetch(url, init);
+  const send = async (to: string, message: MessageBody) => {
+    const abort = new AbortController();
+    const fetch = async (url: string, init?: RequestInit) => {
+      if (!ctx.http) throw new Error(`${provider.id}: list its hosts in allowedHosts`);
+      return ctx.http.fetch(url, { signal: abort.signal, ...init });
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        abort.abort();
+        reject(Object.assign(new Error("the provider did not answer in time"), { name: "TimeoutError" }));
+      }, config.sendTimeoutMs);
+    });
+    const from = { email: fromAddress, ...(fromName ? { name: fromName } : {}) };
+    try {
+      await Promise.race([provider.send({ from, to, ...message }, { settings, fetch, signal: abort.signal }), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
   };
-  return (to: string, message: MessageBody) =>
-    provider.send(
-      { from: { email: fromAddress, ...(fromName ? { name: fromName } : {}) }, to, ...message },
-      { settings, fetch },
-    );
+  return { vaults, send };
 }
 
-async function checkRateLimits(ctx: RouteContext, options: ResolvedOptions, now: number): Promise<void> {
+async function checkRateLimit(ctx: RouteContext, options: ResolvedOptions, now: number): Promise<void> {
   const counters = ctx.storage["counters"] as Counters;
-  const refuse = () => new PluginRouteError("RATE_LIMITED", "Too many signups, try again later", 429);
-  // The IP is checked first, so one client cannot use up everyone's allowance.
-  const { ip } = ctx.requestMeta;
-  if (ip && (await hit(counters, await ipKey(ip), options.signupsPerIpPerHour, now)) === "refused") throw refuse();
   const overall = await hit(counters, "all", options.signupsPerHour, now);
-  if (overall === "refused") throw refuse();
+  if (overall === "refused") throw new PluginRouteError("RATE_LIMITED", "Too many signups, try again later", 429);
   if (overall === "new-window") {
-    // Housekeeping once an hour; a failure here must not fail the signup.
+    // A backstop for the scheduled purge; a failure here must not fail the signup.
     try {
-      await purgeExpiredCounters(counters, now);
-      await purgeExpiredSignups(ctx.storage["subscribers"] as Subscribers, now);
+      await purgeExpiredSignups(ctx.storage["subscribers"] as Subscribers, now, 1);
     } catch (error) {
-      ctx.log.warn("newsletter cleanup failed", { error: String(error) });
+      ctx.log.warn("newsletter cleanup failed", { error: errorName(error) });
     }
   }
 }
 
+/** Creates the hourly purge the first time something is about to be stored. */
+export async function ensurePurgeScheduled(ctx: PluginContext): Promise<void> {
+  try {
+    if (!ctx.cron || (await ctx.cron.list()).some(({ name }) => name === PURGE_TASK)) return;
+    await ctx.cron.schedule(PURGE_TASK, { schedule: PURGE_SCHEDULE });
+  } catch (error) {
+    ctx.log.error("newsletter purge could not be scheduled", { error: errorName(error) });
+  }
+}
+
+/** The address's document, looked for under every key so that adding a key does not duplicate it. */
+async function findRecord(subscribers: Subscribers, vaults: Vault[], email: string) {
+  for (const vault of vaults) {
+    const id = await vault.idFor(email);
+    const current = await subscribers.getVersioned(id);
+    if (current) return { vault, id, current };
+  }
+  const vault = vaults[0]!;
+  return { vault, id: await vault.idFor(email), current: null };
+}
+
 /**
- * Records a signup and emails the address. Whether the address was new, waiting or already
- * subscribed, the caller gets the same answer and one email is sent, so nobody can use the form
- * to find out who is subscribed. Within the resend limits nothing changes and nothing is sent.
+ * Records a signup and emails the address. New, waiting and subscribed addresses get the same
+ * answer, so the form does not say who is subscribed. Within the resend limits nothing changes
+ * and nothing is sent; whether that applies depends only on earlier signups, not on the
+ * subscription.
  */
 export async function signup(ctx: RouteContext, config: SignupConfig, request: SignupRequest): Promise<void> {
   const { options } = config;
   const email = normaliseEmail(request.email);
   const requested = requestedNewsletters(request.newsletters, options);
-  const send = await createSender(ctx, config.providers);
+  const { vaults, send } = await createMailer(ctx, config);
   if (request.website) return;
   const now = config.now();
-  await checkRateLimits(ctx, options, now);
+  await checkRateLimit(ctx, options, now);
+  await ensurePurgeScheduled(ctx);
 
   const subscribers = ctx.storage["subscribers"] as Subscribers;
-  const id = await sha256(email);
+  const at = new Date(now).toISOString();
+  const context = {
+    site: ctx.site.name,
+    privacyUrl: options.privacyUrl.startsWith("/") ? ctx.url(options.privacyUrl) : options.privacyUrl,
+  };
   const names = (ids: string[]) => options.newsletters.filter((n) => ids.includes(n.id)).map((n) => n.name);
 
   for (let attempt = 0; attempt < 3; attempt++) {
-    const current = await subscribers.getVersioned(id);
+    const { vault, id, current } = await findRecord(subscribers, vaults, email);
     const stored: Subscriber = current?.value ?? {
-      email,
+      email: await vault.seal(email, id),
+      keyId: vault.keyId,
       status: "pending",
-      createdAt: new Date(now).toISOString(),
-      updatedAt: "",
+      createdAt: at,
+      updatedAt: at,
       subscriptions: {},
-      tokenHash: null,
-      tokenNewsletters: [],
-      tokenExpiresAt: null,
+      ...NO_PENDING,
       emailTimes: [],
+      asked: [],
+      sendFailed: false,
     };
     const recent = stored.emailTimes.filter((time) => time > now - DAY_MS);
+    const gap = stored.sendFailed ? RETRY_AFTER_FAILURE_MS : options.resendMinutes * 60_000;
+    const cooling = recent.some((time) => time > now - gap);
+    // A newsletter not mentioned yet is worth an email even this soon; otherwise it would be lost.
     if (
       recent.length >= options.emailsPerAddressPerDay ||
-      recent.some((time) => time > now - options.resendMinutes * 60_000)
+      (cooling && requested.every((newsletter) => stored.asked.includes(newsletter)))
     ) {
       return;
     }
 
-    const next: Subscriber = { ...stored, updatedAt: new Date(now).toISOString(), emailTimes: [...recent, now] };
+    const next: Subscriber = {
+      ...stored,
+      updatedAt: at,
+      emailTimes: [...recent, now],
+      asked: cooling ? [...new Set([...stored.asked, ...requested])] : requested,
+      sendFailed: false,
+    };
     let message: MessageBody;
     const wanted = requested.filter((newsletter) => !stored.subscriptions[newsletter]);
     if (wanted.length === 0) {
-      message = alreadySubscribedMessage(ctx.site.name, names(requested));
+      message = alreadySubscribedMessage({ ...context, newsletters: names(requested) });
     } else {
-      // A new link replaces the old one, so it also covers what the old one would have confirmed.
-      const waiting = (stored.tokenExpiresAt ?? 0) > now ? stored.tokenNewsletters : [];
-      const token = createToken();
+      const since =
+        stored.pendingSince !== null && now < stored.pendingSince + MAX_PENDING_MS ? stored.pendingSince : now;
+      // What an unexpired link would have confirmed stays in the next one.
+      const live = since === stored.pendingSince && (stored.tokenExpiresAt ?? 0) > now ? stored.pending : {};
+      const { version } = options.consent;
+      // This email lists everything waiting and shows the current wording, so each entry records that.
+      const pending: Record<string, ConsentRequest> = {};
+      for (const [newsletter, earlier] of Object.entries(live)) {
+        pending[newsletter] = { ...earlier, requestedAt: at, textVersion: version };
+      }
+      for (const newsletter of wanted) pending[newsletter] = { requestedAt: at, textVersion: version, source: request.source };
+      // The same link again, unless it would now confirm more, or under other wording.
+      const reuse =
+        stored.token !== null &&
+        wanted.every((newsletter) => newsletter in live) &&
+        Object.values(live).every(({ textVersion }) => textVersion === version);
+      const token = reuse ? await vault.open(stored.token!, `${id}:token`) : createToken();
+      next.pending = pending;
+      next.pendingSince = since;
       next.tokenHash = await sha256(token);
-      next.tokenNewsletters = [...new Set([...waiting, ...wanted])];
-      next.tokenExpiresAt = now + options.confirmHours * 60 * 60 * 1000;
+      next.token = await vault.seal(token, `${id}:token`);
+      next.tokenExpiresAt = Math.min(now + options.confirmHours * HOUR_MS, since + MAX_PENDING_MS);
       message = confirmationMessage(
-        ctx.site.name,
-        names(next.tokenNewsletters),
+        { ...context, newsletters: names(Object.keys(pending)) },
         ctx.url(`${options.pagePath}?token=${token}`),
-        options.confirmHours,
+        options.consent.text,
+        Math.max(1, Math.floor((next.tokenExpiresAt - now) / HOUR_MS)),
       );
     }
     // Saved before sending, so that of several simultaneous requests only one sends.
@@ -150,10 +245,9 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
     try {
       await send(email, message);
     } catch (error) {
-      // Put things back: the person can try again straight away, and an earlier link still works.
-      if (current) await subscribers.compareAndSet(id, written.revision, current.value);
-      else await subscribers.compareAndDelete(id, written.revision);
-      ctx.log.error("newsletter email failed", { error: String(error).replaceAll(email, "[address]") });
+      // The message may still arrive, so its link and the attempt stay; only the retry comes sooner.
+      await subscribers.compareAndSet(id, written.revision, { ...next, sendFailed: true });
+      ctx.log.error("newsletter email failed", { error: errorName(error) });
       throw new PluginRouteError("SEND_FAILED", "The email could not be sent, try again later", 502);
     }
     return;
@@ -175,15 +269,15 @@ export async function confirm(ctx: RouteContext, config: SignupConfig, token: un
     if (!current || current.value.tokenHash !== tokenHash || (current.value.tokenExpiresAt ?? 0) <= now) return false;
     const confirmedAt = new Date(now).toISOString();
     const subscriptions = { ...current.value.subscriptions };
-    for (const newsletter of current.value.tokenNewsletters) subscriptions[newsletter] ??= confirmedAt;
+    for (const [newsletter, request] of Object.entries(current.value.pending)) {
+      subscriptions[newsletter] = { ...request, confirmedAt };
+    }
     const written = await subscribers.compareAndSet(match.id, current.revision, {
       ...current.value,
+      ...NO_PENDING,
       status: "active",
       updatedAt: confirmedAt,
       subscriptions,
-      tokenHash: null,
-      tokenNewsletters: [],
-      tokenExpiresAt: null,
     });
     if (written.applied) return true;
   }

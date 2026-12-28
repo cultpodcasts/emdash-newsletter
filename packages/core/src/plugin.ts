@@ -10,8 +10,8 @@ import {
 import { resolveOptions, type NewsletterOptions } from "./options.js";
 import type { EmailProvider } from "./provider.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
-import { confirm, signup, type SignupConfig } from "./signup.js";
-import { SUBSCRIBER_INDEXES } from "./subscribers.js";
+import { confirm, errorName, PURGE_TASK, signup, type SignupConfig } from "./signup.js";
+import { purgeExpiredSignups, SUBSCRIBER_INDEXES, type Subscribers } from "./subscribers.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter";
 /** Unscoped: it is part of every route URL. */
@@ -29,13 +29,21 @@ export interface DescriptorOptions extends NewsletterOptions {
 /** For `emdash({ plugins: [newsletter()] })` in astro.config.mjs. */
 export function newsletter({ entrypoint, ...options }: DescriptorOptions = {}): PluginDescriptor<NewsletterOptions> {
   resolveOptions(options); // fails the build, not the first signup
-  return { id: PLUGIN_ID, version: VERSION, entrypoint: entrypoint ?? PACKAGE_NAME, options };
+  return {
+    id: PLUGIN_ID,
+    version: VERSION,
+    // EmDash writes this unescaped into an import statement, where a Windows path's backslashes would be lost.
+    entrypoint: entrypoint?.replaceAll("\\", "/") ?? PACKAGE_NAME,
+    options,
+  };
 }
 
 export interface PluginDependencies {
   providers?: EmailProvider[];
   /** For tests. */
   now?: () => number;
+  /** How long to wait for a provider. Defaults to 10 seconds. */
+  sendTimeoutMs?: number;
 }
 
 interface FormEntry {
@@ -69,23 +77,27 @@ function settingsSchema(providers: EmailProvider[]): Record<string, SettingField
 
 export function createNewsletterPlugin(
   options: NewsletterOptions = {},
-  { providers = [], now = Date.now }: PluginDependencies = {},
+  { providers = [], now = Date.now, sendTimeoutMs = 10_000 }: PluginDependencies = {},
 ): ResolvedPlugin {
   const ids = providers.map(({ id }) => id);
   if (ids.some((id) => !/^[a-z0-9-]+$/.test(id)) || new Set(ids).size !== ids.length) {
     throw new Error("newsletter: provider ids must be unique, lower-case letters, digits and hyphens");
   }
-  const config: SignupConfig = { options: resolveOptions(options), providers, now };
+  const config: SignupConfig = { options: resolveOptions(options), providers, now, sendTimeoutMs };
   const allowedHosts = [...new Set(providers.flatMap((provider) => provider.allowedHosts ?? []))];
 
   /** Plain HTML forms get sent back to the site's page, since plugin routes cannot return HTML. */
   const redirect = (result: string) =>
     pluginResponse({ status: 303, headers: { location: `${config.options.pagePath}?result=${result}` } });
-  const redirecting = async (work: () => Promise<string>) => {
+  const redirecting = async (ctx: RouteContext, work: () => Promise<string>) => {
     try {
       return redirect(await work());
     } catch (error) {
-      if (!(error instanceof PluginRouteError)) throw error;
+      // A form user must get a page, not EmDash's JSON error.
+      if (!(error instanceof PluginRouteError)) {
+        ctx.log.error("newsletter form request failed", { error: errorName(error) });
+        return redirect("unavailable");
+      }
       return redirect(error.status === 429 ? "rate-limited" : error.status === 400 ? "invalid-signup" : "unavailable");
     }
   };
@@ -100,6 +112,11 @@ export function createNewsletterPlugin(
       counters: { indexes: COUNTER_INDEXES },
     },
     admin: { settingsSchema: settingsSchema(providers) },
+    hooks: {
+      cron: async (event, ctx) => {
+        if (event.name === PURGE_TASK) await purgeExpiredSignups(ctx.storage["subscribers"] as Subscribers, now());
+      },
+    },
     routes: {
       signup: {
         public: true,
@@ -111,6 +128,7 @@ export function createNewsletterPlugin(
             email: input["email"],
             newsletters: input["newsletters"],
             website: input["website"],
+            source: "json",
           });
           return { ok: true };
         },
@@ -121,11 +139,12 @@ export function createNewsletterPlugin(
         request: { body: "form-data", maxBytes: 8192 },
         response: "raw",
         handler: (ctx: RouteContext) =>
-          redirecting(async () => {
+          redirecting(ctx, async () => {
             await signup(ctx, config, {
               email: formValues(ctx.input, "email")[0],
               newsletters: formValues(ctx.input, "newsletter"),
               website: formValues(ctx.input, "website")[0],
+              source: "form",
             });
             return "check-email";
           }),
@@ -137,7 +156,7 @@ export function createNewsletterPlugin(
         request: { body: "form-data", maxBytes: 1024 },
         response: "raw",
         handler: (ctx: RouteContext) =>
-          redirecting(async () =>
+          redirecting(ctx, async () =>
             (await confirm(ctx, config, formValues(ctx.input, "token")[0])) ? "confirmed" : "invalid-link",
           ),
       },

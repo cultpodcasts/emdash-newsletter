@@ -4,7 +4,7 @@ import { PLUGIN_ID } from "./plugin.js";
 const MESSAGES: Record<string, [title: string, text: string]> = {
   "check-email": ["Check your email", "We have sent you an email. Follow the link in it to finish."],
   confirmed: ["Subscription confirmed", "You are subscribed."],
-  "invalid-link": ["Link not valid", "This link has expired or has already been used. Sign up again to get a new one."],
+  "invalid-link": ["Link not valid", "This link has expired or has already been used. If you have already pressed Confirm, you are subscribed. Otherwise sign up again."],
   "invalid-signup": ["Signup not accepted", "Check the email address and try again."],
   "rate-limited": ["Too many signups", "Please try again later."],
   unavailable: ["Signup unavailable", "Please try again later."],
@@ -24,6 +24,7 @@ export function GET({ url }: { url: URL }): Response {
     title = "Confirm your subscription";
     content =
       `<form method="post" action="/_emdash/api/plugins/${PLUGIN_ID}/confirm">` +
+      `<p>Press Confirm to agree to what the email that brought you here describes.</p>` +
       `<input type="hidden" name="token" value="${token}"><button type="submit">Confirm</button></form>`;
   } else {
     const message = token === null && Object.hasOwn(MESSAGES, result) ? MESSAGES[result] : undefined;
@@ -45,7 +46,7 @@ export function GET({ url }: { url: URL }): Response {
       "cache-control": "no-store",
       // "no-referrer" would make the browser send "Origin: null", which EmDash rejects.
       "referrer-policy": "same-origin",
-      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
     },
   });
 }

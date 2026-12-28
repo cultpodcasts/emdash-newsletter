@@ -1,44 +1,98 @@
 import type { StorageCollection } from "emdash";
+type WhereClause = NonNullable<NonNullable<Parameters<Subscribers["query"]>[0]>["where"]>;
+import type { Sealed } from "./vault.js";
+
+/** Which way a signup arrived. */
+export type SignupSource = "form" | "json";
+
+/** A request for one newsletter that has not been confirmed yet. */
+export interface ConsentRequest {
+  /** When the latest email asking to confirm it was sent. */
+  requestedAt: string;
+  /** Version of the consent wording shown in that email. */
+  textVersion: string;
+  source: SignupSource;
+}
+
+/** Proof that the person agreed to one newsletter. */
+export interface Consent extends ConsentRequest {
+  confirmedAt: string;
+}
 
 /**
- * One document per address, stored under the SHA-256 of the address, so one compare-and-set
+ * One document per address, stored under a keyed hash of the address, so one compare-and-set
  * changes everything about a subscriber and no address can be stored twice.
  */
 export interface Subscriber {
-  email: string;
+  /** The address, encrypted with the document id as context. */
+  email: Sealed;
+  keyId: string;
   /** "active" once any subscription is confirmed. */
   status: "pending" | "active";
   createdAt: string;
   updatedAt: string;
-  /** Confirmed subscriptions: newsletter id to the time it was confirmed. */
-  subscriptions: Record<string, string>;
-  /** SHA-256 of the outstanding confirmation token; the token itself is only ever in the email. */
+  /** Confirmed subscriptions by newsletter id. */
+  subscriptions: Record<string, Consent>;
+  /** What the outstanding token confirms, by newsletter id. */
+  pending: Record<string, ConsentRequest>;
+  /** When the oldest unconfirmed request was made; it is deleted within 7 days of this. */
+  pendingSince: number | null;
+  /** SHA-256 of the outstanding confirmation token. */
   tokenHash: string | null;
-  /** What that token confirms. */
-  tokenNewsletters: string[];
+  /** The token encrypted, so that a resend carries the same link as the earlier email. */
+  token: Sealed | null;
   tokenExpiresAt: number | null;
-  /** When emails were sent to this address in the last 24 hours, for the resend limits. */
+  /** When emails were sent, or tried, in the last 24 hours, for the resend limits. */
   emailTimes: number[];
+  /** Newsletters named by signups emailed within the current resend gap. */
+  asked: string[];
+  sendFailed: boolean;
 }
 
-export const SUBSCRIBER_INDEXES = ["status", "createdAt", "tokenHash", "tokenExpiresAt"];
+export const SUBSCRIBER_INDEXES = ["status", "createdAt", "tokenHash", "tokenExpiresAt", "pendingSince"];
 
 export type Subscribers = StorageCollection<Subscriber>;
 
-export const DAY_MS = 24 * 60 * 60 * 1000;
+export const HOUR_MS = 60 * 60 * 1000;
+export const DAY_MS = 24 * HOUR_MS;
 
-/** Deletes a batch of signups that were never confirmed, so their addresses are not kept. */
-export async function purgeExpiredSignups(subscribers: Subscribers, now: number): Promise<void> {
-  const { items } = await subscribers.query({
-    where: { status: "pending", tokenExpiresAt: { lt: now } },
-    limit: 100,
-  });
-  for (const { id } of items) {
-    const current = await subscribers.getVersioned(id);
-    if (!current) continue;
-    const { status, tokenExpiresAt, emailTimes } = current.value;
-    // Kept while its emails still count towards the daily limit.
-    if (status !== "pending" || (tokenExpiresAt ?? now) >= now || emailTimes.some((t) => t > now - DAY_MS)) continue;
+/** How often the scheduled purge runs. */
+export const PURGE_EVERY_MS = HOUR_MS;
+/** An unconfirmed request is due for deletion this long after it was made: 7 days, less one purge interval. */
+export const MAX_PENDING_MS = 7 * DAY_MS - PURGE_EVERY_MS;
+
+export const NO_PENDING = { pending: {}, pendingSince: null, tokenHash: null, token: null, tokenExpiresAt: null };
+
+/**
+ * Deletes signups that were never confirmed, and drops unconfirmed requests from subscribers.
+ * Needs no key. `maxBatches` bounds the work when run as part of a request.
+ */
+export async function purgeExpiredSignups(subscribers: Subscribers, now: number, maxBatches = Infinity): Promise<void> {
+  const tooOld = { lte: now - MAX_PENDING_MS };
+  const expired = { lte: now };
+  const clauses: WhereClause[] = [{ pendingSince: tooOld }, { tokenExpiresAt: expired }];
+  for (const where of clauses) {
+    let cursor: string | undefined;
+    for (let batch = 0; batch < maxBatches; batch++) {
+      const page = await subscribers.query({ where, limit: 100, ...(cursor ? { cursor } : {}) });
+      for (const { id } of page.items) await purgeOne(subscribers, id, now);
+      cursor = page.hasMore ? page.cursor : undefined;
+      if (!cursor) break;
+    }
+  }
+}
+
+async function purgeOne(subscribers: Subscribers, id: string, now: number): Promise<void> {
+  const current = await subscribers.getVersioned(id);
+  if (!current) return;
+  const record = current.value;
+  const tooOld = record.pendingSince !== null && record.pendingSince <= now - MAX_PENDING_MS;
+  const expired = record.tokenExpiresAt !== null && record.tokenExpiresAt <= now;
+  if (!tooOld && !expired) return;
+  if (record.status === "active") {
+    await subscribers.compareAndSet(id, current.revision, { ...record, ...NO_PENDING });
+  } else if (tooOld || !record.emailTimes.some((time) => time > now - DAY_MS)) {
+    // An expired signup is otherwise kept while its emails still count towards the daily limit.
     await subscribers.compareAndDelete(id, current.revision);
   }
 }

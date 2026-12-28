@@ -21,6 +21,8 @@ export interface ProviderContext {
   settings: Record<string, unknown>;
   /** HTTP limited to the hosts in `allowedHosts`. */
   fetch: (url: string, init?: RequestInit) => Promise<Response>;
+  /** Aborted when the plugin gives up waiting. `fetch` already uses it. */
+  signal: AbortSignal;
 }
 
 /** A delivery service. Each provider lives in its own package and is passed to `createNewsletterPlugin`. */
