@@ -1,7 +1,7 @@
 {
   "name": "@cultpodcasts/emdash-newsletter",
   "version": "0.0.1",
-  "description": "Core newsletter plugin for EmDash CMS",
+  "description": "Core newsletter plugin for EmDash CMS (scaffold, no features yet)",
   "license": "MIT",
   "type": "module",
   "exports": {

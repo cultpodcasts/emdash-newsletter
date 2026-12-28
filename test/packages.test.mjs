@@ -38,12 +38,12 @@ test("classifyView tells published from missing and fails on other errors", () =
   assert.throws(() => classifyView({ status: 1, stdout: "", stderr: "npm error code E401" }));
 });
 
-const [core, ...providers] = readManifests();
+const [core, ...transports] = readManifests();
 const toNumber = (version) => version.split(".").reduce((total, part) => total * 1e6 + Number(part), 0);
 
-test("every package version is a plain release and every provider accepts the core version", () => {
-  for (const { version } of [core, ...providers]) assert.ok(isReleaseVersion(version), version);
-  for (const { name, peerDependencies } of providers) {
+test("every package version is a plain release and every transport accepts the core version", () => {
+  for (const { version } of [core, ...transports]) assert.ok(isReleaseVersion(version), version);
+  for (const { name, peerDependencies } of transports) {
     const range = peerDependencies[core.name];
     const [, min, max] = range.match(/^>=(\d+\.\d+\.\d+) <(\d+\.\d+\.\d+)$/) ?? assert.fail(`${name}: ${range}`);
     assert.ok(toNumber(core.version) >= toNumber(min) && toNumber(core.version) < toNumber(max), name);

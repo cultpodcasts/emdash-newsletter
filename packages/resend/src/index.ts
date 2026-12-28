@@ -1,2 +1,2 @@
-// Placeholder: no features yet. See the README for which ticket fills this in.
+// Placeholder: no features yet. See the repository README.
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter-resend";
