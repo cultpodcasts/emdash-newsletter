@@ -1,0 +1,20 @@
+{
+  "name": "emdash-newsletter-workspace",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22.23.5"
+  },
+  "scripts": {
+    "build": "tsc -b packages/core packages/ses packages/postmark packages/resend",
+    "test": "npm run build && node --test \"test/*.test.mjs\"",
+    "pack:check": "npm pack --dry-run --workspaces",
+    "publish:github": "node scripts/publish.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.3"
+  }
+}
