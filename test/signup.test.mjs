@@ -623,3 +623,28 @@ test("sends through Amazon SES with the settings saved in the admin, the key enc
   assert.ok(s.logs.some((line) => line.includes("SesRecipientNotVerified")));
   assert.ok(!s.logs.join().includes(EMAIL));
 });
+
+test("SES settings that are missing or malformed store and count nothing; fixing them is enough", async () => {
+  const calls = [];
+  const s = await site({
+    transports: [sesTransport()],
+    options: { emailsPerAddressPerDay: 1, signupsPerHour: 1 },
+    settings: { fromAddress: "news@example.com", ses_region: "eu-west-2", ses_accessKeyId: "AKIAEXAMPLE" },
+    http: {
+      fetch: async (url) => {
+        calls.push(url);
+        return Response.json({ MessageId: "abc" });
+      },
+    },
+  });
+  for (let n = 0; n < 4; n++) assert.equal((await s.signup({ email: EMAIL })).error.code, "UNAVAILABLE");
+  assert.equal(await s.signupForm([["email", EMAIL], ["newsletter", "weekly"]]), "/newsletter?result=unavailable");
+  assert.equal(await s.dump(), "[]");
+  assert.equal(calls.length, 0);
+  assert.ok(s.logs.some((line) => line.includes("SesSettingsInvalid (secret access key)")));
+
+  const access = createSettingsAccess(new OptionsRepository(s.db), PLUGIN_ID, s.plugin.admin.settingsSchema);
+  await access.set("ses_secretAccessKey", "not-a-real-secret-key");
+  assert.deepEqual((await s.signup({ email: EMAIL })).data, { ok: true });
+  assert.equal(calls.length, 1);
+});

@@ -82,7 +82,9 @@ The `ses:FromAddress` condition still limits the sender.
 
 ## Errors
 
-The visitor only sees that the email could not be sent. The server log has `newsletter email failed` with one of these names. Neither the names nor the error messages contain addresses, keys or AWS's own text.
+Missing or malformed settings are caught before anything is stored or counted: the visitor is told signup is not available, the server log has `signup unavailable, check the email transport's settings` with `SesSettingsInvalid (...)`, and signing up works as soon as the settings are fixed.
+
+For every other failure the visitor only sees that the email could not be sent, and the server log has `newsletter email failed` with one of the names below. Neither the names nor the error messages contain addresses, keys or AWS's own text.
 
 | Logged name | Meaning |
 |-------------|---------|
@@ -92,14 +94,14 @@ The visitor only sees that the email could not be sent. The server log has `news
 | `SesAddressNotVerified` | SES named an unverified identity that could not be matched to either. |
 | `SesAccessDeniedForRecipient` | The policy does not cover the recipient's identity (see above). |
 | `SesAccessDeniedException` | The policy does not cover the identity, configuration set or From address. |
-| `SesSignatureDoesNotMatch`, `SesUnrecognizedClientException` | Wrong secret key or access key id, or the server's clock is off. |
+| `SesInvalidSignatureException`, `SesUnrecognizedClientException` | Wrong secret key or access key id, or the server's clock is off. |
 | `SesDailyQuotaExceeded`, `SesSendRateExceeded` | Sending quota. |
 | `SesSendingPausedException`, `SesAccountSuspendedException` | AWS has stopped the account's sending. |
-| `SesUnreachable` | No answer from SES. |
+| `SesUnreachable (...)` | No answer: the network or SES failed, or the request was stopped before leaving the site, by EmDash's address checks or the runtime. The brackets hold the kind of the underlying error. |
 | `TimeoutError` | No answer within the plugin's 10 seconds. |
 | Other `Ses...` | The error type SES returned, or `SesHttp<status>`. |
 
-Nothing is retried automatically: after a timeout SES may already have accepted the message. The visitor can try again after a minute.
+Nothing is retried automatically: after a timeout SES may already have accepted the message. The visitor can try again after a minute, but failed attempts count towards the plugin's `emailsPerAddressPerDay` (3 by default). Once an address has used them up, it is refused for up to 24 hours with no log line, even if the cause has been fixed; a different test address still works.
 
 ## Behaviour
 

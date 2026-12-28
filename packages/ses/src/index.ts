@@ -129,23 +129,29 @@ async function failure(response: Response, message: OutgoingEmail): Promise<SesE
   const code = /^[A-Za-z]{1,64}$/.test(type) ? type : `Http${status}`;
   const detail = String(body["message"] ?? body["Message"] ?? "").toLowerCase();
   const mentions = (value: string) => detail.includes(value.toLowerCase());
+  // Whole addresses only: "ws@example.com" is not mentioned by "news@example.com". A "/" or a quote
+  // may come before one, as in an ARN, and a full stop may end the sentence after it.
+  const namesAddress = (address: string, prefix = "") => {
+    const literal = `${prefix}${address}`.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(?<![a-z0-9.!#$%&*+=?^_\`{|}~@-])${literal}(?![a-z0-9_@-]|\\.[a-z0-9])`).test(detail);
+  };
   const error = (name: string, explanation: string) =>
     new SesError(name, `Amazon SES answered ${status} ${code}: ${explanation}`, status);
 
   if (code === "MessageRejected" && mentions("not verified")) {
-    if (mentions(message.to)) {
+    if (namesAddress(message.to)) {
       return error(
         "SesRecipientNotVerified",
         "the recipient is not verified. In the SES sandbox, verify every recipient in the chosen region, or request production access",
       );
     }
-    if (mentions(message.from.email)) {
+    if (namesAddress(message.from.email)) {
       return error("SesSenderNotVerified", "the From address or its domain is not verified in the chosen region");
     }
     return error("SesAddressNotVerified", "an address or domain is not verified in the chosen region");
   }
   if (code === "AccessDeniedException") {
-    if (mentions(`identity/${message.to}`)) {
+    if (namesAddress(message.to, "identity/")) {
       return error(
         "SesAccessDeniedForRecipient",
         "the IAM policy does not allow sending with the recipient's verified identity, which the SES sandbox can also check",
@@ -180,6 +186,9 @@ export function sesTransport(): EmailTransport {
       secretAccessKey: { type: "secret", label: "Secret access key" },
       configurationSet: { type: "string", label: "Configuration set", description: "Optional." },
     },
+    checkSettings(settings) {
+      readSettings(settings);
+    },
     async send(message, { settings, fetch, signal }) {
       const { region, accessKeyId, secretAccessKey, configurationSet } = readSettings(settings);
       const signed = await new AwsV4Signer({
@@ -201,9 +210,11 @@ export function sesTransport(): EmailTransport {
           body: signed.body as string,
           signal,
         });
-      } catch {
-        // Not retried: SES may already have accepted the message.
-        throw new SesError("SesUnreachable", `Amazon SES could not be reached in ${region}`);
+      } catch (cause) {
+        // Not retried: SES may already have accepted the message. The cause's name, never its text,
+        // tells a refusal inside the site or the runtime apart from a network failure.
+        const kind = cause instanceof Error && /^[A-Za-z]{1,64}$/.test(cause.name) ? ` (${cause.name})` : "";
+        throw new SesError(`SesUnreachable${kind}`, `no answer from Amazon SES in ${region}`);
       }
       if (!response.ok) throw await failure(response, message);
       const sent = (await response.json().catch(() => null)) as { MessageId?: unknown } | null;

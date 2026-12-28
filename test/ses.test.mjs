@@ -127,7 +127,7 @@ for (const [title, name, status, body, headers] of [
   ["daily quota", "SesDailyQuotaExceeded", 400, { message: "Daily message quota exceeded" }, typed("ThrottlingException")],
   ["send rate", "SesSendRateExceeded", 400, { message: "Maximum sending rate exceeded." }, typed("ThrottlingException")],
   ["type in the body", "SesSendingPausedException", 400, { __type: "com.amazonaws.ses#SendingPausedException" }],
-  ["wrong secret", "SesSignatureDoesNotMatch", 403, { message: `no ${TO}` }, typed("SignatureDoesNotMatch")],
+  ["wrong secret", "SesInvalidSignatureException", 403, { message: `no ${TO}` }, typed("InvalidSignatureException")],
   ["not JSON", "SesHttp502", 502, `<html>${TO}</html>`],
   ["address as a type", "SesHttp400", 400, { __type: TO }],
 ]) {
@@ -145,6 +145,30 @@ for (const [title, name, status, body, headers] of [
   });
 }
 
+test("an address is only matched whole", async () => {
+  const name = async (to, type, body) => {
+    const response = () => answer(400, body, typed(type));
+    return (await send({ message: { to }, response }).catch((error) => error)).name;
+  };
+  const rejected = (to, address) => name(to, "MessageRejected", notVerified(address));
+  // The recipient is the end of the From address, or the start of another.
+  assert.equal(await rejected("ws@example.com", FROM), "SesSenderNotVerified");
+  assert.equal(await rejected("reader@example.or", TO), "SesAddressNotVerified");
+  assert.equal(await name("ws@example.com", "AccessDeniedException", denied(FROM)), "SesAccessDeniedException");
+  assert.equal(await name("reader@example.or", "AccessDeniedException", denied(TO)), "SesAccessDeniedException");
+  // Punctuation around a whole address does not hide it.
+  assert.equal(await rejected(TO, `'${TO}'.`), "SesRecipientNotVerified");
+  assert.equal(await rejected("a+b.c@example.org", "other@example.org, a+b.c@example.org."), "SesRecipientNotVerified");
+});
+
+test("checks the settings without a message or a call", () => {
+  const transport = sesTransport();
+  assert.doesNotThrow(() => transport.checkSettings(SETTINGS));
+  assert.throws(() => transport.checkSettings({ ...SETTINGS, secretAccessKey: null }), {
+    name: "SesSettingsInvalid (secret access key)",
+  });
+});
+
 test("a failed connection says so, without the underlying text", async () => {
   await assert.rejects(
     send({
@@ -152,8 +176,12 @@ test("a failed connection says so, without the underlying text", async () => {
         throw new TypeError(`fetch failed for ${TO}`);
       },
     }),
-    (error) => error.name === "SesUnreachable" && !error.message.includes(TO) && !error.cause,
+    (error) => error.name === "SesUnreachable (TypeError)" && !error.message.includes(TO) && !error.cause,
   );
+  const named = (name) => () => {
+    throw Object.assign(new Error("x"), { name });
+  };
+  await assert.rejects(send({ response: named(TO) }), { name: "SesUnreachable" });
 });
 
 test("accepts a 200 without a readable body", async () => {

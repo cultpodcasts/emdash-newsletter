@@ -35,6 +35,12 @@ export interface EmailTransport {
   allowedHosts?: string[];
   /** Admin settings fields. Use type "secret" for keys, which EmDash stores encrypted. */
   settings?: Record<string, SettingField>;
+  /**
+   * Throws if a setting is missing or malformed, without calling the service. A signup is then
+   * answered "not available", with nothing stored or counted against the rate limits. The error's
+   * `name` is logged, so it must not contain a setting's value.
+   */
+  checkSettings?(settings: TransportContext["settings"]): void;
   /** Resolves once the service accepted the message; throws otherwise. */
   send(message: OutgoingEmail, context: TransportContext): Promise<SendResult>;
 }

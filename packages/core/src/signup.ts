@@ -67,7 +67,7 @@ const sendFailed = () => new PluginRouteError("SEND_FAILED", "The email could no
 /** An error's kind only: messages from transports can carry addresses and links. */
 export const errorName = (error: unknown) => (error instanceof Error ? error.name : "unknown");
 
-/** The keys, transport and sender, or an error. Nothing is stored while any is missing. */
+/** The keys, transport and sender, or an error. Nothing is stored while any is missing or refused. */
 async function createMailer(ctx: RouteContext, config: SignupConfig) {
   const { transports } = config;
   let vaults: Vault[] = [];
@@ -94,6 +94,13 @@ async function createMailer(ctx: RouteContext, config: SignupConfig) {
   const settings: Record<string, unknown> = {};
   for (const key of Object.keys(transport.settings ?? {})) {
     settings[key] = await ctx.settings.get(`${transport.id}_${key}`);
+  }
+  // Here, ahead of the rate limit and any storage, so that fixing a setting is enough to sign up.
+  try {
+    transport.checkSettings?.(settings);
+  } catch (error) {
+    ctx.log.error("signup unavailable, check the email transport's settings", { error: errorName(error) });
+    throw unavailable();
   }
   const send = async (to: string, message: MessageBody) => {
     const abort = new AbortController();

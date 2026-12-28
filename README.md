@@ -294,6 +294,8 @@ export const myTransport: EmailTransport = {
 
 The address and body are made up: use your service's API. `send` must throw if the service did not accept the message. Turn off open and click tracking at the service.
 
+A transport may also have `checkSettings(settings)`, which throws when a setting is missing or malformed. Signup is then answered `UNAVAILABLE` before anything is stored or counted, and the log has the error's `name`, which must not contain a setting's value.
+
 ## Testing
 
 `createFakeTransport()` keeps messages in memory and sends nothing:
@@ -313,7 +315,7 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 
 | Symptom | Cause |
 |---------|-------|
-| 503 `UNAVAILABLE` | The server log says what is missing, for example `signup unavailable, missing: site URL, from address`. |
+| 503 `UNAVAILABLE` | The server log says what is missing or wrong, for example `signup unavailable, missing: site URL, from address` or `signup unavailable, check the email transport's settings`. |
 | "Check your email" but nothing arrives | A resend limit, an already confirmed address (which gets a different email), or the transport accepted the message and did not deliver it. |
 | "Link not valid" | The link expired, was used, or was replaced by a newer one. |
 | 403 `CSRF_REJECTED` | The post came from another origin. Use a form or script on the site itself. |
