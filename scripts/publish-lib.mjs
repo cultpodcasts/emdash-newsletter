@@ -1,0 +1,48 @@
+// Publishes every workspace whose version is not yet on GitHub Packages.
+import { readFileSync } from "node:fs";
+
+export const REGISTRY = "https://npm.pkg.github.com";
+// Core first: the providers declare it as a peer dependency.
+export const PACKAGE_DIRS = ["core", "ses", "postmark", "resend"];
+
+// Both flags are needed: an "@cultpodcasts:registry" line in any .npmrc beats a bare
+// --registry, and could send the request to another feed, including npmjs.com.
+const REGISTRY_ARGS = ["--registry", REGISTRY, `--@cultpodcasts:registry=${REGISTRY}`];
+
+export const viewArgs = (name, version) => ["view", `${name}@${version}`, "version", ...REGISTRY_ARGS];
+export const publishArgs = (name) => ["publish", "--workspace", name, ...REGISTRY_ARGS];
+
+/** Prereleases are not supported: the providers' peer range would not accept a prerelease core. */
+export const isReleaseVersion = (version) => /^\d+\.\d+\.\d+$/.test(version);
+
+/** "published" or "missing"; throws on anything else (auth, network). */
+export function classifyView({ status, stdout, stderr }) {
+  if (status === 0) return stdout.trim() ? "published" : "missing";
+  if (/\bE404\b/.test(stderr)) return "missing";
+  throw new Error(`npm view failed (exit ${status}): ${stderr.trim()}`);
+}
+
+export function readManifests() {
+  return PACKAGE_DIRS.map((dir) =>
+    JSON.parse(readFileSync(new URL(`../packages/${dir}/package.json`, import.meta.url), "utf8")),
+  );
+}
+
+/**
+ * `view` runs npm and returns its { status, stdout, stderr }; `publish` runs npm and throws on failure.
+ * Every version is checked before anything is published.
+ */
+export function publishAll({ manifests, view, publish, log = console.log }) {
+  for (const { name, version } of manifests) {
+    if (!isReleaseVersion(version)) {
+      throw new Error(`${name}@${version}: only x.y.z versions can be published (no prereleases)`);
+    }
+  }
+  for (const { name, version } of manifests) {
+    if (classifyView(view(viewArgs(name, version))) === "published") {
+      log(`skip ${name}@${version}: already published`);
+      continue;
+    }
+    publish(publishArgs(name));
+  }
+}

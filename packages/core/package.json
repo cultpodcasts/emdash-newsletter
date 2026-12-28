@@ -12,8 +12,12 @@
   },
   "files": [
     "dist",
-    "src"
+    "src",
+    "!dist/tsconfig.tsbuildinfo"
   ],
+  "scripts": {
+    "prepack": "node ../../scripts/build.mjs core"
+  },
   "engines": {
     "node": ">=22.23.5"
   },

@@ -6,40 +6,44 @@ Newsletter plugin for [EmDash CMS](https://github.com/emdash-cms/emdash), with s
 
 | Package | Folder | Will hold |
 |---------|--------|-----------|
-| \`@cultpodcasts/emdash-newsletter\` | \`packages/core\` | Plugin: subscribers, signup, unsubscribe, sending, MCP tools, provider interface |
-| \`@cultpodcasts/emdash-newsletter-ses\` | \`packages/ses\` | Amazon SES provider |
-| \`@cultpodcasts/emdash-newsletter-postmark\` | \`packages/postmark\` | Postmark provider |
-| \`@cultpodcasts/emdash-newsletter-resend\` | \`packages/resend\` | Resend provider |
+| `@cultpodcasts/emdash-newsletter` | `packages/core` | Plugin: subscribers, signup, unsubscribe, sending, MCP tools, provider interface |
+| `@cultpodcasts/emdash-newsletter-ses` | `packages/ses` | Amazon SES provider |
+| `@cultpodcasts/emdash-newsletter-postmark` | `packages/postmark` | Postmark provider |
+| `@cultpodcasts/emdash-newsletter-resend` | `packages/resend` | Resend provider |
 
 ## Develop
 
 Needs Node 22.23.5 or later.
 
-\`\`\`sh
+```sh
 npm ci
 npm test
 npm run pack:check
-\`\`\`
+```
 
 ## Publish
 
 Packages go to the GitHub Packages npm feed, not npmjs.com.
 
-1. Raise \`version\` in each package you want to release, and merge to \`main\`.
-2. Publish a GitHub release (or run the **Publish packages** workflow on \`main\`).
+1. Raise `version` in each package you want to release, and merge to `main`.
+2. Publish a GitHub release (or run the **Publish packages** workflow on `main`).
 
-Versions already on the feed are skipped. After the first publish, check that each package's visibility is public on GitHub.
+Versions already on the feed are skipped. Each package is rebuilt from a clean `dist/` as it is packed.
+
+Versions must be plain `x.y.z`: prereleases are not supported, and a GitHub pre-release does not publish. The provider packages accept core `>=0.0.1 <0.1.0`; raise that range with each breaking core release.
+
+After the first publish, check that each package's visibility is public on GitHub.
 
 ## Install
 
-GitHub's npm registry needs a token even for public packages. In the consuming project's \`.npmrc\`:
+GitHub's npm registry needs a token even for public packages. In the consuming project's `.npmrc`:
 
-\`\`\`ini
+```ini
 @cultpodcasts:registry=https://npm.pkg.github.com
-//npm.pkg.github.com/:_authToken=\${NODE_AUTH_TOKEN}
-\`\`\`
+//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
+```
 
-Set \`NODE_AUTH_TOKEN\` in the environment to a token with \`read:packages\`. In GitHub Actions, give the job \`packages: read\` and pass \`GITHUB_TOKEN\`. Never commit a token.
+Set `NODE_AUTH_TOKEN` in the environment to a token with `read:packages`. In GitHub Actions, give the job `packages: read` and pass `GITHUB_TOKEN`. Never commit a token.
 
 ## Contributing
 

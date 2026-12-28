@@ -16,6 +16,8 @@ concurrency:
 
 jobs:
   publish:
+    # Prereleases are not supported (see README, "Publish").
+    if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
