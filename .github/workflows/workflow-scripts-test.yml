@@ -1,0 +1,29 @@
+name: Workflow scripts tests
+
+# Tests for .github/scripts (review gate, cultpodcasts/freedomtimes#248). No paths filter, so the
+# check reports on every PR to main and can be a required check. Separate from ci.yml: `npm test`
+# covers test/*.test.mjs only, and these .cjs tests need no npm install.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Workflow scripts tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: node --test '.github/scripts/*.test.cjs'
