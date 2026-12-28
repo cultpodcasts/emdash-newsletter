@@ -2,7 +2,7 @@
   "name": "@cultpodcasts/emdash-newsletter-ses",
   "version": "0.0.1",
   "description": "Amazon SES provider for the EmDash newsletter plugin",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "module",
   "exports": {
     ".": {

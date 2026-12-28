@@ -47,4 +47,4 @@ Set `NODE_AUTH_TOKEN` in the environment to a token with `read:packages`. In Git
 
 ## Contributing
 
-This repo is public: never commit keys, tokens or subscriber data. No licence has been chosen yet.
+This repo is public: never commit keys, tokens or subscriber data. Released under the [MIT licence](LICENSE).

@@ -2,7 +2,7 @@
   "name": "@cultpodcasts/emdash-newsletter-postmark",
   "version": "0.0.1",
   "description": "Postmark provider for the EmDash newsletter plugin",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "module",
   "exports": {
     ".": {

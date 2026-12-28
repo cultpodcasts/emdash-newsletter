@@ -88,3 +88,11 @@ test("publishAll refuses a prerelease before publishing anything", () => {
   assert.throws(() => publishAll({ manifests: withPrerelease, ...npm }), /no prereleases/);
   assert.deepEqual(npm.calls, []);
 });
+
+test("every package ships the repo's MIT licence", () => {
+  const licence = readFileSync("LICENSE", "utf8");
+  for (const dir of PACKAGE_DIRS) {
+    assert.equal(readFileSync(`packages/${dir}/LICENSE`, "utf8"), licence);
+    assert.equal(JSON.parse(readFileSync(`packages/${dir}/package.json`, "utf8")).license, "MIT");
+  }
+});
