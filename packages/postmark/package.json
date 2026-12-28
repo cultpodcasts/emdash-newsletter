@@ -1,0 +1,36 @@
+{
+  "name": "@cultpodcasts/emdash-newsletter-postmark",
+  "version": "0.0.1",
+  "description": "Postmark email transport for the EmDash newsletter plugin (scaffold, no features yet)",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "!dist/tsconfig.tsbuildinfo"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/build.mjs postmark"
+  },
+  "engines": {
+    "node": ">=22.23.5"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cultpodcasts/emdash-newsletter.git",
+    "directory": "packages/postmark"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "@cultpodcasts:registry": "https://npm.pkg.github.com"
+  },
+  "peerDependencies": {
+    "@cultpodcasts/emdash-newsletter": ">=0.0.1 <0.1.0"
+  }
+}

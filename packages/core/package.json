@@ -1,0 +1,33 @@
+{
+  "name": "@cultpodcasts/emdash-newsletter",
+  "version": "0.0.1",
+  "description": "Core newsletter plugin for EmDash CMS (scaffold, no features yet)",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "!dist/tsconfig.tsbuildinfo"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/build.mjs core"
+  },
+  "engines": {
+    "node": ">=22.23.5"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cultpodcasts/emdash-newsletter.git",
+    "directory": "packages/core"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "@cultpodcasts:registry": "https://npm.pkg.github.com"
+  }
+}

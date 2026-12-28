@@ -1,0 +1,21 @@
+{
+  "name": "emdash-newsletter-workspace",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22.23.5"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "npm run build && node --test \"test/*.test.mjs\"",
+    "pack:check": "npm pack --dry-run --workspaces",
+    "publish:github": "node scripts/publish.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.3"
+  }
+}
