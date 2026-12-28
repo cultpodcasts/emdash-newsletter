@@ -123,15 +123,29 @@ export default defineConfig({
 
 ### 4. Add the confirmation page
 
-The emailed link opens `/newsletter`:
+The emailed link opens `/newsletter`. Add the integration that serves it, in `astro.config.mjs`:
+
+```js
+import { newsletterPages } from "@cultpodcasts/emdash-newsletter/astro";
+
+export default defineConfig({
+  // ...
+  integrations: [
+    // ...
+    newsletterPages(),
+  ],
+});
+```
+
+If you set the plugin's `pagePath`, pass the same one: `newsletterPages({ pagePath: "/subscribe" })`.
+
+To add the page yourself instead, leave the integration out and re-export it:
 
 ```ts
 // src/pages/newsletter.ts
 export { GET } from "@cultpodcasts/emdash-newsletter/page";
 export const prerender = false;
 ```
-
-The package also has an Astro integration, `newsletterPages()` from `@cultpodcasts/emdash-newsletter/astro`, that adds this page for you. **Use the file above instead for now:** with the integration, `astro build` failed with `Invalid URL` (seen with Astro 7.5.3 and `@astrojs/node`).
 
 ### 5. Set the encryption key
 
@@ -185,7 +199,7 @@ Passed to `newsletter()`. They are built into the site's code: never put a key o
 | `newsletters` | `[{ id: "weekly", name: "Weekly round-up" }]` | What people can sign up to. An `id` is 1 to 32 lower-case letters, digits or hyphens; never change one. |
 | `consent` | version `1` | `{ version, text }`: the wording shown in the confirmation email. Only the version is saved with each consent, so keep a record of each wording and change `version` whenever `text` changes. |
 | `privacyUrl` | none | Your privacy notice, an http(s) URL or a site path, linked from emails. |
-| `pagePath` | `/newsletter` | Path of the confirmation page. Your page file (or `newsletterPages()`) must match it. |
+| `pagePath` | `/newsletter` | Path of the confirmation page. `newsletterPages()` (or your page file) must match it. |
 | `confirmHours` | 48 | How long a confirmation link works, at most 168. |
 | `resendMinutes` | 10 | Shortest gap between two emails to one address. A signup naming another newsletter is still emailed. |
 | `emailsPerAddressPerDay` | 3 | Most emails to one address in 24 hours. Past it a signup sends and records nothing new, though the visitor still sees "check your email". |
@@ -300,7 +314,6 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 | Symptom | Cause |
 |---------|-------|
 | 503 `UNAVAILABLE` | The server log says what is missing, for example `signup unavailable, missing: site URL, from address`. |
-| `astro build` fails with `Invalid URL` | `newsletterPages()`: use the page file from step 4. |
 | "Check your email" but nothing arrives | A resend limit, an already confirmed address (which gets a different email), or the transport accepted the message and did not deliver it. |
 | "Link not valid" | The link expired, was used, or was replaced by a newer one. |
 | 403 `CSRF_REJECTED` | The post came from another origin. Use a form or script on the site itself. |

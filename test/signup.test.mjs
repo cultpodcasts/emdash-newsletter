@@ -3,6 +3,7 @@
 // and CSRF (EmDash's HTTP layer), so routes are given already-parsed input.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { createNewsletterPlugin, newsletter, PLUGIN_ID, VERSION } from "@cultpodcasts/emdash-newsletter";
 import { newsletterPages } from "@cultpodcasts/emdash-newsletter/astro";
 import { GET } from "@cultpodcasts/emdash-newsletter/page";
@@ -563,9 +564,15 @@ test("the descriptor, plugin and Astro integration agree", () => {
   assert.throws(() => newsletter({ privacyUrl: "javascript:alert(1)" }), /privacyUrl/);
   assert.throws(() => newsletter({ confirmHours: 169 }), /168/);
   assert.throws(() => createNewsletterPlugin({}, { transports: [createFakeTransport(), createFakeTransport()] }), /unique/);
+});
+
+test("newsletterPages injects a route Astro can resolve", () => {
   const routes = [];
   newsletterPages().hooks["astro:config:setup"]({ injectRoute: (route) => routes.push(route) });
-  assert.deepEqual(routes, [{ pattern: "/newsletter", entrypoint: "@cultpodcasts/emdash-newsletter/page", prerender: false }]);
+  // Not the package specifier: "astro build" keeps that as the id of an installed package and
+  // then throws "Invalid URL" on new URL("file://" + id).
+  const page = fileURLToPath(import.meta.resolve("@cultpodcasts/emdash-newsletter/page"));
+  assert.deepEqual(routes, [{ pattern: "/newsletter", entrypoint: page, prerender: false }]);
 });
 
 test("the plugin version matches the package", async () => {
