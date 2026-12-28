@@ -13,7 +13,8 @@ import {
   type ConsentRequest,
   type SignupSource,
   type Subscriber,
-  type Subscribers,
+  storeFor,
+  type SubscriberStore,
 } from "./subscribers.js";
 import { openVaults, type Vault } from "./vault.js";
 
@@ -124,7 +125,7 @@ async function checkRateLimit(ctx: RouteContext, options: ResolvedOptions, now: 
   if (overall === "new-window") {
     // A backstop for the scheduled purge; a failure here must not fail the signup.
     try {
-      const subscribers = ctx.storage["subscribers"] as Subscribers;
+      const subscribers = storeFor(ctx);
       await purgeExpiredSignups(subscribers, now, { budgetMs: REQUEST_PURGE_BUDGET_MS, maxBatches: 1 });
     } catch (error) {
       ctx.log.warn("newsletter cleanup failed", { error: errorName(error) });
@@ -143,7 +144,7 @@ export async function ensurePurgeScheduled(ctx: PluginContext): Promise<void> {
 }
 
 /** The address's document, looked for under every key so that adding a key does not duplicate it. */
-async function findRecord(subscribers: Subscribers, vaults: Vault[], email: string) {
+async function findRecord(subscribers: SubscriberStore, vaults: Vault[], email: string) {
   for (const vault of vaults) {
     const id = await vault.idFor(email);
     const current = await subscribers.getVersioned(id);
@@ -169,7 +170,7 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
   await checkRateLimit(ctx, options, now);
   await ensurePurgeScheduled(ctx);
 
-  const subscribers = ctx.storage["subscribers"] as Subscribers;
+  const subscribers = storeFor(ctx);
   const at = new Date(now).toISOString();
   const context = {
     site: ctx.site.name,
@@ -266,7 +267,7 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
 /** Confirms the signup a token belongs to. A token works once; false means it did not. */
 export async function confirm(ctx: RouteContext, config: SignupConfig, token: unknown): Promise<boolean> {
   if (typeof token !== "string" || !TOKEN_PATTERN.test(token)) return false;
-  const subscribers = ctx.storage["subscribers"] as Subscribers;
+  const subscribers = storeFor(ctx);
   const tokenHash = await sha256(token);
   const [match] = (await subscribers.query({ where: { tokenHash }, limit: 1 })).items;
   if (!match) return false;

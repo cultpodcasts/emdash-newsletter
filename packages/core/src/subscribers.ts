@@ -1,5 +1,5 @@
-import type { StorageCollection } from "emdash";
-type WhereClause = NonNullable<NonNullable<Parameters<Subscribers["query"]>[0]>["where"]>;
+import type { PluginContext, StorageCollection } from "emdash";
+type WhereClause = NonNullable<NonNullable<Parameters<SubscriberStore["query"]>[0]>["where"]>;
 import type { Sealed } from "./vault.js";
 
 /** Which way a signup arrived. */
@@ -51,7 +51,14 @@ export interface Subscriber {
 
 export const SUBSCRIBER_INDEXES = ["status", "createdAt", "tokenHash", "tokenExpiresAt", "pendingSince"];
 
-export type Subscribers = StorageCollection<Subscriber>;
+/** What the plugin needs from wherever subscribers are kept. A null revision in `compareAndSet` means insert if absent. */
+export type SubscriberStore = Pick<
+  StorageCollection<Subscriber>,
+  "getVersioned" | "compareAndSet" | "compareAndDelete" | "query"
+>;
+
+/** The store for this site: the plugin's own EmDash storage. */
+export const storeFor = (ctx: PluginContext): SubscriberStore => ctx.storage["subscribers"] as StorageCollection<Subscriber>;
 
 export const HOUR_MS = 60 * 60 * 1000;
 export const DAY_MS = 24 * HOUR_MS;
@@ -72,7 +79,7 @@ export const NO_PENDING = { pending: {}, pendingSince: null, tokenHash: null, to
  * past the age limit go first. `maxBatches` further bounds the work done as part of a request.
  */
 export async function purgeExpiredSignups(
-  subscribers: Subscribers,
+  subscribers: SubscriberStore,
   now: number,
   { budgetMs, maxBatches = Infinity }: { budgetMs: number; maxBatches?: number },
 ): Promise<void> {
@@ -96,7 +103,7 @@ export async function purgeExpiredSignups(
   }
 }
 
-async function purgeOne(subscribers: Subscribers, id: string, now: number): Promise<void> {
+async function purgeOne(subscribers: SubscriberStore, id: string, now: number): Promise<void> {
   const current = await subscribers.getVersioned(id);
   if (!current) return;
   const record = current.value;

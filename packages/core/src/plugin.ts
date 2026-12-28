@@ -11,7 +11,7 @@ import { resolveOptions, type NewsletterOptions } from "./options.js";
 import type { EmailProvider } from "./provider.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
 import { confirm, errorName, PURGE_TASK, signup, type SignupConfig } from "./signup.js";
-import { purgeExpiredSignups, SUBSCRIBER_INDEXES, type Subscribers } from "./subscribers.js";
+import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter";
 /** Unscoped: it is part of every route URL. */
@@ -120,7 +120,7 @@ export function createNewsletterPlugin(
         timeout: purgeBudgetMs + 10_000,
         handler: async (event, ctx) => {
           if (event.name !== PURGE_TASK) return;
-          await purgeExpiredSignups(ctx.storage["subscribers"] as Subscribers, now(), { budgetMs: purgeBudgetMs });
+          await purgeExpiredSignups(storeFor(ctx), now(), { budgetMs: purgeBudgetMs });
         },
       },
     },
