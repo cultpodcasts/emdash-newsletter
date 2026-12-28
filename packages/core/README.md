@@ -51,6 +51,8 @@ Then:
 
 `EMDASH_ENCRYPTION_KEY` takes a comma-separated list: the first key is used for new subscribers, and existing ones are still found and read with the key they were stored under. **Keep every old key for as long as records made under it exist.** Removing one makes those addresses unreadable. There is no tool yet to move records to a new key.
 
+Change the keys on every running instance at once, not in a gradual rollout: instances with and without a new first key can each make a record for the same address.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -61,7 +63,7 @@ Then:
 | `pagePath` | `/newsletter` | Confirmation and result page. Pass the same value to `newsletterPages()`, or the emailed link will not be found. |
 | `confirmHours` | 48 | How long a confirmation link works, at most 168. |
 | `resendMinutes` | 10 | Shortest gap between two emails to one address. |
-| `emailsPerAddressPerDay` | 3 | Most emails to one address in 24 hours. |
+| `emailsPerAddressPerDay` | 3 | Most emails to one address in 24 hours. Past it, a signup sends nothing, and a newsletter not asked for before is not recorded, though the visitor still sees "check your email". |
 | `signupsPerHour` | 100 | Signups from everyone together. |
 
 Options are built into the site's code. Never put a key or secret in them.
@@ -97,7 +99,7 @@ To build the confirmation page yourself, leave out `newsletterPages()`. The link
 
 ## Scheduled purge
 
-Addresses that are never confirmed are deleted within 7 days of the signup, sooner once the link has expired. An hourly EmDash plugin task does this. It is created with the first signup.
+Addresses that are never confirmed are deleted within 7 days of the signup, sooner once the link has expired. An EmDash plugin task does this every 15 minutes. A run works for at most 20 seconds and leaves any rest to the next. It is created with the first signup.
 
 - On Node, EmDash runs the task itself.
 - On Cloudflare, tasks run only if the site's Worker has a `scheduled()` handler and a Cron Trigger. Use EmDash's Worker entry, `@emdash-cms/cloudflare/worker`, and add `"triggers": { "crons": ["*/5 * * * *"] }` to the Wrangler config. **Without this the 7-day limit is not kept** on a quiet site.
@@ -118,7 +120,8 @@ Add a per-visitor control in front of `POST /_emdash/api/plugins/emdash-newslett
 - New, waiting and subscribed addresses get the same answer, so the form does not say who is subscribed. A subscribed address gets a "you are already subscribed" email instead of a link. A request inside the resend limits sends nothing and answers faster, which shows that the address was emailed recently.
 - Confirming takes a button press, so mail scanners that open links confirm nothing.
 - Tokens are random and work once. A resend carries the same link, so an earlier email still works; asking for more newsletters makes a new link.
-- A provider has 10 seconds to answer. A failed send counts towards the limits and can be retried after a minute.
+- A provider has 10 seconds to answer. A failed send counts towards the limits and can be retried after a minute. Until a send succeeds, further requests are answered with `SEND_FAILED`, not "check your email".
+- When a request adds a newsletter, the new link replaces the old one before the email is sent. If that send fails, the earlier link no longer works; trying again sends the new one.
 
 ## Writing a provider
 

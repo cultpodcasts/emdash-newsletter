@@ -43,6 +43,7 @@ async function site({
   providers,
   siteUrl = SITE,
   sendTimeoutMs,
+  purgeBudgetMs,
   breakSettings = false,
 } = {}) {
   const fake = createFakeProvider();
@@ -53,7 +54,7 @@ async function site({
   await runMigrations(db);
   const plugin = createNewsletterPlugin(
     { newsletters: TYPES, ...options },
-    { providers: providers ?? [fake], now: () => clock.now, sendTimeoutMs },
+    { providers: providers ?? [fake], now: () => clock.now, sendTimeoutMs, purgeBudgetMs },
   );
   const record = (level) => (message, data) => logs.push(`${level} ${message} ${JSON.stringify(data)}`);
   const cron = {
@@ -341,7 +342,7 @@ test("unconfirmed signups go on schedule, without any further signup or configur
   await s.signup({ email: "never@example.org" });
   await s.signup({ email: "kept@example.org" });
   await s.confirm(s.token());
-  assert.deepEqual(s.scheduled, [{ name: "purge-unconfirmed", schedule: "17 * * * *" }]);
+  assert.deepEqual(s.scheduled, [{ name: "purge-unconfirmed", schedule: "*/15 * * * *" }]);
   s.clock.now += 49 * HOUR;
   await s.purge();
   assert.deepEqual(await s.addresses(), ["kept@example.org"]);
@@ -359,6 +360,31 @@ test("resending cannot keep an unconfirmed address beyond 7 days", async () => {
   s.clock.now = start + 7 * DAY - HOUR;
   await s.purge();
   assert.equal(await s.count(), 0);
+});
+
+test("a purge run stops at its time budget, and later runs finish the work", async () => {
+  const s = await site({ purgeBudgetMs: 0 });
+  for (let n = 0; n < 3; n++) await s.signup({ email: `reader${n}@example.org` });
+  s.clock.now += 7 * DAY;
+  await s.purge();
+  assert.ok((await s.count()) > 0, "stopped early");
+  await s.purge();
+  await s.purge();
+  assert.equal(await s.count(), 0);
+});
+
+test("the purge hook is given longer than its budget", () => {
+  const { cron } = createNewsletterPlugin().hooks;
+  assert.equal(cron.timeout, 30_000);
+});
+
+test("near the 7-day limit the email says how long the link really lasts", async () => {
+  const s = await site({ options: { confirmHours: 168 } });
+  const start = s.clock.now;
+  await s.signup({ email: EMAIL });
+  s.clock.now = start + 7 * DAY - HOUR - 20 * MINUTE;
+  await s.signup({ email: EMAIL });
+  assert.match(s.fake.sent.at(-1).message.text, /works for 20 minutes\./);
 });
 
 test("an expired request for an extra newsletter is dropped from a subscriber", async () => {
@@ -436,7 +462,7 @@ test("failed sends count towards the limits, keep the link, and can be retried a
   const failed = await s.signup({ email: EMAIL });
   assert.equal(failed.error.code, "SEND_FAILED");
   assert.equal(failed.status, 502);
-  await s.signup({ email: EMAIL });
+  assert.equal((await s.signup({ email: EMAIL })).error.code, "SEND_FAILED", "not a false \"check your email\"");
   assert.equal(messages.length, 1, "not again within the minute");
   s.clock.now += MINUTE;
   await s.signup({ email: EMAIL });
@@ -444,7 +470,11 @@ test("failed sends count towards the limits, keep the link, and can be retried a
   await s.signup({ email: EMAIL });
   s.clock.now += MINUTE;
   failing = false;
-  await s.signup({ email: EMAIL });
+  assert.equal((await s.signup({ email: EMAIL })).error.code, "SEND_FAILED", "the cap is used up and nothing arrived");
+  assert.equal(
+    await s.signupForm([["email", EMAIL], ["newsletter", "weekly"]]),
+    "/newsletter?result=unavailable",
+  );
   assert.equal(messages.length, 3, "three a day, failed or not");
   const tokens = messages.map((m) => m.text.match(/token=([\w-]+)/)[1]);
   assert.equal(new Set(tokens).size, 1);

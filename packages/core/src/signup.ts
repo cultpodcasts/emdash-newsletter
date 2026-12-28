@@ -22,6 +22,7 @@ export interface SignupConfig {
   providers: EmailProvider[];
   now: () => number;
   sendTimeoutMs: number;
+  purgeBudgetMs: number;
 }
 
 export interface SignupRequest {
@@ -33,8 +34,10 @@ export interface SignupRequest {
 }
 
 export const PURGE_TASK = "purge-unconfirmed";
-/** Hourly, at an arbitrary minute; see PURGE_EVERY_MS. */
-const PURGE_SCHEDULE = "17 * * * *";
+/** Every quarter of an hour; see PURGE_EVERY_MS. */
+const PURGE_SCHEDULE = "*/15 * * * *";
+/** The most a signup request spends on the backstop purge. */
+const REQUEST_PURGE_BUDGET_MS = 2_000;
 /** How soon a send that failed may be tried again. */
 const RETRY_AFTER_FAILURE_MS = 60_000;
 
@@ -58,6 +61,7 @@ function requestedNewsletters(value: unknown, { newsletters }: ResolvedOptions):
 }
 
 const unavailable = () => new PluginRouteError("UNAVAILABLE", "Signup is not available", 503);
+const sendFailed = () => new PluginRouteError("SEND_FAILED", "The email could not be sent, try again later", 502);
 
 /** An error's kind only: messages from providers can carry addresses and links. */
 export const errorName = (error: unknown) => (error instanceof Error ? error.name : "unknown");
@@ -120,14 +124,15 @@ async function checkRateLimit(ctx: RouteContext, options: ResolvedOptions, now: 
   if (overall === "new-window") {
     // A backstop for the scheduled purge; a failure here must not fail the signup.
     try {
-      await purgeExpiredSignups(ctx.storage["subscribers"] as Subscribers, now, 1);
+      const subscribers = ctx.storage["subscribers"] as Subscribers;
+      await purgeExpiredSignups(subscribers, now, { budgetMs: REQUEST_PURGE_BUDGET_MS, maxBatches: 1 });
     } catch (error) {
       ctx.log.warn("newsletter cleanup failed", { error: errorName(error) });
     }
   }
 }
 
-/** Creates the hourly purge the first time something is about to be stored. */
+/** Creates the scheduled purge the first time something is about to be stored. */
 export async function ensurePurgeScheduled(ctx: PluginContext): Promise<void> {
   try {
     if (!ctx.cron || (await ctx.cron.list()).some(({ name }) => name === PURGE_TASK)) return;
@@ -151,8 +156,8 @@ async function findRecord(subscribers: Subscribers, vaults: Vault[], email: stri
 /**
  * Records a signup and emails the address. New, waiting and subscribed addresses get the same
  * answer, so the form does not say who is subscribed. Within the resend limits nothing changes
- * and nothing is sent; whether that applies depends only on earlier signups, not on the
- * subscription.
+ * and nothing is sent, and the answer is an error if the last attempt to send failed. Both depend
+ * only on earlier signups, not on the subscription.
  */
 export async function signup(ctx: RouteContext, config: SignupConfig, request: SignupRequest): Promise<void> {
   const { options } = config;
@@ -194,6 +199,8 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
       recent.length >= options.emailsPerAddressPerDay ||
       (cooling && requested.every((newsletter) => stored.asked.includes(newsletter)))
     ) {
+      // Never "check your email" for a message that was not sent.
+      if (stored.sendFailed) throw sendFailed();
       return;
     }
 
@@ -209,8 +216,9 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
     if (wanted.length === 0) {
       message = alreadySubscribedMessage({ ...context, newsletters: names(requested) });
     } else {
+      // A request with under a minute left counts as over.
       const since =
-        stored.pendingSince !== null && now < stored.pendingSince + MAX_PENDING_MS ? stored.pendingSince : now;
+        stored.pendingSince !== null && now < stored.pendingSince + MAX_PENDING_MS - 60_000 ? stored.pendingSince : now;
       // What an unexpired link would have confirmed stays in the next one.
       const live = since === stored.pendingSince && (stored.tokenExpiresAt ?? 0) > now ? stored.pending : {};
       const { version } = options.consent;
@@ -235,7 +243,7 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
         { ...context, newsletters: names(Object.keys(pending)) },
         ctx.url(`${options.pagePath}?token=${token}`),
         options.consent.text,
-        Math.max(1, Math.floor((next.tokenExpiresAt - now) / HOUR_MS)),
+        next.tokenExpiresAt - now,
       );
     }
     // Saved before sending, so that of several simultaneous requests only one sends.
@@ -248,7 +256,7 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
       // The message may still arrive, so its link and the attempt stay; only the retry comes sooner.
       await subscribers.compareAndSet(id, written.revision, { ...next, sendFailed: true });
       ctx.log.error("newsletter email failed", { error: errorName(error) });
-      throw new PluginRouteError("SEND_FAILED", "The email could not be sent, try again later", 502);
+      throw sendFailed();
     }
     return;
   }

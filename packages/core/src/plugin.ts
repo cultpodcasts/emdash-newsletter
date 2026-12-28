@@ -44,6 +44,8 @@ export interface PluginDependencies {
   now?: () => number;
   /** How long to wait for a provider. Defaults to 10 seconds. */
   sendTimeoutMs?: number;
+  /** How long one scheduled purge run works before leaving the rest to the next. Defaults to 20 seconds. */
+  purgeBudgetMs?: number;
 }
 
 interface FormEntry {
@@ -77,13 +79,13 @@ function settingsSchema(providers: EmailProvider[]): Record<string, SettingField
 
 export function createNewsletterPlugin(
   options: NewsletterOptions = {},
-  { providers = [], now = Date.now, sendTimeoutMs = 10_000 }: PluginDependencies = {},
+  { providers = [], now = Date.now, sendTimeoutMs = 10_000, purgeBudgetMs = 20_000 }: PluginDependencies = {},
 ): ResolvedPlugin {
   const ids = providers.map(({ id }) => id);
   if (ids.some((id) => !/^[a-z0-9-]+$/.test(id)) || new Set(ids).size !== ids.length) {
     throw new Error("newsletter: provider ids must be unique, lower-case letters, digits and hyphens");
   }
-  const config: SignupConfig = { options: resolveOptions(options), providers, now, sendTimeoutMs };
+  const config: SignupConfig = { options: resolveOptions(options), providers, now, sendTimeoutMs, purgeBudgetMs };
   const allowedHosts = [...new Set(providers.flatMap((provider) => provider.allowedHosts ?? []))];
 
   /** Plain HTML forms get sent back to the site's page, since plugin routes cannot return HTML. */
@@ -113,8 +115,13 @@ export function createNewsletterPlugin(
     },
     admin: { settingsSchema: settingsSchema(providers) },
     hooks: {
-      cron: async (event, ctx) => {
-        if (event.name === PURGE_TASK) await purgeExpiredSignups(ctx.storage["subscribers"] as Subscribers, now());
+      cron: {
+        // EmDash's default is 5 seconds. A run stops itself well before this.
+        timeout: purgeBudgetMs + 10_000,
+        handler: async (event, ctx) => {
+          if (event.name !== PURGE_TASK) return;
+          await purgeExpiredSignups(ctx.storage["subscribers"] as Subscribers, now(), { budgetMs: purgeBudgetMs });
+        },
       },
     },
     routes: {

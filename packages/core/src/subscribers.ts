@@ -57,17 +57,26 @@ export const HOUR_MS = 60 * 60 * 1000;
 export const DAY_MS = 24 * HOUR_MS;
 
 /** How often the scheduled purge runs. */
-export const PURGE_EVERY_MS = HOUR_MS;
-/** An unconfirmed request is due for deletion this long after it was made: 7 days, less one purge interval. */
-export const MAX_PENDING_MS = 7 * DAY_MS - PURGE_EVERY_MS;
+export const PURGE_EVERY_MS = HOUR_MS / 4;
+/**
+ * An unconfirmed request is due for deletion this long after it was made: 7 days, less an hour, which
+ * is several purge runs.
+ */
+export const MAX_PENDING_MS = 7 * DAY_MS - HOUR_MS;
 
 export const NO_PENDING = { pending: {}, pendingSince: null, tokenHash: null, token: null, tokenExpiresAt: null };
 
 /**
  * Deletes signups that were never confirmed, and drops unconfirmed requests from subscribers.
- * Needs no key. `maxBatches` bounds the work when run as part of a request.
+ * Needs no key. A run stops cleanly once `budgetMs` has passed, and the next one carries on. Signups
+ * past the age limit go first. `maxBatches` further bounds the work done as part of a request.
  */
-export async function purgeExpiredSignups(subscribers: Subscribers, now: number, maxBatches = Infinity): Promise<void> {
+export async function purgeExpiredSignups(
+  subscribers: Subscribers,
+  now: number,
+  { budgetMs, maxBatches = Infinity }: { budgetMs: number; maxBatches?: number },
+): Promise<void> {
+  const deadline = Date.now() + budgetMs;
   const tooOld = { lte: now - MAX_PENDING_MS };
   const expired = { lte: now };
   const clauses: WhereClause[] = [{ pendingSince: tooOld }, { tokenExpiresAt: expired }];
@@ -75,7 +84,12 @@ export async function purgeExpiredSignups(subscribers: Subscribers, now: number,
     let cursor: string | undefined;
     for (let batch = 0; batch < maxBatches; batch++) {
       const page = await subscribers.query({ where, limit: 100, ...(cursor ? { cursor } : {}) });
-      for (const { id } of page.items) await purgeOne(subscribers, id, now);
+      for (const { id } of page.items) {
+        await purgeOne(subscribers, id, now);
+        // Checked after the work, so that every run makes progress.
+        if (Date.now() >= deadline) break;
+      }
+      if (Date.now() >= deadline) break;
       cursor = page.hasMore ? page.cursor : undefined;
       if (!cursor) break;
     }

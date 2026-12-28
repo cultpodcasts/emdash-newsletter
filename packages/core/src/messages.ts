@@ -33,16 +33,19 @@ export function confirmationMessage(
   context: MessageContext,
   url: string,
   consentText: string,
-  hours: number,
+  lifetimeMs: number,
 ): MessageBody {
   const { site, newsletters } = context;
+  // Rounded down, so the link never lasts less than the email says.
+  const [count, unit] =
+    lifetimeMs >= 3_600_000 ? [Math.floor(lifetimeMs / 3_600_000), "hour"] : [Math.floor(lifetimeMs / 60_000), "minute"];
   return body(
     `Confirm your subscription to ${site}`,
     [
       `Someone, hopefully you, asked for this address to receive ${newsletters.join(", ")} from ${site}. By pressing Confirm on the page this link opens, you agree to this:`,
       `"${consentText}"`,
       { url, label: "Confirm your subscription" },
-      `The link works for ${hours} ${hours === 1 ? "hour" : "hours"}. If you did not ask for this, ignore this email and you will not be subscribed.`,
+      `The link works for ${count} ${unit}${count === 1 ? "" : "s"}. If you did not ask for this, ignore this email and you will not be subscribed.`,
     ],
     context,
   );
