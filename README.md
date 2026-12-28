@@ -2,7 +2,9 @@
 
 Newsletter plugin for [EmDash CMS](https://github.com/emdash-cms/emdash), with separate provider packages.
 
-**Status: scaffold.** The packages build and can be published, but have no features yet.
+**Status: in development.** The core package stores subscribers and handles signup with email confirmation; see [its README](packages/core/README.md). The provider packages are still empty.
+
+Data is kept through EmDash's plugin storage, so no particular database is assumed.
 
 | Package | Folder | Will hold |
 |---------|--------|-----------|

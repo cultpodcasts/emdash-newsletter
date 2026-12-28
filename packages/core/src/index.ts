@@ -1,2 +1,4 @@
-// Placeholder: no features yet. See the README for which ticket fills this in.
-export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter";
+export * from "./plugin.js";
+export { WEEKLY_ROUND_UP, type NewsletterOptions, type NewsletterType } from "./options.js";
+export type { EmailProvider, OutgoingEmail, ProviderContext, SendResult } from "./provider.js";
+export type { Subscriber } from "./subscribers.js";
