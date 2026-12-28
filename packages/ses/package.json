@@ -1,7 +1,7 @@
 {
   "name": "@cultpodcasts/emdash-newsletter-ses",
   "version": "0.0.1",
-  "description": "Amazon SES email transport for the EmDash newsletter plugin (placeholder, not implemented yet)",
+  "description": "Amazon SES email transport for the EmDash newsletter plugin (in development)",
   "license": "MIT",
   "type": "module",
   "exports": {
@@ -32,5 +32,8 @@
   },
   "peerDependencies": {
     "@cultpodcasts/emdash-newsletter": ">=0.0.1 <0.1.0"
+  },
+  "dependencies": {
+    "aws4fetch": "^1.0.20"
   }
 }

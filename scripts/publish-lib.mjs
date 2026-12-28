@@ -1,4 +1,5 @@
-// Publishes every workspace whose version is not yet on GitHub Packages.
+// Publishes every workspace whose version is not yet on GitHub Packages, except private ones
+// (the placeholders).
 import { readFileSync } from "node:fs";
 
 export const REGISTRY = "https://npm.pkg.github.com";
@@ -31,15 +32,17 @@ export function readManifests() {
 /**
  * `view` runs npm and returns its { status, stdout, stderr }; `publish` runs npm and throws on failure.
  * Every version is checked first, then `build` runs, before anything is published.
+ * Packages marked `private` are left out.
  */
 export function publishAll({ manifests, build, view, publish, log = console.log }) {
-  for (const { name, version } of manifests) {
+  const releasable = manifests.filter((manifest) => !manifest.private);
+  for (const { name, version } of releasable) {
     if (!isReleaseVersion(version)) {
       throw new Error(`${name}@${version}: only x.y.z versions can be published (no prereleases)`);
     }
   }
   build();
-  for (const { name, version } of manifests) {
+  for (const { name, version } of releasable) {
     if (classifyView(view(viewArgs(name, version))) === "published") {
       log(`skip ${name}@${version}: already published`);
       continue;

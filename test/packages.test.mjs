@@ -89,6 +89,19 @@ test("publishAll refuses a prerelease before publishing anything", () => {
   assert.deepEqual(npm.calls, []);
 });
 
+test("publishAll leaves private packages out", () => {
+  const npm = fakeNpm([]);
+  publishAll({ manifests: [{ name: "@cultpodcasts/c", version: "0.0.1-wip", private: true }], ...npm });
+  assert.deepEqual(npm.calls, ["build"]);
+});
+
+test("only the core and SES packages are released", () => {
+  assert.deepEqual(
+    readManifests().filter((manifest) => !manifest.private).map(({ name }) => name),
+    ["@cultpodcasts/emdash-newsletter", "@cultpodcasts/emdash-newsletter-ses"],
+  );
+});
+
 test("every package ships the repo's MIT licence", () => {
   const licence = readFileSync("LICENSE", "utf8");
   for (const dir of PACKAGE_DIRS) {

@@ -4,7 +4,7 @@ A newsletter signup plugin for [EmDash CMS](https://github.com/emdash-cms/emdash
 
 ## Status: in development
 
-**It does not send newsletters yet, and you should not invite real subscribers with it: there is no way to unsubscribe.** Nothing has been released to the package feed.
+**It does not send newsletters yet, and you should not invite real subscribers with it: there is no way to unsubscribe.** Nothing has been released to the package feed, and nothing has been sent through a real email service.
 
 | Works now | Not built yet |
 |-----------|---------------|
@@ -12,7 +12,8 @@ A newsletter signup plugin for [EmDash CMS](https://github.com/emdash-cms/emdash
 | Signup by HTML form or JSON | Writing and sending newsletters |
 | Confirmation by email, consent records | Subscriber list in the admin |
 | Deletion of unconfirmed signups | Export and erasure of one person |
-| Interface for email transports, and a fake one for tests | Amazon SES, Postmark and Resend transports |
+| Interface for email transports, and a fake one for tests | Postmark and Resend transports |
+| Amazon SES transport (tested only against a fake `fetch`) | Bounce and complaint handling |
 | | MCP tools |
 
 Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not been tried](#what-has-not-been-tried).
@@ -24,12 +25,10 @@ Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not 
 
 | Email transport | State |
 |-----------------|-------|
-| Amazon SES (`packages/ses`) | Empty placeholder package |
+| [Amazon SES](packages/ses/README.md) (`packages/ses`) | Written; not yet tried against AWS |
 | Postmark (`packages/postmark`) | Empty placeholder package |
 | Resend (`packages/resend`) | Empty placeholder package |
 | Your own | Works: [write one](#writing-an-email-transport) |
-
-**So to send real email today you have to write the transport yourself.**
 
 ## Install
 
@@ -42,9 +41,10 @@ Needs Node 22.23.5 or later and an EmDash site on EmDash 1.8.0 or a later 1.x (o
 npm ci
 npm run build
 npm pack --workspace @cultpodcasts/emdash-newsletter
+npm pack --workspace @cultpodcasts/emdash-newsletter-ses
 
-# in your site, with the path to the file just made
-npm install ../emdash-newsletter/cultpodcasts-emdash-newsletter-0.0.1.tgz
+# in your site, with the paths to the files just made
+npm install ../emdash-newsletter/cultpodcasts-emdash-newsletter-0.0.1.tgz ../emdash-newsletter/cultpodcasts-emdash-newsletter-ses-0.0.1.tgz
 ```
 
 After a release, packages will come from the GitHub Packages npm feed, not npmjs.com. That feed needs a token even for public packages. In your site's `.npmrc`:
@@ -54,7 +54,7 @@ After a release, packages will come from the GitHub Packages npm feed, not npmjs
 //npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
 ```
 
-Set `NODE_AUTH_TOKEN` to a personal access token (classic) with `read:packages`, then `npm install @cultpodcasts/emdash-newsletter`. In GitHub Actions, give the job `packages: read` and pass `GITHUB_TOKEN`. Never commit a token.
+Set `NODE_AUTH_TOKEN` to a personal access token (classic) with `read:packages`, then `npm install @cultpodcasts/emdash-newsletter @cultpodcasts/emdash-newsletter-ses`. In GitHub Actions, give the job `packages: read` and pass `GITHUB_TOKEN`. Never commit a token.
 
 ## Set up
 
@@ -62,7 +62,7 @@ This starts from a working EmDash site.
 
 ### 1. Make an email transport
 
-No transport ships with the plugin. To try it out, use one that prints each email to the server's log:
+The core package has no transport. For Amazon SES, install `@cultpodcasts/emdash-newsletter-ses`, follow [its README](packages/ses/README.md) and pass `sesTransport()` in step 2 instead. To try the plugin without an email service, use one that prints each email to the server's log:
 
 ```ts
 // src/console-transport.ts
@@ -294,6 +294,8 @@ export const myTransport: EmailTransport = {
 
 The address and body are made up: use your service's API. `send` must throw if the service did not accept the message. Turn off open and click tracking at the service.
 
+A transport may also have `checkSettings(settings)`, which throws when a setting is missing or malformed. Signup is then answered `UNAVAILABLE` before anything is stored or counted, and the log has the error's `name`, which must not contain a setting's value.
+
 ## Testing
 
 `createFakeTransport()` keeps messages in memory and sends nothing:
@@ -313,7 +315,7 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 
 | Symptom | Cause |
 |---------|-------|
-| 503 `UNAVAILABLE` | The server log says what is missing, for example `signup unavailable, missing: site URL, from address`. |
+| 503 `UNAVAILABLE` | The server log says what is missing or wrong, for example `signup unavailable, missing: site URL, from address` or `signup unavailable, check the email transport's settings`. |
 | "Check your email" but nothing arrives | A resend limit, an already confirmed address (which gets a different email), or the transport accepted the message and did not deliver it. |
 | "Link not valid" | The link expired, was used, or was replaced by a newer one. |
 | 403 `CSRF_REJECTED` | The post came from another origin. Use a form or script on the site itself. |
@@ -325,7 +327,7 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 
 - Cloudflare Workers, including the Cron Trigger and D1.
 - Postgres and libSQL. The plugin uses only EmDash's plugin storage and settings, so it is not tied to a database, but only SQLite has been run.
-- Any real email service.
+- Any real email service, including Amazon SES.
 - Installing from GitHub Packages; the publish workflow has never run.
 - EmDash versions other than 1.8.0.
 
@@ -340,7 +342,7 @@ npm run pack:check
 | Folder | Package |
 |--------|---------|
 | `packages/core` | `@cultpodcasts/emdash-newsletter`, the plugin |
-| `packages/ses` | `@cultpodcasts/emdash-newsletter-ses`, placeholder |
+| `packages/ses` | `@cultpodcasts/emdash-newsletter-ses`, the Amazon SES transport |
 | `packages/postmark` | `@cultpodcasts/emdash-newsletter-postmark`, placeholder |
 | `packages/resend` | `@cultpodcasts/emdash-newsletter-resend`, placeholder |
 
@@ -349,7 +351,7 @@ npm run pack:check
 1. Raise `version` in each package you want to release, and merge to `main`. For core, also raise `VERSION` in `packages/core/src/plugin.ts`; a test checks they match.
 2. Publish a GitHub release, or run the **Publish packages** workflow on `main`.
 
-Versions already on the feed are skipped. `npm run publish:github`, which the workflow runs, rebuilds every package from a clean `dist/` first. Versions must be plain `x.y.z`: prereleases are not supported, and a GitHub pre-release does not publish. The transport packages accept core `>=0.0.1 <0.1.0`; raise that range with each breaking core release. After the first publish, check that each package's visibility is public on GitHub.
+Only core and SES are released: the Postmark and Resend placeholders are marked `private`, which the publish script leaves out. Versions already on the feed are skipped. `npm run publish:github`, which the workflow runs, rebuilds every package from a clean `dist/` first. Versions must be plain `x.y.z`: prereleases are not supported, and a GitHub pre-release does not publish. The transport packages accept core `>=0.0.1 <0.1.0`; raise that range with each breaking core release. After the first publish, check that each package's visibility is public on GitHub.
 
 ## Contributing and licence
 

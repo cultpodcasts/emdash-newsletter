@@ -2,7 +2,11 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "rootDir": "src",
-    "outDir": "dist"
+    "outDir": "dist",
+    // fetch and Web Crypto, without tying the transport to Node.
+    "lib": ["ES2023", "DOM"],
+    // Only our own code is checked, not EmDash's declaration files.
+    "skipLibCheck": true
   },
   "include": [
     "src"

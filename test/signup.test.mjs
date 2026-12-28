@@ -8,6 +8,7 @@ import { createNewsletterPlugin, newsletter, PLUGIN_ID, VERSION } from "@cultpod
 import { newsletterPages } from "@cultpodcasts/emdash-newsletter/astro";
 import { GET } from "@cultpodcasts/emdash-newsletter/page";
 import { createFakeTransport } from "@cultpodcasts/emdash-newsletter/testing";
+import { sesTransport } from "@cultpodcasts/emdash-newsletter-ses";
 import { PluginManager } from "emdash";
 import { runMigrations } from "emdash/db";
 import { createDialect } from "emdash/db/sqlite";
@@ -46,6 +47,7 @@ async function site({
   sendTimeoutMs,
   purgeBudgetMs,
   breakSettings = false,
+  http,
 } = {}) {
   const fake = createFakeTransport();
   const clock = { now: Date.parse("2030-01-01T00:00:00Z") };
@@ -72,6 +74,7 @@ async function site({
         url: (path) => siteUrl + path,
         log: { debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") },
         cron,
+        ...(http ? { http } : {}),
         ...(breakSettings ? { settings: { get: async () => Promise.reject(new Error("storage down")) } } : {}),
       });
   }
@@ -578,4 +581,70 @@ test("newsletterPages injects a route Astro can resolve", () => {
 test("the plugin version matches the package", async () => {
   const { default: manifest } = await import("../packages/core/package.json", { with: { type: "json" } });
   assert.equal(VERSION, manifest.version);
+});
+
+test("sends through Amazon SES with the settings saved in the admin, the key encrypted", async () => {
+  const calls = [];
+  let status = 200;
+  const s = await site({
+    transports: [sesTransport()],
+    settings: {
+      fromAddress: "news@example.com",
+      ses_region: "eu-west-2",
+      ses_accessKeyId: "AKIAEXAMPLE",
+      ses_secretAccessKey: "not-a-real-secret-key",
+    },
+    // Stands in for EmDash's HTTP access, which would look the host up.
+    http: {
+      fetch: async (url, init) => {
+        calls.push({ url, init });
+        return status === 200
+          ? Response.json({ MessageId: "abc" })
+          : Response.json(
+              { message: `Email address is not verified. The following identities failed the check: ${EMAIL}` },
+              { status, headers: { "x-amzn-errortype": "MessageRejected" } },
+            );
+      },
+    },
+  });
+  assert.deepEqual(s.plugin.allowedHosts, sesTransport().allowedHosts);
+  const stored = await s.db.selectFrom("options").selectAll().execute();
+  assert.ok(JSON.stringify(stored).includes("AKIAEXAMPLE"), "the settings are in this table");
+  assert.ok(!JSON.stringify(stored).includes("not-a-real-secret-key"));
+
+  await s.signup({ email: EMAIL });
+  assert.equal(calls[0].url, "https://email.eu-west-2.amazonaws.com/v2/email/outbound-emails");
+  assert.match(calls[0].init.headers.authorization, /Credential=AKIAEXAMPLE\/\d{8}\/eu-west-2\/ses\/aws4_request/);
+  assert.deepEqual(JSON.parse(calls[0].init.body).Destination, { ToAddresses: [EMAIL] });
+
+  status = 400;
+  s.clock.now += DAY;
+  assert.equal((await s.signup({ email: EMAIL })).error.code, "SEND_FAILED");
+  assert.ok(s.logs.some((line) => line.includes("SesRecipientNotVerified")));
+  assert.ok(!s.logs.join().includes(EMAIL));
+});
+
+test("SES settings that are missing or malformed store and count nothing; fixing them is enough", async () => {
+  const calls = [];
+  const s = await site({
+    transports: [sesTransport()],
+    options: { emailsPerAddressPerDay: 1, signupsPerHour: 1 },
+    settings: { fromAddress: "news@example.com", ses_region: "eu-west-2", ses_accessKeyId: "AKIAEXAMPLE" },
+    http: {
+      fetch: async (url) => {
+        calls.push(url);
+        return Response.json({ MessageId: "abc" });
+      },
+    },
+  });
+  for (let n = 0; n < 4; n++) assert.equal((await s.signup({ email: EMAIL })).error.code, "UNAVAILABLE");
+  assert.equal(await s.signupForm([["email", EMAIL], ["newsletter", "weekly"]]), "/newsletter?result=unavailable");
+  assert.equal(await s.dump(), "[]");
+  assert.equal(calls.length, 0);
+  assert.ok(s.logs.some((line) => line.includes("SesSettingsInvalid (secret access key)")));
+
+  const access = createSettingsAccess(new OptionsRepository(s.db), PLUGIN_ID, s.plugin.admin.settingsSchema);
+  await access.set("ses_secretAccessKey", "not-a-real-secret-key");
+  assert.deepEqual((await s.signup({ email: EMAIL })).data, { ok: true });
+  assert.equal(calls.length, 1);
 });
