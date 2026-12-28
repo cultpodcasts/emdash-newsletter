@@ -139,6 +139,8 @@ export default defineConfig({
 
 If you set the plugin's `pagePath`, pass the same one: `newsletterPages({ pagePath: "/subscribe" })`.
 
+Opening a link that has already been used says "Already confirmed". The page asks the plugin through the `locals.emdash` that EmDash gives Astro pages, so it has to be served by the same site.
+
 To add the page yourself instead, leave the integration out and re-export it:
 
 ```ts
@@ -219,7 +221,7 @@ Success is `{ "success": true, "data": { "ok": true } }`. Errors are `{ "success
 
 The HTML form route instead redirects to `pagePath?result=` `check-email`, `invalid-signup`, `rate-limited` or `unavailable`.
 
-To build your own confirmation page: the link is `pagePath?token=...`; post `token` as a form field, from a button, to `/_emdash/api/plugins/emdash-newsletter/confirm`. That redirects to `pagePath?result=confirmed`, `invalid-link` or `unavailable`. Do not give that page `Referrer-Policy: no-referrer`: the browser then sends `Origin: null` and EmDash rejects the post.
+To build your own confirmation page: the link is `pagePath?token=...`; post `token` as a form field, from a button, to `/_emdash/api/plugins/emdash-newsletter/confirm`. That redirects to `pagePath?result=confirmed`, `already-confirmed`, `invalid-link` or `unavailable`. To say before the button is pressed that a link was already used, post `{ "token" }` as JSON to the `token-status` route, which answers `{ "used": true }` or `false`. Do not give that page `Referrer-Policy: no-referrer`: the browser then sends `Origin: null` and EmDash rejects the post.
 
 ## Scheduled purge
 
@@ -253,15 +255,17 @@ The `subscribers` collection holds one document per address:
 - `status` (`pending` or `active`) and created and updated times;
 - per newsletter, the consent: when it was asked for and confirmed, the wording version, and whether it came from the HTML form or JSON;
 - while a confirmation is outstanding, the token as a hash and encrypted, and its expiry;
+- after a confirmation, a hash of the used token and the expiry its link had, so that opening it again says "already confirmed";
 - what the resend limits need: times of recent emails, newsletters just asked for, and whether the last send failed.
 
 The `counters` collection holds one hourly total. The plugin stores no names, IP addresses or open or click tracking.
 
 - The email transport receives each address in order to send to it. Your host's logs may record visitors' IP addresses and the confirmation link's token; that is outside the plugin.
+- The used token's hash is kept only until its link would have expired (`confirmHours` after the email, 48 by default, never more than 7 days), then the purge removes it, within about 15 minutes. It is part of the subscriber's record, so deleting the record removes it too. Only the latest used link is remembered: confirming another one forgets the earlier.
 - Confirmed subscribers are kept indefinitely: there is no unsubscribe or erasure yet.
 - New, waiting and subscribed addresses get the same answer, so the form does not say who is subscribed. A subscribed address gets an "already subscribed" email instead of a link. A request held back by the resend limits answers faster, which can show that the address was emailed recently.
 - Confirming takes a button press, so a mail scanner that only opens links confirms nothing.
-- Tokens are random and work once. A resend carries the same link; asking for more newsletters, or new consent wording, makes a new link and the old one stops working, even if the new email fails to send.
+- Tokens are random and work once; using one again changes nothing. A resend carries the same link; asking for more newsletters, or new consent wording, makes a new link and the old one stops working, even if the new email fails to send.
 - A transport has 10 seconds to answer. A failed send counts towards the limits and can be retried after a minute. Until then, and once the daily limit is used up, the answer is `SEND_FAILED` (on the form, `unavailable`), not "check your email".
 
 ### Changing the key
@@ -317,7 +321,7 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 |---------|-------|
 | 503 `UNAVAILABLE` | The server log says what is missing or wrong, for example `signup unavailable, missing: site URL, from address` or `signup unavailable, check the email transport's settings`. |
 | "Check your email" but nothing arrives | A resend limit, an already confirmed address (which gets a different email), or the transport accepted the message and did not deliver it. |
-| "Link not valid" | The link expired, was used, or was replaced by a newer one. |
+| "Link not valid" | The link expired, is not one of this site's, or was replaced by a newer one. |
 | 403 `CSRF_REJECTED` | The post came from another origin. Use a form or script on the site itself. |
 | 405 on `signup` or `confirm` | These accept POST only. |
 | Unconfirmed signups stay on Cloudflare | No Cron Trigger: see [scheduled purge](#scheduled-purge). |
@@ -326,6 +330,7 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 ## What has not been tried
 
 - Cloudflare Workers, including the Cron Trigger and D1.
+- The "Already confirmed" check on opening a link in a running Astro site; the tests stand in for `locals.emdash`.
 - Postgres and libSQL. The plugin uses only EmDash's plugin storage and settings, so it is not tied to a database, but only SQLite has been run.
 - Any real email service, including Amazon SES.
 - Installing from GitHub Packages; the publish workflow has never run.

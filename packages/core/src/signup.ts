@@ -9,6 +9,7 @@ import {
   HOUR_MS,
   MAX_PENDING_MS,
   NO_PENDING,
+  NO_USED,
   purgeExpiredSignups,
   type ConsentRequest,
   type SignupSource,
@@ -195,6 +196,7 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
       updatedAt: at,
       subscriptions: {},
       ...NO_PENDING,
+      ...NO_USED,
       emailTimes: [],
       asked: [],
       sendFailed: false,
@@ -271,18 +273,35 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
   throw unavailable();
 }
 
-/** Confirms the signup a token belongs to. A token works once; false means it did not. */
-export async function confirm(ctx: RouteContext, config: SignupConfig, token: unknown): Promise<boolean> {
+export type Confirmation = "confirmed" | "already-confirmed" | "invalid-link";
+
+/** Whether this token has already confirmed something, and its link would not yet have expired. */
+const usedBy = (record: Subscriber, tokenHash: string, now: number) =>
+  record.usedTokenHash === tokenHash && (record.usedTokenExpiresAt ?? 0) > now;
+
+/** True for a used link that can still be recognised. Changes nothing. */
+export async function isUsedToken(ctx: RouteContext, config: SignupConfig, token: unknown): Promise<boolean> {
   if (typeof token !== "string" || !TOKEN_PATTERN.test(token)) return false;
+  const usedTokenHash = await sha256(token);
+  const [match] = (await storeFor(ctx).query({ where: { usedTokenHash }, limit: 1 })).items;
+  return !!match && usedBy(match.data, usedTokenHash, config.now());
+}
+
+/** Confirms the signup a token belongs to. A token works once. */
+export async function confirm(ctx: RouteContext, config: SignupConfig, token: unknown): Promise<Confirmation> {
+  if (typeof token !== "string" || !TOKEN_PATTERN.test(token)) return "invalid-link";
   const subscribers = storeFor(ctx);
   const tokenHash = await sha256(token);
   const [match] = (await subscribers.query({ where: { tokenHash }, limit: 1 })).items;
-  if (!match) return false;
+  if (!match) return (await isUsedToken(ctx, config, token)) ? "already-confirmed" : "invalid-link";
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const current = await subscribers.getVersioned(match.id);
     const now = config.now();
-    if (!current || current.value.tokenHash !== tokenHash || (current.value.tokenExpiresAt ?? 0) <= now) return false;
+    if (!current) return "invalid-link";
+    // Another request may have used it since the query above.
+    if (usedBy(current.value, tokenHash, now)) return "already-confirmed";
+    if (current.value.tokenHash !== tokenHash || (current.value.tokenExpiresAt ?? 0) <= now) return "invalid-link";
     const confirmedAt = new Date(now).toISOString();
     const subscriptions = { ...current.value.subscriptions };
     for (const [newsletter, request] of Object.entries(current.value.pending)) {
@@ -291,11 +310,13 @@ export async function confirm(ctx: RouteContext, config: SignupConfig, token: un
     const written = await subscribers.compareAndSet(match.id, current.revision, {
       ...current.value,
       ...NO_PENDING,
+      usedTokenHash: tokenHash,
+      usedTokenExpiresAt: current.value.tokenExpiresAt,
       status: "active",
       updatedAt: confirmedAt,
       subscriptions,
     });
-    if (written.applied) return true;
+    if (written.applied) return "confirmed";
   }
   throw unavailable();
 }

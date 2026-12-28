@@ -42,6 +42,13 @@ export interface Subscriber {
   /** The token encrypted, so that a resend carries the same link as the earlier email. */
   token: Sealed | null;
   tokenExpiresAt: number | null;
+  /**
+   * SHA-256 of the last token that confirmed something, so that opening its link again says so.
+   * Absent on records written before this was kept. Kept only while the link would have worked.
+   * Anything that unsubscribes must clear it with {@link NO_USED}, or delete the record.
+   */
+  usedTokenHash?: string | null;
+  usedTokenExpiresAt?: number | null;
   /** When emails were sent, or tried, in the last 24 hours, for the resend limits. */
   emailTimes: number[];
   /** Newsletters named by signups emailed within the current resend gap. */
@@ -49,7 +56,7 @@ export interface Subscriber {
   sendFailed: boolean;
 }
 
-export const SUBSCRIBER_INDEXES = ["status", "createdAt", "tokenHash", "tokenExpiresAt", "pendingSince"];
+export const SUBSCRIBER_INDEXES = ["status", "createdAt", "tokenHash", "tokenExpiresAt", "pendingSince", "usedTokenHash", "usedTokenExpiresAt"];
 
 /**
  * The record store underneath a future subscriber provider: all the plugin needs from wherever subscriber
@@ -75,9 +82,11 @@ export const PURGE_EVERY_MS = HOUR_MS / 4;
 export const MAX_PENDING_MS = 7 * DAY_MS - HOUR_MS;
 
 export const NO_PENDING = { pending: {}, pendingSince: null, tokenHash: null, token: null, tokenExpiresAt: null };
+export const NO_USED = { usedTokenHash: null, usedTokenExpiresAt: null };
 
 /**
- * Deletes signups that were never confirmed, and drops unconfirmed requests from subscribers.
+ * Deletes signups that were never confirmed, drops unconfirmed requests from subscribers, and
+ * forgets used tokens once their links would have expired.
  * Needs no key. A run stops cleanly once `budgetMs` has passed, and the next one carries on. Signups
  * past the age limit go first. `maxBatches` further bounds the work done as part of a request.
  */
@@ -89,7 +98,7 @@ export async function purgeExpiredSignups(
   const deadline = Date.now() + budgetMs;
   const tooOld = { lte: now - MAX_PENDING_MS };
   const expired = { lte: now };
-  const clauses: WhereClause[] = [{ pendingSince: tooOld }, { tokenExpiresAt: expired }];
+  const clauses: WhereClause[] = [{ pendingSince: tooOld }, { tokenExpiresAt: expired }, { usedTokenExpiresAt: expired }];
   for (const where of clauses) {
     let cursor: string | undefined;
     for (let batch = 0; batch < maxBatches; batch++) {
@@ -112,9 +121,14 @@ async function purgeOne(subscribers: SubscriberStore, id: string, now: number): 
   const record = current.value;
   const tooOld = record.pendingSince !== null && record.pendingSince <= now - MAX_PENDING_MS;
   const expired = record.tokenExpiresAt !== null && record.tokenExpiresAt <= now;
-  if (!tooOld && !expired) return;
+  const forget = typeof record.usedTokenExpiresAt === "number" && record.usedTokenExpiresAt <= now;
+  if (!tooOld && !expired && !forget) return;
   if (record.status === "active") {
-    await subscribers.compareAndSet(id, current.revision, { ...record, ...NO_PENDING });
+    await subscribers.compareAndSet(id, current.revision, {
+      ...record,
+      ...(tooOld || expired ? NO_PENDING : {}),
+      ...(forget ? NO_USED : {}),
+    });
   } else if (tooOld || !record.emailTimes.some((time) => time > now - DAY_MS)) {
     // An expired signup is otherwise kept while its emails still count towards the daily limit.
     await subscribers.compareAndDelete(id, current.revision);
