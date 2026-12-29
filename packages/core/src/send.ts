@@ -7,7 +7,7 @@
  * - Before each email a delivery document is created for that subscriber, only if absent. Whoever
  *   creates it sends; nobody else ever does, whether a batch is repeated, resumed or run twice at
  *   once. An email whose outcome is unknown is therefore not tried again: at most once, never twice.
- *   Erasing someone's data removes these only where the send can never run again (person.ts).
+ *   Unsubscribing or erasing removes these only where the send can never run again (person.ts).
  *   A run that stops part way and leaves such a claim pauses the send, so that it is noticed.
  * - A claim is given back only for an email that certainly did not go. While another run may still
  *   give one back, the batch is not moved past it.
@@ -33,7 +33,7 @@ const PAUSE_AFTER_FAILURES = 5;
 const PAUSE_AFTER_STALLS = 10;
 
 export const SEND_INDEXES = ["status", "approvedAt"];
-export const DELIVERY_INDEXES = ["campaign", "state", ["campaign", "state"]];
+export const DELIVERY_INDEXES = ["campaign", "state", ["campaign", "state"], ["campaign", "cut"]];
 
 /** Everything an email is made from, apart from the recipient's own unsubscribe links. */
 export interface Draft {
@@ -79,9 +79,11 @@ export interface Send {
 export interface Delivery {
   campaign: string;
   state: "sending" | "sent" | "failed";
-  /** Absent once erased at the person's request (person.ts); so is `error`. */
+  /** Absent once the person unsubscribes (person.ts); so is `error`. */
   at?: string;
   error?: string;
+  /** Cut down to what stops a second copy, and deleted once the send is "sent". */
+  cut?: true;
 }
 
 const sendsOf = (ctx: PluginContext) => ctx.storage["sends"] as StorageCollection<Send>;
@@ -125,7 +127,7 @@ export async function recentSends(ctx: PluginContext, limit: number) {
   );
 }
 
-/** Creates the sending task. It stays: a run with nothing to send is one query. */
+/** Creates the sending task. It stays: a run with nothing to do is two queries. */
 export async function ensureSendScheduled(ctx: PluginContext): Promise<boolean> {
   try {
     if (!ctx.cron) return false;
@@ -334,6 +336,22 @@ async function nextSend(ctx: PluginContext, now: number): Promise<string | undef
   return items.find(({ data }) => data.leaseUntil <= now)?.id;
 }
 
+/** Once a send can never run again, the records cut down while it could are of no more use. */
+async function deleteCutRecords(ctx: PluginContext, id: string): Promise<void> {
+  const deliveries = deliveriesOf(ctx);
+  try {
+    let found: number;
+    do {
+      const { items } = await deliveries.query({ where: { campaign: id, cut: true }, limit: 100 });
+      found = items.length;
+      if (found) await deliveries.deleteMany(items.map((item) => item.id));
+    } while (found === 100);
+  } catch (error) {
+    // They hold no time, and the send has finished either way.
+    ctx.log.error("newsletter delivery records could not be deleted", { error: errorName(error) });
+  }
+}
+
 /**
  * Sends the next batch of one send: the one named, or else the oldest waiting. Null if there was
  * nothing to do, including when another run has it.
@@ -398,7 +416,7 @@ export async function runSend(ctx: PluginContext, config: SignupConfig, only?: s
   const progress = outcome.sent + outcome.failed > 0;
   const unread = !!send.unread || outcome.unread;
   const listEnd = outcome.complete && !page.hasMore;
-  await finish({
+  const finished = await finish({
     failures: outcome.failures,
     stalls: 0,
     unread,
@@ -419,5 +437,6 @@ export async function runSend(ctx: PluginContext, config: SignupConfig, only?: s
         }
       : {}),
   });
+  if (listEnd && !unread && finished.applied) await deleteCutRecords(ctx, id);
   return { sent: outcome.sent, failed: outcome.failed };
 }

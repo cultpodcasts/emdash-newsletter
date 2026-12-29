@@ -12,7 +12,7 @@ import type { RouteContext } from "emdash";
 import { banner, record, type Block } from "./blocks.js";
 import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
 import type { ResolvedOptions } from "./options.js";
-import { eraseDeliveries, roundupsSentTo, type Erased } from "./person.js";
+import { eraseAll, forgetAddress, forgetDeliveries, roundupsSentTo, type Erased } from "./person.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
 import type { Counts, Held, SubscriberProvider } from "./subscriber-provider.js";
 import { openVaults } from "./vault.js";
@@ -188,8 +188,10 @@ async function erase(
   const held = (await subscribers.held(address)).length > 0;
   if (held) await subscribers.suppress(address, "unsubscribe");
   const references = (await subscribers.stored(address)).map(({ subscriber }) => subscriber);
-  const erased: Erased = await eraseDeliveries(ctx, references, now);
+  const erased: Erased = await eraseAll(ctx, references, now);
   const { deleted, kept, busy } = erased;
+  // What is on its way is also taken up by the scheduled task.
+  if (busy) await forgetDeliveries(ctx, references, null, now);
   // Never the address, or its hash.
   if (held || deleted || kept) ctx.log.info("newsletter subscriber data erased", { user: ctx.user?.id ?? null });
   const page = await detail(subscribers, options, address);
@@ -245,7 +247,7 @@ async function detail(subscribers: SubscriberProvider, options: ResolvedOptions,
             style: "danger",
             confirm: {
               title: "Remove this address?",
-              text: `As if ${address} had unsubscribed from everything: what is held is deleted, except a keyed hash so it is not emailed again. You cannot undo this. Only they can, by signing up and confirming.`,
+              text: `As if ${address} had unsubscribed from everything: what is held is deleted, except a keyed hash so it is not emailed again, and so are delivery records of round-ups that finished sending. You cannot undo this. Only they can, by signing up and confirming.`,
               confirm: "Remove",
               deny: "Keep",
               style: "danger",
@@ -293,6 +295,7 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
         await subscribers.suppress(address, "unsubscribe");
         // Never the address, or its hash.
         ctx.log.info("newsletter subscriber removed", { user: ctx.user?.id ?? null });
+        await forgetAddress(ctx, subscribers, address, config.now());
       }
       return {
         ...(await list(subscribers, config.options)),
