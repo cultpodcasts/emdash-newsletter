@@ -59,7 +59,7 @@ export interface Subscriber {
 export const SUBSCRIBER_INDEXES = ["status", "createdAt", "tokenHash", "tokenExpiresAt", "pendingSince", "usedTokenHash", "usedTokenExpiresAt"];
 
 /**
- * The record store underneath a future subscriber provider: all the plugin needs from wherever subscriber
+ * The record store underneath the built-in subscriber provider: all the plugin needs from wherever subscriber
  * records are kept. A null revision in `compareAndSet` means insert if absent.
  */
 export type SubscriberStore = Pick<

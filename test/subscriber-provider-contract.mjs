@@ -1,0 +1,195 @@
+// What every subscriber provider must do, through the SubscriberProvider interface alone. To test a
+// new provider, call this from a *.test.mjs file, as builtin-subscribers.test.mjs does.
+//
+// `create({ options, now })` returns, for an empty list:
+//   provider        the SubscriberProvider, reading the time from `now`
+//   held()          how many addresses the provider holds anywhere, confirmed or not
+//   consent(email)  the proof of consent kept for an address: a Consent by newsletter id
+//
+// What this cannot show: that `confirm` is atomic. Through the interface alone the two calls need
+// not overlap, so each provider needs a test that forces the overlap, as
+// builtin-subscribers.test.mjs does.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { resolveOptions } from "../packages/core/dist/options.js";
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const EMAIL = "reader@example.org";
+const UNKNOWN_TOKEN = "A".repeat(43);
+
+export function subscriberProviderContract(name, create) {
+  const contract = (title, body, overrides = {}) =>
+    test(`${name}: ${title}`, async () => {
+      const clock = { now: Date.parse("2030-01-01T00:00:00Z") };
+      const options = resolveOptions({
+        newsletters: [
+          { id: "weekly", name: "Weekly round-up" },
+          { id: "extra", name: "Extra" },
+        ],
+        ...overrides,
+      });
+      const { provider, held, consent } = await create({ options, now: () => clock.now });
+      const signup = (newsletters = ["weekly"], email = EMAIL, source = "json") =>
+        provider.signup({ email, newsletters, source });
+      await body({ provider, clock, options, signup, held, consent });
+    });
+
+  /** A decision to send a confirmation link. */
+  const link = async (decision) => {
+    const made = await decision;
+    assert.equal(made.action, "confirm");
+    // The confirmation page refuses anything else.
+    assert.match(made.token, /^[A-Za-z0-9_-]{43}$/);
+    return made;
+  };
+
+  contract("a signup gets a link that confirms once, then says it was used until it expires", async (s) => {
+    const made = await link(s.signup());
+    assert.deepEqual(made.newsletters, ["weekly"]);
+    assert.equal(made.expiresAt, s.clock.now + s.options.confirmHours * HOUR);
+    assert.equal(await s.provider.isUsedToken(made.token), false);
+    assert.equal(await s.provider.confirm(made.token), "confirmed");
+    assert.equal(await s.provider.confirm(made.token), "already-confirmed");
+    assert.equal(await s.provider.isUsedToken(made.token), true);
+    s.clock.now = made.expiresAt;
+    assert.equal(await s.provider.confirm(made.token), "invalid-link");
+    assert.equal(await s.provider.isUsedToken(made.token), false);
+  });
+
+  contract("unknown, malformed and expired links confirm nothing", async (s) => {
+    const made = await link(s.signup());
+    for (const token of ["", "nonsense", UNKNOWN_TOKEN]) {
+      assert.equal(await s.provider.confirm(token), "invalid-link");
+      assert.equal(await s.provider.isUsedToken(token), false);
+    }
+    s.clock.now = made.expiresAt;
+    assert.equal(await s.provider.confirm(made.token), "invalid-link");
+  });
+
+  // Not proof of atomicity: see the top of this file.
+  contract("of simultaneous confirms one succeeds", async (s) => {
+    const { token } = await link(s.signup());
+    const results = await Promise.all([s.provider.confirm(token), s.provider.confirm(token)]);
+    assert.deepEqual(results.sort(), ["already-confirmed", "confirmed"]);
+  });
+
+  contract("subscriptions are per newsletter, and a subscriber is told so", async (s) => {
+    await s.provider.confirm((await link(s.signup())).token);
+    s.clock.now += HOUR;
+    const more = await link(s.signup(["weekly", "extra"]));
+    assert.deepEqual(more.newsletters, ["extra"]);
+    await s.provider.confirm(more.token);
+    s.clock.now += HOUR;
+    assert.equal((await s.signup(["weekly", "extra"])).action, "already-subscribed");
+  });
+
+  contract("another newsletter asked for soon after is covered by one new link", async (s) => {
+    const first = await link(s.signup());
+    s.clock.now += MINUTE;
+    const both = await link(s.signup(["extra"]));
+    assert.deepEqual(both.newsletters.toSorted(), ["extra", "weekly"]);
+    assert.equal(await s.provider.confirm(first.token), "invalid-link");
+    await s.provider.confirm(both.token);
+    s.clock.now += HOUR;
+    assert.equal((await s.signup(["weekly", "extra"])).action, "already-subscribed");
+  });
+
+  contract("nothing is sent again within the resend gap, and a resend carries the same link", async (s) => {
+    const first = await link(s.signup());
+    s.clock.now += s.options.resendMinutes * MINUTE - 1;
+    assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: false });
+    s.clock.now += 1;
+    const again = await link(s.signup());
+    assert.equal(again.token, first.token);
+    assert.equal(await s.provider.confirm(first.token), "confirmed");
+  });
+
+  contract("a failed send is remembered and can be tried again after a minute", async (s) => {
+    const first = await link(s.signup());
+    await first.sendFailed();
+    s.clock.now += MINUTE - 1;
+    assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: true });
+    s.clock.now += 1;
+    const again = await link(s.signup());
+    assert.equal(again.token, first.token);
+    assert.equal(await s.provider.confirm(first.token), "confirmed", "the email may have arrived");
+  });
+
+  contract("held-back answers do not show who is subscribed", async (s) => {
+    const emails = ["subscribed@example.org", "waiting@example.org"];
+    const [{ token }] = await Promise.all(emails.map((email) => link(s.signup(["weekly"], email))));
+    await s.provider.confirm(token);
+    s.clock.now += HOUR;
+    const sent = [];
+    for (const email of emails) sent.push(await s.signup(["weekly"], email));
+    assert.deepEqual(sent.map(({ action }) => action), ["already-subscribed", "confirm"]);
+    const tooSoon = () => Promise.all(emails.map((email) => s.signup(["weekly"], email)));
+    const held = (lastSendFailed) => emails.map(() => ({ action: "none", lastSendFailed }));
+    assert.deepEqual(await tooSoon(), held(false));
+    for (const decision of sent) await decision.sendFailed();
+    assert.deepEqual(await tooSoon(), held(true));
+    s.clock.now += MINUTE;
+    assert.deepEqual((await tooSoon()).map(({ action }) => action), ["already-subscribed", "confirm"]);
+  });
+
+  contract(
+    "resending keeps nothing unconfirmed, and no link working, beyond 7 days",
+    async (s) => {
+      const start = s.clock.now;
+      let last;
+      for (let day = 0; day < 7; day++) {
+        s.clock.now = start + day * DAY;
+        last = await link(s.signup());
+        assert.ok(last.expiresAt <= start + 7 * DAY, `day ${day}`);
+      }
+      s.clock.now = start + 7 * DAY;
+      assert.equal(await s.provider.confirm(last.token), "invalid-link");
+      await s.provider.purge({ budgetMs: 60_000 });
+      assert.equal(await s.held(), 0);
+    },
+    { confirmHours: 168 },
+  );
+
+  contract("confirming keeps proof of consent", async (s) => {
+    const requestedAt = new Date(s.clock.now).toISOString();
+    const { token } = await link(s.signup(["weekly"], EMAIL, "form"));
+    s.clock.now += MINUTE;
+    await s.provider.confirm(token);
+    assert.deepEqual(await s.consent(EMAIL), {
+      weekly: {
+        requestedAt,
+        textVersion: s.options.consent.version,
+        source: "form",
+        confirmedAt: new Date(s.clock.now).toISOString(),
+      },
+    });
+  });
+
+  contract("emails to one address are limited per day", async (s) => {
+    const actions = [];
+    for (let n = 0; n <= s.options.emailsPerAddressPerDay; n++) {
+      actions.push((await s.signup()).action);
+      s.clock.now += HOUR;
+    }
+    assert.deepEqual(actions, [...Array(s.options.emailsPerAddressPerDay).fill("confirm"), "none"]);
+    s.clock.now += DAY;
+    await link(s.signup());
+  });
+
+  contract("of simultaneous signups for one address one sends", async (s) => {
+    const made = await Promise.all([s.signup(), s.signup(), s.signup()]);
+    assert.deepEqual(made.map(({ action }) => action).sort(), ["confirm", "none", "none"]);
+  });
+
+  contract("the purge removes what was never confirmed and keeps subscribers", async (s) => {
+    const never = await link(s.signup(["weekly"], "never@example.org"));
+    await s.provider.confirm((await link(s.signup())).token);
+    s.clock.now += 7 * DAY;
+    await s.provider.purge({ budgetMs: 60_000 });
+    assert.equal(await s.held(), 1);
+    assert.equal(await s.provider.confirm(never.token), "invalid-link");
+    assert.equal((await s.signup()).action, "already-subscribed");
+  });
+}

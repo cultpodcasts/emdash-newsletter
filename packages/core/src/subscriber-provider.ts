@@ -1,0 +1,84 @@
+/**
+ * Who holds the list, as opposed to who sends the email (see transport.ts). The plugin validates
+ * the request, limits signups overall and writes and sends the emails; a provider keeps track of
+ * who is waiting and who is subscribed. It only covers what the plugin does today: there is no
+ * unsubscribe, suppression, erasure, export or import yet.
+ *
+ * Providers live in this package for now: none of this is exported, and a site cannot pass one in.
+ *
+ * A provider keeps its own pending state. A token is only a 43-character key to it, and
+ * `confirm` is given nothing else, so a signup cannot travel in the link. A provider that stores
+ * nothing until confirmation needs a change to this interface and to the confirmation page.
+ *
+ * A provider reads the time from whatever it was built with; no method takes it.
+ *
+ * Rules a provider must keep, checked by test/subscriber-provider-contract.mjs:
+ * - a resend carries the same link; asking for more newsletters makes a new one and ends the old;
+ * - nothing unconfirmed is kept, or has a working link, more than 7 days after it was asked for,
+ *   however often it is resent;
+ * - an address is emailed at most once per resend gap (except to add a newsletter) and
+ *   `emailsPerAddressPerDay` times a day; after a failed send it may be tried again in a minute;
+ * - whether a signup is held back, and `lastSendFailed`, depend only on earlier signups and sends,
+ *   never on whether the address is subscribed, so the form does not say who is;
+ * - each confirmed newsletter keeps its proof of consent (a `Consent`).
+ */
+import { PluginRouteError } from "emdash";
+import type { SignupSource } from "./subscribers.js";
+
+export interface SignupInput {
+  /** Already validated, trimmed and lower-cased. */
+  email: string;
+  /** Ids of configured newsletters, at least one, each once. */
+  newsletters: string[];
+  source: SignupSource;
+}
+
+/** Lets a provider shorten the wait before the next attempt. */
+interface Sendable {
+  /** Called if the email could not be sent. The attempt still counts and the link stays valid. */
+  sendFailed(): Promise<void>;
+}
+
+/** What to email, decided and saved before anything is sent. */
+export type SignupDecision =
+  | (Sendable & {
+      action: "confirm";
+      /** Goes in the link. It must match TOKEN_PATTERN, or the confirmation page refuses it. */
+      token: string;
+      /** Everything the link confirms, which may be more than was just asked for. */
+      newsletters: string[];
+      expiresAt: number;
+    })
+  /** Every newsletter asked for is already subscribed. */
+  | (Sendable & { action: "already-subscribed" })
+  /**
+   * Held back by the limits on emails to one address. `lastSendFailed` stops the visitor being
+   * told to check for an email that was never sent.
+   */
+  | { action: "none"; lastSendFailed: boolean };
+
+export type Confirmation = "confirmed" | "already-confirmed" | "invalid-link";
+
+export interface PurgeLimits {
+  /** A run stops once this has passed, and a later one carries on. */
+  budgetMs: number;
+  /** Bounds the work further when it is done as part of a request. */
+  maxBatches?: number;
+}
+
+export interface SubscriberProvider {
+  /**
+   * Records a signup. Of simultaneous requests for one address only one is told to send. Throws
+   * {@link unavailable} if it cannot record it.
+   */
+  signup(input: SignupInput): Promise<SignupDecision>;
+  /** Confirms what a token stands for. A token works once. */
+  confirm(token: string): Promise<Confirmation>;
+  /** True for a used link that can still be recognised. Changes nothing. */
+  isUsedToken(token: string): Promise<boolean>;
+  /** Deletes whatever was never confirmed and is too old to keep. */
+  purge(limits: PurgeLimits): Promise<void>;
+}
+
+/** The answer when signup or confirmation cannot be handled just now. */
+export const unavailable = () => new PluginRouteError("UNAVAILABLE", "Signup is not available", 503);
