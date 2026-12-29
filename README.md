@@ -221,11 +221,11 @@ Success is `{ "success": true, "data": { "ok": true } }`. Errors are `{ "success
 
 The HTML form route instead redirects to `pagePath?result=` `check-email`, `invalid-signup`, `rate-limited` or `unavailable`.
 
-To build your own confirmation page: the link is `pagePath?token=...`; post `token` as a form field, from a button, to `/_emdash/api/plugins/emdash-newsletter/confirm`. That redirects to `pagePath?result=confirmed`, `already-confirmed`, `invalid-link` or `unavailable`. To say before the button is pressed that a link was already used, post `{ "token" }` as JSON to the `token-status` route, which answers `{ "used": true }` or `false`. Do not give that page `Referrer-Policy: no-referrer`: the browser then sends `Origin: null` and EmDash rejects the post.
+To build your own confirmation page: the link is `pagePath?token=...`; post `token` as a form field, from a button, to `/_emdash/api/plugins/emdash-newsletter/confirm`. That redirects to `pagePath?result=confirmed`, `already-confirmed`, `invalid-link` or `unavailable`. To say before the button is pressed that a link was already used, post `{ "token" }` as JSON to the `token-status` route, which answers `{ "success": true, "data": { "used": true } }`, or `false` for `used`. Do not give that page `Referrer-Policy: no-referrer`: the browser then sends `Origin: null` and EmDash rejects the post.
 
 ## Scheduled purge
 
-A signup that is never confirmed is deleted within 7 days, and usually sooner once its link has expired. An EmDash plugin task does this every 15 minutes, working for at most 20 seconds and leaving any rest to the next run. The task is created by the first signup.
+A signup that is never confirmed is deleted within 7 days, and usually sooner once its link has expired. The hash of a used token is removed once its link has expired. An EmDash plugin task does both every 15 minutes, working for at most 20 seconds and leaving any rest to the next run; used-token hashes come last. The task is created by the first signup.
 
 - **Node:** EmDash runs the task itself.
 - **Cloudflare:** tasks run only if the Worker has a `scheduled()` handler and a Cron Trigger. EmDash's own entry has one. In `src/worker.ts`:
@@ -234,9 +234,9 @@ A signup that is never confirmed is deleted within 7 days, and usually sooner on
   export { EmDashWorker as default, EmDashRoom, EmDashRoomSite, PluginBridge } from "@emdash-cms/cloudflare/worker";
   ```
 
-  and in `wrangler.jsonc`, `"main": "./src/worker.ts"` and `"triggers": { "crons": ["* * * * *"] }`. `npx emdash doctor` checks this wiring. **Without it the 7-day limit is not kept** on a quiet site. Not tried with this plugin.
+  and in `wrangler.jsonc`, `"main": "./src/worker.ts"` and `"triggers": { "crons": ["* * * * *"] }`. `npx emdash doctor` checks this wiring. **Without it neither the 7-day limit nor the removal of used-token hashes is kept to time** on a quiet site. Not tried with this plugin.
 
-As a backstop, the first signup of each hour also purges one batch.
+As a backstop, the first signup of each hour also purges one batch of each kind.
 
 ## Limiting abuse
 
@@ -261,7 +261,7 @@ The `subscribers` collection holds one document per address:
 The `counters` collection holds one hourly total. The plugin stores no names, IP addresses or open or click tracking.
 
 - The email transport receives each address in order to send to it. Your host's logs may record visitors' IP addresses and the confirmation link's token; that is outside the plugin.
-- The used token's hash is kept only until its link would have expired (`confirmHours` after the email, 48 by default, never more than 7 days), then the purge removes it, within about 15 minutes. It is part of the subscriber's record, so deleting the record removes it too. Only the latest used link is remembered: confirming another one forgets the earlier.
+- The used token's hash is kept only until its link would have expired (`confirmHours` after the email, 48 by default, never more than 7 days), then the [scheduled purge](#scheduled-purge) removes it: where that task runs, usually within about 15 minutes, and later if it has a backlog. An expired hash is never answered "already confirmed". It is part of the subscriber's record, so deleting the record removes it too. Only the latest used link is remembered: confirming another one forgets the earlier.
 - Confirmed subscribers are kept indefinitely: there is no unsubscribe or erasure yet.
 - New, waiting and subscribed addresses get the same answer, so the form does not say who is subscribed. A subscribed address gets an "already subscribed" email instead of a link. A request held back by the resend limits answers faster, which can show that the address was emailed recently.
 - Confirming takes a button press, so a mail scanner that only opens links confirms nothing.

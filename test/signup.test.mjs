@@ -229,11 +229,11 @@ test("simultaneous confirms succeed once", async () => {
   assert.deepEqual(results.sort(), [ALREADY, CONFIRMED]);
 });
 
-/** What EmDash puts on a page's locals: the public plugin routes, called in-process. */
+/** Stands in for the locals EmDash gives a page: the public plugin routes, called in-process. */
 const localsFor = (s) => ({
   emdash: {
     handlePublicPluginApiRoute: async (id, method, path, request) =>
-      s.plugin.routes[path.slice(1)]?.public
+      id === PLUGIN_ID && method === "POST" && s.plugin.routes[path.slice(1)]?.public
         ? s.invoke(path.slice(1), await request.json())
         : { success: false },
   },
@@ -313,16 +313,22 @@ test("replaced and unknown links are not called used", async () => {
   }
 });
 
-test("the page still offers Confirm when the check cannot be made", async () => {
+test("the page still offers Confirm when the check cannot be made, and logs why without the token", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
   const url = new URL(`${SITE}/newsletter?token=${"a".repeat(43)}`);
   for (const handlePublicPluginApiRoute of [
-    async () => ({ success: false }),
-    async () => Promise.reject(new Error("down")),
+    async () => ({ success: false, error: { code: "STORAGE_INDEXES_NOT_READY", message: "not ready" } }),
+    async () => Promise.reject(new TypeError(`failed for ${url}`)),
     undefined,
   ]) {
     const response = await GET({ url, locals: { emdash: { handlePublicPluginApiRoute } } });
     assert.match(await response.text(), /<button type="submit">Confirm</);
   }
+  // A missing handler is not a failure, so only the first two warn.
+  assert.deepEqual(
+    warn.mock.calls.map((call) => call.arguments),
+    ["STORAGE_INDEXES_NOT_READY", "TypeError"].map((why) => [`newsletter: used-link check failed: ${why}`]),
+  );
 });
 
 test("the answer does not reveal whether an address is known", async () => {

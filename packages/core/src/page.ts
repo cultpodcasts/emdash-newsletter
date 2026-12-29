@@ -1,6 +1,7 @@
 import { getPublicPluginApiRouteHandler, type PublicPluginRuntimeLocals } from "emdash/plugin-utils";
 import { TOKEN_PATTERN } from "./crypto.js";
 import { PLUGIN_ID } from "./plugin.js";
+import { errorName } from "./signup.js";
 
 const MESSAGES: Record<string, [title: string, text: string]> = {
   "check-email": ["Check your email", "If there is a signup to confirm, we have emailed you a link. If none arrives, you may already be subscribed or have been emailed recently."],
@@ -11,6 +12,9 @@ const MESSAGES: Record<string, [title: string, text: string]> = {
   "rate-limited": ["Too many signups", "Please try again later."],
   unavailable: ["Signup unavailable", "Please try again later."],
 };
+
+/** A code or error name only: anything more could carry the token or its URL. */
+const warnCheckFailed = (why: string) => console.warn(`newsletter: used-link check failed: ${why}`);
 
 /** Asks the plugin, in-process, whether the link was already used. */
 async function alreadyUsed(url: URL, token: string, locals: PublicPluginRuntimeLocals | undefined): Promise<boolean> {
@@ -23,11 +27,13 @@ async function alreadyUsed(url: URL, token: string, locals: PublicPluginRuntimeL
   });
   try {
     const result = await handler(PLUGIN_ID, "POST", "/token-status", request);
-    return result.success && (result.data as { used?: unknown }).used === true;
-  } catch {
-    // Pressing Confirm gives the same answer, so the button is a safe fallback.
-    return false;
+    if (result.success) return (result.data as { used?: unknown }).used === true;
+    warnCheckFailed(result.error?.code ?? "unknown");
+  } catch (error) {
+    warnCheckFailed(errorName(error));
   }
+  // Pressing Confirm gives the same answer, so the button is a safe fallback.
+  return false;
 }
 
 /**
