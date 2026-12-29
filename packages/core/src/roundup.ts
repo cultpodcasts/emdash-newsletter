@@ -40,8 +40,8 @@ const PREVIEW_COLUMNS = 72;
 type Toast = { type: "success" | "error"; message: string };
 type Response = { blocks: Block[]; toast?: Toast };
 
-/** A reason shown to the admin. */
-class Refused extends Error {}
+/** A reason shown to the admin, or to the agent using an MCP tool. */
+export class Refused extends Error {}
 
 const titleOf = (data: Record<string, unknown>) => (typeof data["title"] === "string" ? data["title"].trim() : "");
 
@@ -127,22 +127,33 @@ async function sendBlocks(ctx: RouteContext): Promise<Block[]> {
   });
 }
 
-async function chooser(ctx: RouteContext, { options }: SignupConfig): Promise<Response> {
+/** The latest published posts, which are the ones offered for a newsletter. */
+export async function listPosts(ctx: RouteContext, { options }: SignupConfig) {
   const posts = await ctx.content!.list(options.roundupCollection, {
     where: { status: "published" },
     orderBy: { publishedAt: "desc" },
     limit: POSTS_OFFERED,
   });
+  return posts.items.map(({ id, data, slug, publishedAt }) => ({
+    id,
+    title: titleOf(data) || slug || id,
+    publishedAt: publishedAt ?? null,
+  }));
+}
+
+async function chooser(ctx: RouteContext, config: SignupConfig): Promise<Response> {
+  const { options } = config;
+  const posts = await listPosts(ctx, config);
   const header: Block = { type: "header", text: "Round-up" };
   const sends = await sendBlocks(ctx);
-  if (!posts.items.length) {
+  if (!posts.length) {
     return {
       blocks: [header, ...sends, { type: "empty", title: `Nothing published in "${options.roundupCollection}" yet` }],
     };
   }
-  const choices = posts.items.map(({ id, data, slug, publishedAt }) => ({
+  const choices = posts.map(({ id, title, publishedAt }) => ({
     value: id,
-    label: `${titleOf(data) || slug || id}${publishedAt ? ` (${publishedAt.slice(0, 10)})` : ""}`,
+    label: `${title}${publishedAt ? ` (${publishedAt.slice(0, 10)})` : ""}`,
   }));
   return {
     blocks: [
@@ -221,13 +232,24 @@ async function blockers(ctx: RouteContext, config: SignupConfig, draft: Draft): 
   return reasons;
 }
 
-async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Response> {
-  const { draft, message, headers, content } = await compose(ctx, config, choice);
-  const { articleUrl, postalAddress } = draft;
+/** The email with what decides whether it can be sent. Counts only. */
+export async function previewRoundup(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>) {
+  const composed = await compose(ctx, config, choice);
+  const { draft } = composed;
   const existing = await getSend(ctx, sendId(draft.newsletter, draft.post));
   const approvable = !existing || existing.status === "cancelled";
-  const reasons = approvable ? await blockers(ctx, config, draft) : [];
-  const recipients = await ctx.storage["subscribers"]!.count({ status: "active" });
+  return {
+    ...composed,
+    status: existing?.status ?? null,
+    approvable,
+    blockers: approvable ? await blockers(ctx, config, draft) : [],
+    recipients: await ctx.storage["subscribers"]!.count({ status: "active" }),
+  };
+}
+
+async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Response> {
+  const { draft, message, headers, content, approvable, blockers: reasons, recipients } = await previewRoundup(ctx, config, choice);
+  const { articleUrl, postalAddress } = draft;
   const testAddress = await ctx.settings.get<string>("testAddress");
   const warnings: Block[] = [];
   if (content.omitted.length) {
@@ -296,7 +318,8 @@ async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<s
   };
 }
 
-async function sendTest(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Toast> {
+/** To the "Test address" setting and nowhere else; `choice` can name no recipient. */
+export async function sendTest(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Toast> {
   const { message, headers } = await compose(ctx, config, choice);
   const mailer = await loadMailer(ctx, config);
   if (!mailer.ok) throw new Refused(`Cannot send, ${mailer.problem}${mailer.error ? ` (${mailer.error})` : ""}.`);

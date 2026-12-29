@@ -11,7 +11,7 @@ It can [preview a round-up, send a test and, once approved, send it to subscribe
 | Several newsletters | |
 | Signup by HTML form or JSON | Export to a file, import and bulk actions |
 | Confirmation by email, consent records | Erasing send records and sent copies for one person |
-| [Unsubscribing](#unsubscribing) by signed link | MCP tools |
+| [Unsubscribing](#unsubscribing) by signed link | |
 | Deletion of unconfirmed signups | |
 | [Subscriber list in the admin](#subscriber-list): see one person's record, remove them | |
 | Interface for email transports, and a fake one for tests | |
@@ -19,6 +19,7 @@ It can [preview a round-up, send a test and, once approved, send it to subscribe
 | [Bounce and complaint reports](#bounces-and-complaints) (tested only with made-up reports) | |
 | [Looking up an address, and lifting a bounce or complaint](#suppressed-addresses) in the admin | |
 | Amazon SES, Postmark and Resend transports (tested only against a fake `fetch`) | |
+| [MCP tools](#mcp-tools) to prepare, preview and test-send the round-up | |
 
 Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not been tried](#what-has-not-been-tried).
 
@@ -270,6 +271,21 @@ A plugin task runs every minute and sends one batch: at most `sendBatchSize` ema
 
 With or without them, "sent" means the service accepted the email, not that it arrived.
 
+## MCP tools
+
+An agent can prepare, preview and test-send a round-up through EmDash's MCP server (`/_emdash/api/mcp`). No tool approves, sends a batch or resumes a send: subscribers are sent nothing until the send is [approved](#approval-and-sending) in the admin.
+
+| Tool | Arguments | What it does |
+|------|-----------|--------------|
+| `emdash-newsletter__roundup_prepare` | none | Lists the 20 latest published posts and the newsletters, and whether a test address is set. |
+| `emdash-newsletter__roundup_preview` | `post`, `newsletter` | The subject, sender and plain text, the blocks left out, the number of confirmed subscribers, the status of any send already approved, and why it cannot be sent yet. |
+| `emdash-newsletter__roundup_test_send` | `post`, `newsletter` | Sends a test to the **Test address** setting and nowhere else. |
+
+1. An admin switches them on: **Plugins**, then the newsletter plugin, then **Enable plugin MCP tools**. EmDash asks again if an upgrade changes the tools.
+2. Give the agent an API token with only the scope `mcp:tools:emdash-newsletter`, made by an admin. Such a token gets these tools and cannot call the plugin's admin pages, so it cannot approve a send. **A token with the `admin` scope can** (see [what an API token can see](#what-an-api-token-can-see)).
+
+The answers hold no subscriber address and nothing about one person, not even the test address or who approved a send. The preview has no HTML: send a test to see it.
+
 ## Unsubscribing
 
 No sign-in is needed. The "already subscribed" email, the only one the plugin sends to a subscriber today, links to a page with one button for each newsletter it names and one for all newsletters. A confirmation email has no such link: ignoring it is enough.
@@ -460,6 +476,7 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 - Cloudflare Workers, including the Cron Trigger and D1.
 - The "Already confirmed" check on opening a link in a running Astro site; the tests stand in for `locals.emdash`.
 - Postgres and libSQL. The plugin uses only EmDash's plugin storage and settings, so it is not tied to a database, but only SQLite has been run.
+- The MCP tools from a real agent or on a running site, and the admin screens for switching them on and making their token; the tests call EmDash's MCP endpoint in process.
 - Any real email service, including Amazon SES, Postmark and Resend, and their bounce and complaint reports.
 - A send on a running site, its scheduled task, and how long a batch takes against a real service.
 - The Subscribers and Suppressions pages in a running admin.

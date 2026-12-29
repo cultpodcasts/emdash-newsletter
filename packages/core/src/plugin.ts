@@ -12,6 +12,7 @@ import type { EmailTransport } from "./transport.js";
 import { EMAIL_EVENTS_MAX_BYTES, emailEvents } from "./email-events.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
 import { roundupAdmin, ROUNDUP_PAGE } from "./roundup.js";
+import { MCP_TOOLS, mcpRoutes } from "./mcp.js";
 import { suppressionsAdmin, SUPPRESSIONS_PAGE } from "./suppressions.js";
 import { subscribersAdmin, SUBSCRIBERS_PAGE } from "./subscribers-page.js";
 import { DELIVERY_INDEXES, runSend, SEND_INDEXES, SEND_TASK } from "./send.js";
@@ -176,6 +177,7 @@ export function createNewsletterPlugin(
       sends: { indexes: SEND_INDEXES },
       deliveries: { indexes: DELIVERY_INDEXES },
     },
+    mcp: MCP_TOOLS,
     admin: { settingsSchema: settingsSchema(transports), pages: [ROUNDUP_PAGE, SUBSCRIBERS_PAGE, SUPPRESSIONS_PAGE] },
     hooks: {
       cron: {
@@ -200,6 +202,8 @@ export function createNewsletterPlugin(
           return page === SUPPRESSIONS_PAGE.path ? suppressionsAdmin(ctx, config) : roundupAdmin(ctx, config);
         },
       },
+      // Behind the MCP tools (mcp.ts). Private, and counts only whoever asks.
+      ...mcpRoutes(config),
       signup: {
         public: true,
         methods: ["POST"],
