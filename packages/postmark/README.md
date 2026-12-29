@@ -75,6 +75,9 @@ For every other failure the visitor only sees that the email could not be sent, 
 | `PostmarkInactiveRecipient` | Postmark has suppressed the recipient after a hard bounce, a spam complaint or by hand. A signup is answered as if the email had gone, and the log has `newsletter email not sent: the email service suppresses the recipient`. |
 | `PostmarkAccountPending` | Account not yet approved: the recipient must be on the From address's domain. |
 | `PostmarkAccountNotApproved` | The account is not approved to send. |
+| `PostmarkSenderNotFound`, `PostmarkSenderNotConfirmed` | The From address has no confirmed sender signature or verified domain. |
+| `PostmarkStreamNotFound`, `PostmarkStreamNotForSending` | Check the **Broadcast stream ID**. |
+| `PostmarkIpNotAllowed` | The server's IP address is not allowed to send. |
 | `PostmarkRateLimited` | Sending too fast. |
 | `PostmarkError<code>` | Another [API error code](https://postmarkapp.com/developer/api/overview). |
 | `PostmarkHttp<status>` | An HTTP error without an error code. |

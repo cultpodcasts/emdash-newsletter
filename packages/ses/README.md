@@ -145,6 +145,7 @@ For every other failure the visitor only sees that the email could not be sent, 
 | `SesAccessDeniedForRecipient` | The policy does not cover the recipient's identity (see above). |
 | `SesAccessDeniedException` | The policy does not cover the identity, configuration set or From address. |
 | `SesInvalidSignatureException`, `SesUnrecognizedClientException` | Wrong secret key or access key id, or the server's clock is off. |
+| `SesNotFoundException` | Something the request names does not exist, such as the configuration set. |
 | `SesDailyQuotaExceeded`, `SesSendRateExceeded` | Sending quota. |
 | `SesSendingPausedException`, `SesAccountSuspendedException` | AWS has stopped the account's sending. |
 | `SesUnreachable (...)` | No answer: the network or SES failed, or the request was stopped before leaving the site, by EmDash's address checks or the runtime. The brackets hold the kind of the underlying error. |

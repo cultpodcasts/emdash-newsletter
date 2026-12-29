@@ -470,6 +470,110 @@ test("without the scheduler the approval says so, and batches can be sent by han
   assert.deepEqual(s.recipients(), readers(2));
 });
 
+/** What a run leaves when it dies after claiming: its lease, never given back, and the claim. */
+async function dieHolding(s, subscriber) {
+  const { id, data } = await s.send();
+  const at = new Date(s.clock.now).toISOString();
+  await s.sends.put(id, { ...data, leaseUntil: s.clock.now + 2 * 60_000 });
+  await s.deliveries.put(`${id}/${subscriber}`, { campaign: id, state: "sending", at });
+}
+
+test("a run that stops part way pauses the send, and resuming sends the rest but not that one", async () => {
+  const s = await site();
+  const id = await s.subscribe("one@example.org");
+  await s.subscribe("two@example.org");
+  await s.approve();
+  await dieHolding(s, id);
+  await s.run();
+  assert.equal((await s.send()).data.status, "sending", "its lease has not ended");
+  s.clock.now += 2 * 60_000;
+  await s.run();
+  const { data } = await s.send();
+  assert.equal(data.status, "paused");
+  assert.match(data.problem, /stopped part way, leaving 1 email/);
+  assert.equal(s.fake.sent.length, 0);
+  await s.press("resume", { id: (await s.send()).id });
+  await s.drain();
+  assert.deepEqual(s.recipients(), ["two@example.org"]);
+  assert.equal((await s.send()).data.status, "sent");
+});
+
+test("a run that stops with nothing claimed does not pause the send", async () => {
+  const s = await site();
+  await s.subscribeMany(2);
+  await s.approve();
+  const { id, data } = await s.send();
+  await s.sends.put(id, { ...data, leaseUntil: s.clock.now });
+  await s.drain();
+  assert.deepEqual(s.recipients(), readers(2));
+  assert.equal((await s.send()).data.status, "sent");
+});
+
+test("a record that cannot be read is not marked failed, and the send does not finish without it", async () => {
+  const s = await site({ options: { sendBatchSize: 1 } });
+  await s.subscribeMany(2);
+  const bad = await s.subscribe("bad@example.org");
+  const good = await s.subscribers.get(bad);
+  await s.subscribers.put(bad, { ...good, email: { ...good.email, data: "AAAA" } });
+  await s.approve();
+  await s.drain();
+  assert.deepEqual(s.recipients(), readers(2), "the others still go");
+  assert.deepEqual(await s.states(), ["sent", "sent"]);
+  const { id, data } = await s.send();
+  assert.equal(data.status, "paused");
+  assert.match(data.problem, /could not be read/);
+  await s.subscribers.put(bad, good);
+  await s.press("resume", { id });
+  await s.drain();
+  assert.deepEqual(s.recipients(), ["bad@example.org", ...readers(2)]);
+  assert.equal((await s.send()).data.status, "sent");
+  assert.ok(!s.logs.join().includes("@example.org"), "no address is logged");
+});
+
+test("an email that cannot be built pauses the send, with nobody claimed", async () => {
+  const s = await site();
+  await s.subscribeMany(2);
+  await s.approve();
+  const { id, data } = await s.send();
+  await s.sends.put(id, { ...data, approved: { ...data.approved, content: null } });
+  await s.run();
+  assert.equal((await s.send()).data.status, "paused");
+  assert.match((await s.send()).data.problem, /could not be built/);
+  assert.deepEqual(await s.states(), []);
+  await s.sends.put(id, data);
+  await s.drain();
+  assert.deepEqual(s.recipients(), readers(2));
+});
+
+test("cancelling and approving again during a batch misses nobody", async () => {
+  for (const refused of [false, true]) {
+    let s;
+    let again;
+    const transport = createFakeTransport({
+      async send(message) {
+        if (!again) {
+          // While this email is with the service, the send is replaced and the new one runs.
+          again = true;
+          await s.press("cancel", { id: (await s.send()).id });
+          assert.equal((await s.approve()).toast.type, "success");
+          await s.run();
+          assert.equal((await s.send()).data.status, "sending", "not past a claim that may be given back");
+          if (refused) throw Object.assign(new Error("slow down"), { name: "TooFast", retryable: true });
+        }
+        transport.sent.push({ message });
+        return {};
+      },
+    });
+    s = await site({ transport });
+    await s.subscribeMany(3);
+    await s.approve();
+    await s.run();
+    await s.drain();
+    assert.deepEqual(s.recipients(), readers(3), `first email refused: ${refused}`);
+    assert.equal((await s.send()).data.status, "sent");
+  }
+});
+
 test("the batch size is bounded", () => {
   for (const sendBatchSize of [0, 101, 1.5]) assert.throws(() => createNewsletterPlugin({ sendBatchSize }), /sendBatchSize/);
 });

@@ -142,8 +142,14 @@ async function failure(response: Response, message: OutgoingEmail): Promise<SesE
   };
   const error = (name: string, explanation: string, retryable = false) =>
     new SesError(name, `Amazon SES answered ${status} ${code}: ${explanation}`, status, retryable);
-  // Refusals of the sender or the account, which say nothing about the recipient.
-  const account = ["AccountSuspendedException", "SendingPausedException", "MailFromDomainNotVerifiedException"];
+  // Refusals of the sender, the account or the set-up, which say nothing about the recipient.
+  const setUp = [
+    "AccountSuspendedException",
+    "SendingPausedException",
+    "MailFromDomainNotVerifiedException",
+    // Something the request names does not exist, such as the configuration set.
+    "NotFoundException",
+  ];
 
   if (code === "MessageRejected" && mentions("not verified")) {
     if (namesAddress(message.to)) {
@@ -175,7 +181,7 @@ async function failure(response: Response, message: OutgoingEmail): Promise<SesE
     status === 403
       ? "check the access key id and secret access key, and the server's clock"
       : "see the SendEmail errors in the AWS documentation",
-    status === 403 || status === 429 || account.includes(code),
+    status === 403 || status === 429 || setUp.includes(code),
   );
 }
 
