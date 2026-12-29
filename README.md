@@ -54,7 +54,7 @@ After a release, packages will come from the GitHub Packages npm feed, not npmjs
 //npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
 ```
 
-Set `NODE_AUTH_TOKEN` to a personal access token (classic) with `read:packages`, then `npm install @cultpodcasts/emdash-newsletter @cultpodcasts/emdash-newsletter-ses`. In GitHub Actions, give the job `packages: read` and pass `GITHUB_TOKEN`. Never commit a token.
+Set `NODE_AUTH_TOKEN` to a personal access token (classic) with `read:packages`, then `npm install @cultpodcasts/emdash-newsletter @cultpodcasts/emdash-newsletter-ses`. For Postmark, install `-postmark` in place of `-ses`, here and in the clone steps above. In GitHub Actions, give the job `packages: read` and pass `GITHUB_TOKEN`. Never commit a token.
 
 ## Set up
 
@@ -229,7 +229,7 @@ No sign-in is needed. The "already subscribed" email, the only one the plugin se
 
 - **Links** name the subscriber by the keyed hash of their address, never the address, and one newsletter or all, signed with a key derived from `EMDASH_ENCRYPTION_KEY`. They do not expire. Anyone holding one, such as whoever an email was forwarded to, can use it, including its "all newsletters" button. Removing the key that signed a link stops it working.
 - **Opening a link changes nothing**, so a mail scanner cannot unsubscribe anyone. It takes a button press, or a mail program's one-click POST.
-- **One-click headers.** An email about one newsletter to a subscriber carries `List-Unsubscribe` and `List-Unsubscribe-Post` ([RFC 8058](https://www.rfc-editor.org/rfc/rfc8058)), if the site is on https. An email naming several has none, as the one button could not say which. A transport must pass `headers` on; the SES transport does. Not tried: how mail providers treat them, and whether the sending service's DKIM signature covers them, which they require for the button to appear. A per-visitor rule in front of the plugin's routes must not block these POSTs, which come from the mail provider's servers.
+- **One-click headers.** An email about one newsletter to a subscriber carries `List-Unsubscribe` and `List-Unsubscribe-Post` ([RFC 8058](https://www.rfc-editor.org/rfc/rfc8058)), if the site is on https. An email naming several has none, as the one button could not say which. A transport must pass `headers` on; the SES and Postmark transports do. Not tried: how mail providers treat them, and whether the sending service's DKIM signature covers them, which they require for the button to appear. A per-visitor rule in front of the plugin's routes must not block these POSTs, which come from the mail provider's servers.
 - **One newsletter** removes that consent and any waiting request for it. The person can sign up for it again.
 - **All newsletters**, or the last one left, replaces the record with the keyed hash of the address, the key's id and the word `unsubscribed`. **Signing up that address again sends and records nothing**, though the form answers as usual. There is no way yet to lift this.
 
