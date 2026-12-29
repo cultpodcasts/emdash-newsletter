@@ -1,6 +1,6 @@
 /**
  * The admin's Suppressions page (EmDash Block Kit): look up an address to see whether, and why, it
- * is not emailed, and lift that. Only keyed hashes of suppressed addresses are kept, so there is no
+ * is not emailed, and lift a bounce or complaint, never someone's own unsubscribe. Only keyed hashes of suppressed addresses are kept, so there is no
  * list to show: the admin enters the address. It is served by the plugin's private `admin` route,
  * like the Round-up page.
  */
@@ -14,7 +14,11 @@ export const SUPPRESSIONS_PAGE = { path: "/suppressions", label: "Suppressions" 
 
 type Response = { blocks: Block[]; toast?: { type: "success" | "error"; message: string } };
 
-const REASONS: Record<SuppressionReason, { label: string; warning: string }> = {
+const UNSUBSCRIBED = "Unsubscribed: asked for on this site or at the email service";
+const NOT_LIFTED = "Someone who unsubscribed stays unsubscribed: this cannot be lifted.";
+
+/** The reasons that can be lifted. */
+const LIFTABLE: Record<Exclude<SuppressionReason, "unsubscribe">, { label: string; warning: string }> = {
   bounce: {
     label: "Bounce: the email service reported that it cannot take email",
     warning: "Lift it if the address works, or what caused the bounce is fixed.",
@@ -22,10 +26,6 @@ const REASONS: Record<SuppressionReason, { label: string; warning: string }> = {
   complaint: {
     label: "Complaint: an email to it was marked as spam",
     warning: "Lift it only if they ask: more complaints can get the sending account suspended.",
-  },
-  unsubscribe: {
-    label: "Unsubscribed: asked for on this site or at the email service",
-    warning: "Lift it only if they ask to sign up again.",
   },
 };
 
@@ -44,15 +44,17 @@ const HEADER: Block[] = [
 
 function found(address: string, reason: SuppressionReason | null): Block[] {
   if (!reason) return [banner("Not suppressed", `Nothing stops ${address} being signed up and emailed.`, "default")];
-  const { label, warning } = REASONS[reason];
+  const why = (label: string): Block => ({
+    type: "fields",
+    fields: [
+      { label: "Address", value: address },
+      { label: "Why it is not emailed", value: label },
+    ],
+  });
+  if (reason === "unsubscribe") return [why(UNSUBSCRIBED), { type: "context", text: NOT_LIFTED }];
+  const { label, warning } = LIFTABLE[reason];
   return [
-    {
-      type: "fields",
-      fields: [
-        { label: "Address", value: address },
-        { label: "Why it is not emailed", value: label },
-      ],
-    },
+    why(label),
     {
       type: "context",
       text: `${warning} Lifting subscribes nobody and sends nothing: they have to sign up and confirm again. If the email service suppresses it too, remove it there as well.`,
@@ -102,6 +104,9 @@ export async function suppressionsAdmin(ctx: RouteContext, config: SignupConfig)
     const subscribers = config.subscribers(ctx, { vaults });
     if (action === "lookup") return await show(subscribers, address);
     const reason = await subscribers.lift(address);
+    if (reason === "unsubscribe") {
+      return { ...(await show(subscribers, address)), toast: { type: "error", message: NOT_LIFTED } };
+    }
     // Never the address, or its hash.
     if (reason) ctx.log.info("newsletter suppression lifted", { reason, user: ctx.user?.id ?? null });
     return {

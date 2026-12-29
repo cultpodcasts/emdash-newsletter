@@ -81,7 +81,7 @@ If the topic is encrypted with a KMS key, SES needs permission to use it. No IAM
 
 A message is accepted only if its signature (`SignatureVersion` 1 or 2) checks against a certificate fetched over HTTPS from `sns.<the topic's region>.amazonaws.com`, and its `TopicArn` is the one in the settings. The certificate's chain is not checked separately. Only `Permanent` bounces and complaints (other than `not-spam`) suppress an address. A forwarding address's bounce can name where it forwards to instead of the subscriber, so when the report's `mail.destination` has exactly one address, as with every email the plugin sends, a permanent bounce suppresses that one too. Anyone who can publish to the topic can suppress addresses, so let only SES publish to it.
 
-SES's account-level suppression list is separate: the plugin neither reads nor changes it. To [lift a suppression](../../README.md#suppressed-addresses), also remove the address there.
+SES's account-level suppression list is separate: the plugin neither reads nor changes it. To [lift a bounce or complaint](../../README.md#suppressed-addresses), also remove the address there.
 
 ### How long SES keeps records
 

@@ -25,8 +25,9 @@
  *   nothing but a keyed hash of the address is kept, and a signup for it is answered "none";
  * - a suppressed address is left like one that unsubscribed from everything, whether or not it was
  *   held before;
- * - lifting a suppression deletes what was kept and nothing else: no one is subscribed by it, and the
- *   address may then sign up as a new one.
+ * - an unsubscribe is remembered as one, also when the address had already bounced or complained;
+ * - an unsubscribe cannot be lifted. Lifting a bounce or complaint deletes what was kept and nothing
+ *   else: no one is subscribed by it, and the address may then sign up as a new one.
  */
 import { PluginRouteError } from "emdash";
 import type { SignupSource } from "./subscribers.js";
@@ -72,7 +73,10 @@ export type Confirmation = "confirmed" | "already-confirmed" | "invalid-link";
 /** "unsubscribed-all" when the subscriber has no newsletter left. */
 export type Unsubscription = "unsubscribed" | "unsubscribed-all";
 
-/** Why an address is not emailed. "unsubscribe" is the person's own, here or at the email service. */
+/**
+ * Why an address is not emailed. "unsubscribe" is the person's own, here or at the email service, and
+ * stands whatever else was reported.
+ */
 export type SuppressionReason = "bounce" | "complaint" | "unsubscribe";
 
 export interface PurgeLimits {
@@ -105,9 +109,9 @@ export interface SubscriberProvider {
   /** Why the address is not emailed, or null if nothing stops it being. Changes nothing. */
   suppression(address: string): Promise<SuppressionReason | null>;
   /**
-   * For an admin: forgets that the address is not to be emailed, whatever the reason, and returns
-   * that reason, or null if there was nothing to forget. Safe to repeat. Throws {@link unavailable}
-   * if it cannot record it.
+   * For an admin: forgets that a bounced or complaining address is not to be emailed, and returns
+   * that reason, or null if there was nothing to forget. An unsubscribe is refused: it returns
+   * "unsubscribe" and keeps it. Safe to repeat. Throws {@link unavailable} if it cannot record it.
    */
   lift(address: string): Promise<SuppressionReason | null>;
   /** Deletes whatever was never confirmed and is too old to keep. */

@@ -35,8 +35,11 @@ async function findRecord(subscribers: SubscriberStore, vaults: Vault[], email: 
 const usedBy = (record: SubscriberDocument, tokenHash: string, now: number) =>
   record.status !== "unsubscribed" && record.usedTokenHash === tokenHash && (record.usedTokenExpiresAt ?? 0) > now;
 
-/** Which reason is shown if records under different keys give different ones: the most serious. */
-const REASONS: SuppressionReason[] = ["complaint", "unsubscribe", "bounce"];
+/**
+ * Which reason counts if records under different keys give different ones. An unsubscribe comes
+ * first, so that it is never lifted.
+ */
+const REASONS: SuppressionReason[] = ["unsubscribe", "complaint", "bounce"];
 const mostSerious = (found: SuppressionReason[]) => REASONS.find((reason) => found.includes(reason)) ?? null;
 
 export interface BuiltinContext {
@@ -57,12 +60,16 @@ export function builtinSubscribers(
     return !!match && usedBy(match.data, usedTokenHash, now());
   };
 
-  /** Replaces a record with its suppression, or with `insert` makes one. False if there is none. */
+  /**
+   * Replaces a record with its suppression, or with `insert` makes one. False if there is none.
+   * A suppression is left as it is, except that an unsubscribe takes the place of a reported one, so
+   * that no one can lift it.
+   */
   const suppressAt = async (id: string, suppression: Suppression, insert: boolean) => {
     for (let attempt = 0; attempt < 3; attempt++) {
       const current = await subscribers.getVersioned(id);
       if (!current && !insert) return false;
-      if (current?.value.status === "unsubscribed") return true;
+      if (current?.value.status === "unsubscribed" && (suppression.reason || !current.value.reason)) return true;
       if ((await subscribers.compareAndSet(id, current?.revision ?? null, suppression)).applied) return true;
     }
     throw unavailable();
@@ -93,6 +100,8 @@ export function builtinSubscribers(
       for (let attempt = 0; attempt < 3; attempt++) {
         const found = await suppressionsOf(address);
         if (!found.length) return mostSerious(lifted);
+        // The person's own, under any key: nothing is deleted.
+        if (found.some(({ reason }) => reason === "unsubscribe")) return "unsubscribe";
         for (const { id, revision, reason } of found) {
           if ((await subscribers.compareAndDelete(id, revision)).applied) lifted.push(reason);
         }
@@ -240,7 +249,13 @@ export function builtinSubscribers(
         // Nothing is held, so there is nothing to end.
         if (!current) return done;
         const record = current.value;
-        if (record.status === "unsubscribed") return "unsubscribed-all";
+        if (record.status === "unsubscribed") {
+          // Whichever link it was, they have now asked too: drop the reason, which could be lifted.
+          if (!record.reason) return "unsubscribed-all";
+          const own: Suppression = { status: "unsubscribed", keyId: record.keyId };
+          if ((await subscribers.compareAndSet(id, current.revision, own)).applied) return "unsubscribed-all";
+          continue;
+        }
         let next: SubscriberDocument = { status: "unsubscribed", keyId: record.keyId };
         if (newsletter !== null) {
           const { [newsletter]: confirmed, ...subscriptions } = record.subscriptions;

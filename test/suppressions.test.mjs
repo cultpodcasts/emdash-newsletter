@@ -90,7 +90,6 @@ test("the page is on the private admin route, which needs plugins:manage", async
 for (const [reason, label] of [
   ["bounce", /^Bounce/],
   ["complaint", /^Complaint/],
-  ["unsubscribe", /^Unsubscribed/],
 ]) {
   test(`an admin sees why an address is suppressed (${reason}) and can lift it`, async () => {
     const s = await site();
@@ -117,6 +116,41 @@ for (const [reason, label] of [
     assert.equal(s.fake.sent.length, 1);
   });
 }
+
+test("an unsubscribe is shown with no button, and lifting it is refused", async () => {
+  const s = await site();
+  await s.suppress("unsubscribe");
+  const looked = await s.lookup();
+  assert.match(why(looked), /^Unsubscribed/);
+  assert.equal(find(looked, "actions"), undefined);
+  // As a button kept from before, or a request made by hand, would.
+  const refused = await s.lift();
+  assert.equal(refused.toast.type, "error");
+  assert.match(why(refused), /^Unsubscribed/);
+  assert.equal(await s.count(), 1);
+  assert.ok(!s.logs.some((line) => line.includes("suppression lifted")));
+  await s.signup();
+  assert.equal(s.fake.sent.length, 0);
+});
+
+test("an unsubscribe under one key keeps a complaint under another from being lifted", async () => {
+  const s = await site();
+  await s.suppress("unsubscribe");
+  process.env.EMDASH_ENCRYPTION_KEY = `${key()},${KEY}`;
+  try {
+    const vaults = await openVaults();
+    await s.store.compareAndSet(await vaults[0].idFor(EMAIL), null, {
+      status: "unsubscribed",
+      keyId: vaults[0].keyId,
+      reason: "complaint",
+    });
+    assert.match(why(await s.lookup()), /^Unsubscribed/);
+    assert.equal((await s.lift()).toast.type, "error");
+    assert.equal(await s.count(), 2, "neither record is deleted");
+  } finally {
+    process.env.EMDASH_ENCRYPTION_KEY = KEY;
+  }
+});
 
 test("lifting what is not suppressed changes nothing, subscriber or not", async () => {
   const s = await site();

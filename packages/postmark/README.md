@@ -45,7 +45,7 @@ Postmark does not sign webhooks, so they carry a password:
 
 Hard bounces, bad addresses, spam complaints and suppressions (including an unsubscribe made at Postmark) suppress the address. Postmark does not retry a `403`, so a wrong password loses the report: check the webhook's activity after setting it up. A report the site could not handle (`503`) is [retried](https://postmarkapp.com/developer/webhooks/webhooks-overview) for under an hour and then dropped.
 
-To [lift a suppression](../../README.md#suppressed-addresses), also reactivate the address in Postmark, which keeps its own list for each stream.
+An unsubscribe, including a suppression made by hand, cannot be lifted. To [lift a bounce or complaint](../../README.md#suppressed-addresses), also reactivate the address in Postmark, which keeps its own list for each stream.
 
  The password is sent with every report, so the site must be on https. Not tried with Postmark.
 
