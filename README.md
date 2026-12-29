@@ -11,10 +11,10 @@ A newsletter signup plugin for [EmDash CMS](https://github.com/emdash-cms/emdash
 | Several newsletters | Writing and sending newsletters |
 | Signup by HTML form or JSON | Subscriber list in the admin |
 | Confirmation by email, consent records | Export and erasure of one person |
-| [Unsubscribing](#unsubscribing) by signed link | Resend transport |
-| Deletion of unconfirmed signups | Bounce and complaint handling |
-| Interface for email transports, and a fake one for tests | MCP tools |
-| Amazon SES and Postmark transports (tested only against a fake `fetch`) | |
+| [Unsubscribing](#unsubscribing) by signed link | Bounce and complaint handling |
+| Deletion of unconfirmed signups | MCP tools |
+| Interface for email transports, and a fake one for tests | |
+| Amazon SES, Postmark and Resend transports (tested only against a fake `fetch`) | |
 
 Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not been tried](#what-has-not-been-tried).
 
@@ -27,7 +27,7 @@ Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not 
 |-----------------|-------|
 | [Amazon SES](packages/ses/README.md) (`packages/ses`) | Written; not yet tried against AWS |
 | [Postmark](packages/postmark/README.md) (`packages/postmark`) | Written; not yet tried against Postmark |
-| Resend (`packages/resend`) | Empty placeholder package |
+| [Resend](packages/resend/README.md) (`packages/resend`) | Written; not yet tried against Resend |
 | Your own | Works: [write one](#writing-an-email-transport) |
 
 ## Install
@@ -54,7 +54,7 @@ After a release, packages will come from the GitHub Packages npm feed, not npmjs
 //npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
 ```
 
-Set `NODE_AUTH_TOKEN` to a personal access token (classic) with `read:packages`, then `npm install @cultpodcasts/emdash-newsletter @cultpodcasts/emdash-newsletter-ses`. For Postmark, install `-postmark` in place of `-ses`, here and in the clone steps above. In GitHub Actions, give the job `packages: read` and pass `GITHUB_TOKEN`. Never commit a token.
+Set `NODE_AUTH_TOKEN` to a personal access token (classic) with `read:packages`, then `npm install @cultpodcasts/emdash-newsletter @cultpodcasts/emdash-newsletter-ses`. For Postmark or Resend, install `-postmark` or `-resend` in place of `-ses`, here and in the clone steps above. In GitHub Actions, give the job `packages: read` and pass `GITHUB_TOKEN`. Never commit a token.
 
 ## Set up
 
@@ -62,7 +62,7 @@ This starts from a working EmDash site.
 
 ### 1. Make an email transport
 
-The core package has no transport. For Amazon SES, install `@cultpodcasts/emdash-newsletter-ses`, follow [its README](packages/ses/README.md) and pass `sesTransport()` in step 2 instead; for Postmark, `@cultpodcasts/emdash-newsletter-postmark`, [its README](packages/postmark/README.md) and `postmarkTransport()`. To try the plugin without an email service, use one that prints each email to the server's log:
+The core package has no transport. For Amazon SES, install `@cultpodcasts/emdash-newsletter-ses`, follow [its README](packages/ses/README.md) and pass `sesTransport()` in step 2 instead; for Postmark, `@cultpodcasts/emdash-newsletter-postmark`, [its README](packages/postmark/README.md) and `postmarkTransport()`; for Resend, `@cultpodcasts/emdash-newsletter-resend`, [its README](packages/resend/README.md) and `resendTransport()`. To try the plugin without an email service, use one that prints each email to the server's log:
 
 ```ts
 // src/console-transport.ts
@@ -229,7 +229,7 @@ No sign-in is needed. The "already subscribed" email, the only one the plugin se
 
 - **Links** name the subscriber by the keyed hash of their address, never the address, and one newsletter or all, signed with a key derived from `EMDASH_ENCRYPTION_KEY`. They do not expire. Anyone holding one, such as whoever an email was forwarded to, can use it, including its "all newsletters" button. Removing the key that signed a link stops it working.
 - **Opening a link changes nothing**, so a mail scanner cannot unsubscribe anyone. It takes a button press, or a mail program's one-click POST.
-- **One-click headers.** An email about one newsletter to a subscriber carries `List-Unsubscribe` and `List-Unsubscribe-Post` ([RFC 8058](https://www.rfc-editor.org/rfc/rfc8058)), if the site is on https. An email naming several has none, as the one button could not say which. A transport must pass `headers` on; the SES and Postmark transports do. Not tried: how mail providers treat them, and whether the sending service's DKIM signature covers them, which they require for the button to appear. A per-visitor rule in front of the plugin's routes must not block these POSTs, which come from the mail provider's servers.
+- **One-click headers.** An email about one newsletter to a subscriber carries `List-Unsubscribe` and `List-Unsubscribe-Post` ([RFC 8058](https://www.rfc-editor.org/rfc/rfc8058)), if the site is on https. An email naming several has none, as the one button could not say which. A transport must pass `headers` on; the SES, Postmark and Resend transports do. Not tried: how mail providers treat them, and whether the sending service's DKIM signature covers them, which they require for the button to appear. A per-visitor rule in front of the plugin's routes must not block these POSTs, which come from the mail provider's servers.
 - **One newsletter** removes that consent and any waiting request for it. The person can sign up for it again.
 - **All newsletters**, or the last one left, replaces the record with the keyed hash of the address, the key's id and the word `unsubscribed`. **Signing up that address again sends and records nothing**, though the form answers as usual. There is no way yet to lift this.
 
@@ -346,7 +346,7 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 - Cloudflare Workers, including the Cron Trigger and D1.
 - The "Already confirmed" check on opening a link in a running Astro site; the tests stand in for `locals.emdash`.
 - Postgres and libSQL. The plugin uses only EmDash's plugin storage and settings, so it is not tied to a database, but only SQLite has been run.
-- Any real email service, including Amazon SES and Postmark.
+- Any real email service, including Amazon SES, Postmark and Resend.
 - Installing from GitHub Packages; the publish workflow has never run.
 - EmDash versions other than 1.8.0.
 
@@ -363,14 +363,14 @@ npm run pack:check
 | `packages/core` | `@cultpodcasts/emdash-newsletter`, the plugin |
 | `packages/ses` | `@cultpodcasts/emdash-newsletter-ses`, the Amazon SES transport |
 | `packages/postmark` | `@cultpodcasts/emdash-newsletter-postmark`, the Postmark transport |
-| `packages/resend` | `@cultpodcasts/emdash-newsletter-resend`, placeholder |
+| `packages/resend` | `@cultpodcasts/emdash-newsletter-resend`, the Resend transport |
 
 ## Publishing
 
 1. Raise `version` in each package you want to release, and merge to `main`. For core, also raise `VERSION` in `packages/core/src/plugin.ts`; a test checks they match.
 2. Publish a GitHub release, or run the **Publish packages** workflow on `main`.
 
-Core, SES and Postmark are released: the Resend placeholder is marked `private`, which the publish script leaves out. Versions already on the feed are skipped. `npm run publish:github`, which the workflow runs, rebuilds every package from a clean `dist/` first. Versions must be plain `x.y.z`: prereleases are not supported, and a GitHub pre-release does not publish. The transport packages accept core `>=0.0.1 <0.1.0`; raise that range with each breaking core release. After the first publish, check that each package's visibility is public on GitHub.
+All four packages are released; the publish script leaves out any marked `private`. Versions already on the feed are skipped. `npm run publish:github`, which the workflow runs, rebuilds every package from a clean `dist/` first. Versions must be plain `x.y.z`: prereleases are not supported, and a GitHub pre-release does not publish. The transport packages accept core `>=0.0.1 <0.1.0`; raise that range with each breaking core release. After the first publish, check that each package's visibility is public on GitHub.
 
 ## Contributing and licence
 

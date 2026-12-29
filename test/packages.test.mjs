@@ -95,13 +95,14 @@ test("publishAll leaves private packages out", () => {
   assert.deepEqual(npm.calls, ["build"]);
 });
 
-test("only the Resend placeholder is not released", () => {
+test("every package is released", () => {
   assert.deepEqual(
     readManifests().filter((manifest) => !manifest.private).map(({ name }) => name),
     [
       "@cultpodcasts/emdash-newsletter",
       "@cultpodcasts/emdash-newsletter-ses",
       "@cultpodcasts/emdash-newsletter-postmark",
+      "@cultpodcasts/emdash-newsletter-resend",
     ],
   );
 });
