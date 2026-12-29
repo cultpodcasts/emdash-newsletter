@@ -33,6 +33,11 @@ export interface NewsletterOptions {
   roundupCollection?: string;
   /** Its Portable Text field. */
   roundupField?: string;
+  /**
+   * Most subscribers emailed in one run of a send, 1 to 100. Each takes about 5 database queries or
+   * requests, so keep it within the Worker's limit on Cloudflare.
+   */
+  sendBatchSize?: number;
 }
 
 export type ResolvedOptions = Required<NewsletterOptions>;
@@ -58,6 +63,7 @@ export function resolveOptions(options: NewsletterOptions = {}): ResolvedOptions
     signupsPerHour: 100,
     roundupCollection: "posts",
     roundupField: "content",
+    sendBatchSize: 5,
     ...given,
   };
   const { newsletters, consent, pagePath, privacyUrl } = resolved;
@@ -84,5 +90,8 @@ export function resolveOptions(options: NewsletterOptions = {}): ResolvedOptions
     }
   }
   if (resolved.confirmHours > 168) throw new Error("newsletter: confirmHours cannot be more than 168 (7 days)");
+  if (!Number.isSafeInteger(resolved.sendBatchSize) || resolved.sendBatchSize < 1 || resolved.sendBatchSize > 100) {
+    throw new Error("newsletter: sendBatchSize must be a whole number from 1 to 100");
+  }
   return resolved;
 }

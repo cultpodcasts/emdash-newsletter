@@ -1,13 +1,26 @@
 /**
  * The admin's Round-up page (EmDash Block Kit): pick a published post, preview the email made from
- * it, and send a test. A test goes to the "Test address" setting and nowhere else: nothing in a
- * request can name a recipient, and nothing here reads the subscriber list or sends to it.
+ * it, send a test, and approve it for sending to subscribers (see send.ts). A test goes to the
+ * "Test address" setting and nowhere else. No request can name a recipient.
+ *
+ * Approval carries the digest of what was previewed, and is refused if the email would now differ.
  */
 import type { PluginContext, RouteContext } from "emdash";
 import { renderPortableText } from "./portable-text.js";
-import { roundupMessage } from "./roundup-message.js";
-import { errorName, loadMailer, normaliseEmail, type SignupConfig } from "./signup.js";
-import { unsubscribeLinks } from "./unsubscribe.js";
+import {
+  approve,
+  changeSend,
+  digestOf,
+  ensureSendScheduled,
+  getSend,
+  recentSends,
+  render,
+  runSend,
+  sendId,
+  type Draft,
+  type Send,
+} from "./send.js";
+import { chosenTransport, errorName, loadMailer, normaliseEmail, type SignupConfig } from "./signup.js";
 import { openVaults } from "./vault.js";
 
 export const ROUNDUP_PAGE = { path: "/roundup", label: "Round-up" };
@@ -20,6 +33,7 @@ const TEST_SUBSCRIBER = "test";
 /** Gmail hides the end of a longer HTML email, which is where the unsubscribe links are. */
 const CLIPPED_OVER_BYTES = 100_000;
 const POSTS_OFFERED = 20;
+const SENDS_SHOWN = 5;
 const PREVIEW_COLUMNS = 72;
 
 type Block = Record<string, unknown>;
@@ -64,6 +78,63 @@ function softWrap(value: string): string {
     .join("\n");
 }
 
+const STATUS: Record<Send["status"], string> = {
+  sending: "Sending",
+  paused: "Paused",
+  cancelled: "Cancelled",
+  sent: "Finished",
+};
+
+const button = (label: string, action: string, value?: unknown, extra: Block = {}): Block => ({
+  type: "button",
+  action_id: action,
+  label,
+  ...(value === undefined ? {} : { value }),
+  ...extra,
+});
+
+/** The latest sends, with what can be done about each. */
+async function sendBlocks(ctx: RouteContext): Promise<Block[]> {
+  const sends = await recentSends(ctx, SENDS_SHOWN);
+  return sends.flatMap(({ id, send, sent, failed, unknown }) => {
+    const actions = [
+      ...(send.status === "sending" ? [button("Send next batch now", "send_batch", { id })] : []),
+      ...(send.status === "paused" ? [button("Resume", "resume", { id })] : []),
+      ...(send.status === "sending" || send.status === "paused"
+        ? [
+            button("Cancel send", "cancel", { id }, {
+              style: "danger",
+              confirm: {
+                title: "Cancel this send?",
+                text: "Nobody else is sent it. Emails already sent cannot be taken back.",
+                confirm: "Cancel send",
+                deny: "Keep sending",
+                style: "danger",
+              },
+            }),
+          ]
+        : []),
+    ];
+    return [
+      {
+        type: "fields",
+        fields: [
+          { label: "Post", value: send.approved.title },
+          { label: "Newsletter", value: send.approved.newsletterName },
+          { label: "Status", value: STATUS[send.status] },
+          { label: "Approved", value: `${send.approvedAt.slice(0, 16).replace("T", " ")} UTC` },
+          { label: "Sent", value: String(sent) },
+          { label: "Failed, not retried", value: String(failed) },
+          // While a batch is running these may simply not be finished.
+          { label: "Outcome not known", value: String(unknown) },
+        ],
+      },
+      ...(send.problem ? [banner("Send", send.problem)] : []),
+      ...(actions.length ? [{ type: "actions", elements: actions }] : []),
+    ];
+  });
+}
+
 async function chooser(ctx: RouteContext, { options }: SignupConfig): Promise<Response> {
   const posts = await ctx.content!.list(options.roundupCollection, {
     where: { status: "published" },
@@ -71,8 +142,11 @@ async function chooser(ctx: RouteContext, { options }: SignupConfig): Promise<Re
     limit: POSTS_OFFERED,
   });
   const header: Block = { type: "header", text: "Round-up" };
+  const sends = await sendBlocks(ctx);
   if (!posts.items.length) {
-    return { blocks: [header, { type: "empty", title: `Nothing published in "${options.roundupCollection}" yet` }] };
+    return {
+      blocks: [header, ...sends, { type: "empty", title: `Nothing published in "${options.roundupCollection}" yet` }],
+    };
   }
   const choices = posts.items.map(({ id, data, slug, publishedAt }) => ({
     value: id,
@@ -81,7 +155,7 @@ async function chooser(ctx: RouteContext, { options }: SignupConfig): Promise<Re
   return {
     blocks: [
       header,
-      { type: "context", text: "Preview a published post as an email and send yourself a test. Sending to subscribers is not built yet." },
+      { type: "context", text: "Preview a published post as an email, send yourself a test, then approve it for sending." },
       {
         type: "form",
         fields: [
@@ -96,12 +170,14 @@ async function chooser(ctx: RouteContext, { options }: SignupConfig): Promise<Re
         ],
         submit: { label: "Preview", action_id: "preview" },
       },
+      ...sends,
     ],
   };
 }
 
-/** The email for one post and newsletter, as it would be sent to the test address. */
-async function compose(ctx: RouteContext, { options }: SignupConfig, choice: Record<string, unknown>) {
+/** The email for one post and newsletter, apart from each recipient's unsubscribe links. */
+async function compose(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>) {
+  const { options } = config;
   const newsletter = options.newsletters.find(({ id }) => id === choice["newsletter"]);
   const id = choice["post"];
   const post = typeof id === "string" ? await ctx.content!.get(options.roundupCollection, id) : null;
@@ -117,30 +193,49 @@ async function compose(ctx: RouteContext, { options }: SignupConfig, choice: Rec
   const content = renderPortableText(post.data[options.roundupField], { url: (path) => ctx.url(path), articleUrl });
   if (!content.hasText) throw new Refused(`The post has no text in its "${options.roundupField}" field.`);
 
-  const site = { url: (path: string) => ctx.url(path), pagePath: options.pagePath };
-  const links = (scope: string | null) => unsubscribeLinks(vault, site, { subscriber: TEST_SUBSCRIBER, newsletter: scope });
-  const one = await links(newsletter.id);
-  const postalAddress = ((await ctx.settings.get<string>("postalAddress")) ?? "").trim();
-  const message = roundupMessage(
-    {
-      site: ctx.site.name,
-      newsletter: newsletter.name,
-      title,
-      articleUrl,
-      privacyUrl: options.privacyUrl.startsWith("/") ? ctx.url(options.privacyUrl) : options.privacyUrl,
-      postalAddress,
-      unsubscribe: [
-        { label: newsletter.name, url: one.url },
-        { label: "all newsletters", url: (await links(null)).url },
-      ],
+  const draft: Draft = {
+    post: post.id,
+    newsletter: newsletter.id,
+    newsletterName: newsletter.name,
+    site: ctx.site.name,
+    siteUrl: ctx.site.url,
+    pagePath: options.pagePath,
+    title,
+    articleUrl,
+    privacyUrl: options.privacyUrl.startsWith("/") ? ctx.url(options.privacyUrl) : options.privacyUrl,
+    postalAddress: ((await ctx.settings.get<string>("postalAddress")) ?? "").trim(),
+    from: {
+      email: (await ctx.settings.get<string>("fromAddress")) ?? "",
+      name: (await ctx.settings.get<string>("fromName")) ?? "",
     },
-    content,
-  );
-  return { message, headers: one.headers, content, newsletter, articleUrl, postalAddress };
+    transport: (await chosenTransport(ctx, config))?.id ?? "",
+    content: { html: content.html, text: content.text },
+  };
+  return { draft, content, ...(await render(draft, vault, TEST_SUBSCRIBER)) };
+}
+
+/** Why this draft cannot be sent to subscribers yet. Empty when it can. */
+async function blockers(ctx: RouteContext, config: SignupConfig, draft: Draft): Promise<string[]> {
+  const reasons: string[] = [];
+  const mailer = await loadMailer(ctx, config);
+  if (!mailer.ok) reasons.push(`Sending is not set up, ${mailer.problem}.`);
+  else if (!mailer.transport.newsletters) {
+    reasons.push(`${mailer.transport.name} is not set up for newsletters in this plugin. See its README.`);
+  }
+  if (!draft.postalAddress) reasons.push("Add a postal address in the plugin's settings: bulk email must carry one.");
+  if (!draft.siteUrl.startsWith("https://")) {
+    reasons.push("The site URL is not https, so the email would have no one-click unsubscribe.");
+  }
+  return reasons;
 }
 
 async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Response> {
-  const { message, headers, content, newsletter, articleUrl, postalAddress } = await compose(ctx, config, choice);
+  const { draft, message, headers, content } = await compose(ctx, config, choice);
+  const { articleUrl, postalAddress } = draft;
+  const existing = await getSend(ctx, sendId(draft.newsletter, draft.post));
+  const approvable = !existing || existing.status === "cancelled";
+  const reasons = approvable ? await blockers(ctx, config, draft) : [];
+  const recipients = await ctx.storage["subscribers"]!.count({ status: "active" });
   const testAddress = await ctx.settings.get<string>("testAddress");
   const warnings: Block[] = [];
   if (content.omitted.length) {
@@ -162,23 +257,45 @@ async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<s
         type: "fields",
         fields: [
           { label: "Subject", value: message.subject },
-          { label: "Newsletter", value: newsletter.name },
+          { label: "Newsletter", value: draft.newsletterName },
+          { label: "From", value: draft.from.name ? `${draft.from.name} <${draft.from.email}>` : draft.from.email || "Not set" },
+          // Storage cannot count by newsletter.
+          {
+            label: config.options.newsletters.length > 1 ? "Confirmed subscribers, all newsletters" : "Confirmed subscribers",
+            value: String(recipients),
+          },
           { label: "Test goes to", value: testAddress || "Not set: add it in the plugin's settings" },
         ],
       },
       ...warnings,
+      ...(approvable
+        ? reasons.map((reason) => banner("Cannot be sent to subscribers yet", reason))
+        : [banner("Already approved", "This post has been approved for this newsletter. See the Round-up page.", "default")]),
       { type: "context", text: "Below is the plain-text version. To see the HTML version, send a test and open it." },
       { type: "code", code: softWrap(message.text) },
       {
         type: "actions",
         elements: [
-          {
-            type: "button",
-            action_id: "send_test",
-            label: "Send test email",
-            style: "primary",
-            value: { post: choice["post"], newsletter: newsletter.id },
-          },
+          button("Send test email", "send_test", { post: draft.post, newsletter: draft.newsletter }, { style: "primary" }),
+          ...(approvable && !reasons.length
+            ? [
+                button(
+                  "Approve and send to subscribers",
+                  "approve",
+                  { post: draft.post, newsletter: draft.newsletter, digest: await digestOf(draft) },
+                  {
+                    style: "danger",
+                    confirm: {
+                      title: "Send to subscribers?",
+                      text: `"${message.subject}" will be emailed to everyone subscribed to ${draft.newsletterName}. It cannot be taken back.`,
+                      confirm: "Send",
+                      deny: "Not yet",
+                      style: "danger",
+                    },
+                  },
+                ),
+              ]
+            : []),
           { type: "button", action_id: "back", label: "Choose another" },
           ...(articleUrl ? [{ type: "link", label: "Open the post", target: { kind: "external", url: articleUrl } }] : []),
         ],
@@ -209,6 +326,50 @@ async function sendTest(ctx: RouteContext, config: SignupConfig, choice: Record<
   return { type: "success", message: "Test email sent to the test address." };
 }
 
+/** Approves exactly what was previewed: the post and settings must still make the same email. */
+async function approveSend(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Toast> {
+  const { draft } = await compose(ctx, config, choice);
+  if (choice["digest"] !== (await digestOf(draft))) {
+    throw new Refused("The email has changed since that preview. Check this one, then approve it.");
+  }
+  const [reason] = await blockers(ctx, config, draft);
+  if (reason) throw new Refused(reason);
+  // Before the send is recorded, so that nothing is approved that will never be picked up.
+  const scheduled = await ensureSendScheduled(ctx);
+  if (!(await approve(ctx, draft, ctx.user?.id ?? null, config.now()))) {
+    throw new Refused("This post has already been approved for this newsletter.");
+  }
+  return scheduled
+    ? { type: "success", message: "Approved. Sending runs in batches, every minute." }
+    : { type: "error", message: "Approved, but it could not be scheduled. Use Send next batch now." };
+}
+
+/** A button about one send. */
+async function manageSend(ctx: RouteContext, config: SignupConfig, action: string, id: unknown): Promise<Toast> {
+  if (typeof id !== "string" || !id) throw new Refused("Choose a send.");
+  if (action === "send_batch") {
+    const batch = await runSend(ctx, config, id);
+    return batch
+      ? { type: "success", message: `Sent ${batch.sent}, failed ${batch.failed}.` }
+      : { type: "error", message: "Nothing to do: a batch may already be running." };
+  }
+  if (action === "resume") await ensureSendScheduled(ctx);
+  if (!(await changeSend(ctx, id, action === "cancel" ? "cancelled" : "sending"))) {
+    throw new Refused("That send can no longer be changed.");
+  }
+  return { type: "success", message: action === "cancel" ? "Send cancelled." : "Sending resumed." };
+}
+
+/** A refusal as a toast, over the page it happened on. */
+async function outcome(work: () => Promise<Toast>): Promise<Toast> {
+  try {
+    return await work();
+  } catch (error) {
+    if (!(error instanceof Refused)) throw error;
+    return { type: "error", message: error.message };
+  }
+}
+
 /** Handles a Block Kit interaction: page_load, form_submit or block_action. */
 export async function roundupAdmin(ctx: RouteContext, config: SignupConfig): Promise<Response> {
   const input = record(ctx.input);
@@ -217,16 +378,16 @@ export async function roundupAdmin(ctx: RouteContext, config: SignupConfig): Pro
   try {
     if (!ctx.content) throw new Refused("The plugin was not given access to content.");
     if (action === "preview") return await preview(ctx, config, choice);
-    if (action === "send_test") {
+    if (action === "send_test" || action === "approve") {
       // The preview is shown again, with the outcome.
-      let toast: Toast;
-      try {
-        toast = await sendTest(ctx, config, choice);
-      } catch (error) {
-        if (!(error instanceof Refused)) throw error;
-        toast = { type: "error", message: error.message };
-      }
+      const work = action === "approve" ? approveSend : sendTest;
+      // In this order: the page has to show what the work did.
+      const toast = await outcome(() => work(ctx, config, choice));
       return { ...(await preview(ctx, config, choice)), toast };
+    }
+    if (action === "send_batch" || action === "resume" || action === "cancel") {
+      const toast = await outcome(() => manageSend(ctx, config, action, choice["id"]));
+      return { ...(await chooser(ctx, config)), toast };
     }
     return await chooser(ctx, config);
   } catch (error) {

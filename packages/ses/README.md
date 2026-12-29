@@ -2,7 +2,7 @@
 
 Amazon SES email transport for the [EmDash newsletter plugin](https://github.com/cultpodcasts/emdash-newsletter#readme). It sends the plugin's signup emails, one [SES API v2 `SendEmail`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendEmail.html) request each.
 
-**In development. It has never been run against AWS** ([what that leaves untested](#what-is-untested)). It does not handle bounces and complaints, and the plugin does not send newsletters to subscribers yet, only [tests of them](../../README.md#round-up-preview-and-test-send).
+**In development. It has never been run against AWS** ([what that leaves untested](#what-is-untested)). Neither it nor the plugin handles bounces and complaints, so read [before sending to real subscribers](../../README.md#before-sending-to-real-subscribers).
 
 ## Use
 

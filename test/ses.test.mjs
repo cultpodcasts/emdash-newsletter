@@ -199,3 +199,25 @@ test("declares one SES host per region and a secret setting for the key", () => 
     [...SES_REGIONS],
   );
 });
+
+test("only refusals of the sender or account, and limits, may be tried again", async () => {
+  for (const [status, body, headers, retryable] of [
+    [400, notVerified(TO), typed("MessageRejected"), false],
+    [400, notVerified(FROM), typed("MessageRejected"), true],
+    [403, denied(TO), typed("AccessDeniedException"), false],
+    [403, denied("example.com"), typed("AccessDeniedException"), true],
+    [403, {}, typed("InvalidSignatureException"), true],
+    [429, {}, typed("TooManyRequestsException"), true],
+    [400, { message: "Maximum sending rate exceeded." }, typed("ThrottlingException"), true],
+    [400, { message: "Daily message quota exceeded" }, typed("ThrottlingException"), true],
+    [400, {}, typed("SendingPausedException"), true],
+    [400, {}, typed("BadRequestException"), false],
+    [500, {}, undefined, false],
+  ]) {
+    await assert.rejects(
+      send({ response: () => answer(status, body, headers) }),
+      (error) => error.retryable === retryable,
+      `${status} ${JSON.stringify(body)}`,
+    );
+  }
+});

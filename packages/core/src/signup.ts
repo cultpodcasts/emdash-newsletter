@@ -21,6 +21,8 @@ export interface SignupConfig {
   now: () => number;
   sendTimeoutMs: number;
   purgeBudgetMs: number;
+  /** How long one run of a send starts new emails. */
+  sendBudgetMs: number;
 }
 
 export interface SignupRequest {
@@ -71,15 +73,19 @@ async function loadVaults(ctx: PluginContext): Promise<Vault[]> {
   }
 }
 
+/** The transport chosen in the settings, or the only one there is. */
+export async function chosenTransport(ctx: PluginContext, { transports }: SignupConfig) {
+  const chosen = await ctx.settings.get<string>("transport");
+  return chosen ? transports.find(({ id }) => id === chosen) : transports.length === 1 ? transports[0] : undefined;
+}
+
 /**
  * The keys, transport and sender, or what is wrong with the set-up. `problem` names settings and
  * error kinds only, never a setting's value.
  */
-export async function loadMailer(ctx: RouteContext, config: SignupConfig) {
-  const { transports } = config;
+export async function loadMailer(ctx: PluginContext, config: SignupConfig) {
   const vaults = await loadVaults(ctx);
-  const chosen = await ctx.settings.get<string>("transport");
-  const transport = chosen ? transports.find(({ id }) => id === chosen) : transports.length === 1 ? transports[0] : undefined;
+  const transport = await chosenTransport(ctx, config);
   const fromAddress = await ctx.settings.get<string>("fromAddress");
   const fromName = await ctx.settings.get<string>("fromName");
   // Links must use the configured address, never the request's Host header.
@@ -101,6 +107,7 @@ export async function loadMailer(ctx: RouteContext, config: SignupConfig) {
   } catch (error) {
     return { ok: false as const, problem: "check the email transport's settings", error: errorName(error) };
   }
+  const from = { email: fromAddress, ...(fromName ? { name: fromName } : {}) };
   const send = async (to: string, message: Omit<OutgoingEmail, "from" | "to">) => {
     const abort = new AbortController();
     const fetch = async (url: string, init?: RequestInit) => {
@@ -114,7 +121,6 @@ export async function loadMailer(ctx: RouteContext, config: SignupConfig) {
         reject(Object.assign(new Error("the transport did not answer in time"), { name: "TimeoutError" }));
       }, config.sendTimeoutMs);
     });
-    const from = { email: fromAddress, ...(fromName ? { name: fromName } : {}) };
     const { headers = {}, ...body } = message;
     try {
       const email = { from, to, ...body, ...(Object.keys(headers).length ? { headers } : {}) };
@@ -123,7 +129,7 @@ export async function loadMailer(ctx: RouteContext, config: SignupConfig) {
       clearTimeout(timer);
     }
   };
-  return { ok: true as const, vaults, transport, send };
+  return { ok: true as const, vaults, transport, from, send };
 }
 
 /** A signup's mailer, or an error. Nothing is stored while anything is missing or refused. */

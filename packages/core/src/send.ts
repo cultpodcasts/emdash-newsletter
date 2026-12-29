@@ -1,0 +1,340 @@
+/**
+ * The real send of an approved round-up, in batches.
+ *
+ * - A send holds a copy of exactly what was approved. Editing the post or the settings afterwards
+ *   does not change what goes out.
+ * - A send is one document per post and newsletter, so approving twice cannot make two.
+ * - Before each email a delivery document is created for that subscriber, only if absent. Whoever
+ *   creates it sends; nobody else ever does, whether a batch is repeated, resumed or run twice at
+ *   once. An email whose outcome is unknown is therefore not tried again: at most once, never twice.
+ * - The subscriber is read again just before sending, so someone who has unsubscribed is left out.
+ *
+ * The lease on a send only stops two runners working it at once; nothing above depends on it.
+ */
+import type { PluginContext, StorageCollection } from "emdash";
+import { sha256 } from "./crypto.js";
+import { roundupMessage } from "./roundup-message.js";
+import { errorName, loadMailer, type SignupConfig } from "./signup.js";
+import { storeFor, type Subscriber, type SubscriberDocument } from "./subscribers.js";
+import { unsubscribeLinks } from "./unsubscribe.js";
+import type { Vault } from "./vault.js";
+
+export const SEND_TASK = "send-roundup";
+const SEND_SCHEDULE = "* * * * *";
+/** Longer than any run: its time budget plus one send that does not answer. */
+const LEASE_MS = 2 * 60_000;
+/** Emails refused or unanswered in a row before the send is paused. */
+const PAUSE_AFTER_FAILURES = 5;
+/** Runs in a row that sent nothing, for a reason that may pass, before the send is paused. */
+const PAUSE_AFTER_STALLS = 10;
+
+export const SEND_INDEXES = ["status", "approvedAt"];
+export const DELIVERY_INDEXES = ["campaign", "state", ["campaign", "state"]];
+
+/** Everything an email is made from, apart from the recipient's own unsubscribe links. */
+export interface Draft {
+  /** The id of the post. */
+  post: string;
+  newsletter: string;
+  newsletterName: string;
+  site: string;
+  siteUrl: string;
+  pagePath: string;
+  title: string;
+  articleUrl: string;
+  privacyUrl: string;
+  postalAddress: string;
+  from: { email: string; name: string };
+  /** Id of the email transport, or "". */
+  transport: string;
+  content: { html: string; text: string };
+}
+
+/** What approval is bound to: any change to the draft changes it. */
+export const digestOf = (draft: Draft) => sha256(JSON.stringify(draft));
+
+export interface Send {
+  status: "sending" | "paused" | "cancelled" | "sent";
+  approved: Draft;
+  digest: string;
+  approvedAt: string;
+  /** The EmDash user who approved, or whose API token did. */
+  approvedBy: string | null;
+  /** Where the next batch starts in the subscriber list. */
+  cursor: string | null;
+  leaseUntil: number;
+  stalls: number;
+  failures: number;
+  /** Why it is paused or not moving. Names settings and error kinds only. */
+  problem: string | null;
+}
+
+/** "sending" left behind means the outcome is not known. */
+export interface Delivery {
+  campaign: string;
+  state: "sending" | "sent" | "failed";
+  at: string;
+  error?: string;
+}
+
+const sendsOf = (ctx: PluginContext) => ctx.storage["sends"] as StorageCollection<Send>;
+const deliveriesOf = (ctx: PluginContext) => ctx.storage["deliveries"] as StorageCollection<Delivery>;
+
+export const sendId = (newsletter: string, post: string) => `${newsletter}.${post}`;
+
+/** The email for one recipient, with their own unsubscribe links in both versions and the headers. */
+export async function render(draft: Draft, vault: Vault, subscriber: string) {
+  const site = { url: (path: string) => draft.siteUrl + path, pagePath: draft.pagePath };
+  const links = (newsletter: string | null) => unsubscribeLinks(vault, site, { subscriber, newsletter });
+  const one = await links(draft.newsletter);
+  const message = roundupMessage(
+    {
+      site: draft.site,
+      newsletter: draft.newsletterName,
+      title: draft.title,
+      articleUrl: draft.articleUrl,
+      privacyUrl: draft.privacyUrl,
+      postalAddress: draft.postalAddress,
+      unsubscribe: [
+        { label: draft.newsletterName, url: one.url },
+        { label: "all newsletters", url: (await links(null)).url },
+      ],
+    },
+    draft.content,
+  );
+  return { message, headers: one.headers };
+}
+
+export const getSend = (ctx: PluginContext, id: string) => sendsOf(ctx).get(id);
+
+export async function recentSends(ctx: PluginContext, limit: number) {
+  const { items } = await sendsOf(ctx).query({ orderBy: { approvedAt: "desc" }, limit });
+  return Promise.all(
+    items.map(async ({ id, data }) => {
+      const count = (state: Delivery["state"]) => deliveriesOf(ctx).count({ campaign: id, state });
+      const [sent, failed, unknown] = await Promise.all([count("sent"), count("failed"), count("sending")]);
+      return { id, send: data, sent, failed, unknown };
+    }),
+  );
+}
+
+/** Creates the sending task. It stays: a run with nothing to send is one query. */
+export async function ensureSendScheduled(ctx: PluginContext): Promise<boolean> {
+  try {
+    if (!ctx.cron) return false;
+    if (!(await ctx.cron.list()).some(({ name }) => name === SEND_TASK)) {
+      await ctx.cron.schedule(SEND_TASK, { schedule: SEND_SCHEDULE });
+    }
+    return true;
+  } catch (error) {
+    ctx.log.error("newsletter sending could not be scheduled", { error: errorName(error) });
+    return false;
+  }
+}
+
+/**
+ * Records the approval of a draft, to be sent to those subscribed now. False if this post is already
+ * being sent, or has been sent, to this newsletter. A cancelled send can be approved again; whoever
+ * it reached is not sent it twice.
+ */
+export async function approve(ctx: PluginContext, draft: Draft, approvedBy: string | null, now: number): Promise<boolean> {
+  const id = sendId(draft.newsletter, draft.post);
+  const current = await sendsOf(ctx).getVersioned(id);
+  if (current && current.value.status !== "cancelled") return false;
+  const written = await sendsOf(ctx).compareAndSet(id, current?.revision ?? null, {
+    status: "sending",
+    approved: draft,
+    digest: await digestOf(draft),
+    approvedAt: new Date(now).toISOString(),
+    approvedBy,
+    cursor: null,
+    leaseUntil: 0,
+    stalls: 0,
+    failures: 0,
+    problem: null,
+  });
+  return written.applied;
+}
+
+/** Cancels, or resumes a paused send. False if it is not in a state that allows it. */
+export async function changeSend(ctx: PluginContext, id: string, to: "cancelled" | "sending"): Promise<boolean> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const current = await sendsOf(ctx).getVersioned(id);
+    const from = current?.value.status;
+    if (!current || !(from === "paused" || (to === "cancelled" && from === "sending"))) return false;
+    const written = await sendsOf(ctx).compareAndSet(id, current.revision, {
+      ...current.value,
+      status: to,
+      // A runner still working it loses its write, so its lease has to be given up here.
+      leaseUntil: 0,
+      stalls: 0,
+      failures: 0,
+      problem: null,
+    });
+    if (written.applied) return true;
+  }
+  return false;
+}
+
+/** Whether this subscriber is owed this send: confirmed before it was approved, and still subscribed. */
+function isDue(record: SubscriberDocument | null, { approved, approvedAt }: Send): record is Subscriber {
+  if (record?.status !== "active") return false;
+  const consent = record.subscriptions[approved.newsletter];
+  return !!consent && consent.confirmedAt <= approvedAt;
+}
+
+export interface Batch {
+  sent: number;
+  failed: number;
+}
+
+interface Outcome extends Batch {
+  /** The whole page was dealt with. */
+  complete: boolean;
+  failures: number;
+  pause: boolean;
+  problem: string | null;
+}
+
+async function sendPage(
+  ctx: PluginContext,
+  config: SignupConfig,
+  id: string,
+  send: Send,
+  mailer: Extract<Awaited<ReturnType<typeof loadMailer>>, { ok: true }>,
+  ids: string[],
+): Promise<Outcome> {
+  const subscribers = storeFor(ctx);
+  const deliveries = deliveriesOf(ctx);
+  const outcome: Outcome = { sent: 0, failed: 0, complete: false, failures: send.failures, pause: false, problem: null };
+  const deadline = Date.now() + config.sendBudgetMs;
+
+  for (const subscriber of ids) {
+    // After at least one, so that every run makes progress.
+    if (outcome.sent + outcome.failed > 0 && Date.now() >= deadline) return outcome;
+    const delivery: Delivery = { campaign: id, state: "sending", at: new Date(config.now()).toISOString() };
+    const key = `${id}/${subscriber}`;
+    const claim = await deliveries.compareAndSet(key, null, delivery);
+    if (!claim.applied) continue;
+    /** For an email that certainly did not go. */
+    const release = () => deliveries.compareAndDelete(key, claim.revision);
+
+    // Read now, not when the page was listed, so that a cancel or an unsubscribe counts at once.
+    let record: SubscriberDocument | null;
+    let cancelled: boolean;
+    try {
+      const latest = await sendsOf(ctx).get(id);
+      // Cancelled, even if approved again since: this run's copy is no longer the one to send.
+      cancelled = latest?.status !== "sending" || latest.approvedAt !== send.approvedAt;
+      record = (await subscribers.getVersioned(subscriber))?.value ?? null;
+    } catch (error) {
+      // Nothing has been sent, so this recipient must not be left claimed.
+      await release();
+      throw error;
+    }
+    if (cancelled) {
+      await release();
+      return outcome;
+    }
+    if (!isDue(record, send)) {
+      await release();
+      continue;
+    }
+    const vault = mailer.vaults.find(({ keyId }) => keyId === record.keyId);
+    if (!vault) {
+      await release();
+      return { ...outcome, pause: true, problem: "an encryption key that subscribers were stored under is missing" };
+    }
+    try {
+      const email = await vault.open(record.email, subscriber);
+      const { message, headers } = await render(send.approved, mailer.vaults[0]!, subscriber);
+      await mailer.send(email, { ...message, headers, newsletter: true });
+    } catch (error) {
+      const name = errorName(error);
+      ctx.log.error("newsletter send failed", { error: name });
+      // The service refused it for a reason that is not about this recipient, such as sending too fast.
+      if ((error as { retryable?: unknown } | null)?.retryable === true) {
+        await release();
+        return { ...outcome, problem: `the email service is not accepting email just now (${name})` };
+      }
+      // It may have been accepted, so this recipient is not tried again.
+      await deliveries.compareAndSet(key, claim.revision, { ...delivery, state: "failed", error: name });
+      outcome.failed++;
+      outcome.failures++;
+      if (outcome.failures >= PAUSE_AFTER_FAILURES) {
+        return { ...outcome, pause: true, problem: `${outcome.failures} emails in a row failed (${name})` };
+      }
+      continue;
+    }
+    // Outside the try: if this write fails the email has gone, and the delivery stays "sending".
+    await deliveries.compareAndSet(key, claim.revision, { ...delivery, state: "sent" });
+    outcome.sent++;
+    outcome.failures = 0;
+  }
+  outcome.complete = true;
+  return outcome;
+}
+
+/** The oldest send that is waiting and not being worked. */
+async function nextSend(ctx: PluginContext, now: number): Promise<string | undefined> {
+  const { items } = await sendsOf(ctx).query({ where: { status: "sending" }, orderBy: { approvedAt: "asc" }, limit: 20 });
+  return items.find(({ data }) => data.leaseUntil <= now)?.id;
+}
+
+/**
+ * Sends the next batch of one send: the one named, or else the oldest waiting. Null if there was
+ * nothing to do, including when another run has it.
+ */
+export async function runSend(ctx: PluginContext, config: SignupConfig, only?: string): Promise<Batch | null> {
+  const now = config.now();
+  const id = only ?? (await nextSend(ctx, now));
+  if (!id) return null;
+  const sends = sendsOf(ctx);
+  const current = await sends.getVersioned(id);
+  if (!current || current.value.status !== "sending" || current.value.leaseUntil > now) return null;
+  const send: Send = { ...current.value, leaseUntil: now + LEASE_MS };
+  const lease = await sends.compareAndSet(id, current.revision, send);
+  if (!lease.applied) return null;
+  /** Lost if the send was cancelled meanwhile; the delivery documents still stop repeats. */
+  const finish = (changes: Partial<Send>) => sends.compareAndSet(id, lease.revision, { ...send, leaseUntil: 0, ...changes });
+  const stalled = (problem: string) => {
+    const stalls = send.stalls + 1;
+    return { stalls, problem, ...(stalls >= PAUSE_AFTER_STALLS ? { status: "paused" as const } : {}) };
+  };
+
+  const mailer = await loadMailer(ctx, config);
+  if (!mailer.ok) {
+    ctx.log.error(`newsletter sending stopped, ${mailer.problem}`, mailer.error ? { error: mailer.error } : undefined);
+    await finish(stalled(mailer.problem));
+    return { sent: 0, failed: 0 };
+  }
+  const { approved } = send;
+  if (
+    !mailer.transport.newsletters ||
+    mailer.transport.id !== approved.transport ||
+    mailer.from.email !== approved.from.email ||
+    (mailer.from.name ?? "") !== approved.from.name
+  ) {
+    await finish({ status: "paused", problem: "the email transport or sender has changed since approval" });
+    return { sent: 0, failed: 0 };
+  }
+
+  const page = await storeFor(ctx).query({
+    where: { status: "active" },
+    limit: config.options.sendBatchSize,
+    ...(send.cursor ? { cursor: send.cursor } : {}),
+  });
+  // The page only says whom to look at; a subscriber is not due unless they were then too.
+  const ids = page.items.filter(({ data }) => isDue(data, send)).map((item) => item.id);
+  const outcome = await sendPage(ctx, config, id, send, mailer, ids);
+  const progress = outcome.sent + outcome.failed > 0;
+  await finish({
+    failures: outcome.failures,
+    stalls: 0,
+    problem: outcome.problem,
+    ...(!progress && outcome.problem ? stalled(outcome.problem) : {}),
+    ...(outcome.pause ? { status: "paused" } : {}),
+    ...(outcome.complete ? { cursor: page.cursor ?? null, ...(page.hasMore ? {} : { status: "sent" }) } : {}),
+  });
+  return { sent: outcome.sent, failed: outcome.failed };
+}
