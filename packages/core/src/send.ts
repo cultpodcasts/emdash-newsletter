@@ -7,6 +7,7 @@
  * - Before each email a delivery document is created for that subscriber, only if absent. Whoever
  *   creates it sends; nobody else ever does, whether a batch is repeated, resumed or run twice at
  *   once. An email whose outcome is unknown is therefore not tried again: at most once, never twice.
+ *   Erasing someone's data removes these only where the send can never run again (person.ts).
  *   A run that stops part way and leaves such a claim pauses the send, so that it is noticed.
  * - A claim is given back only for an email that certainly did not go. While another run may still
  *   give one back, the batch is not moved past it.
@@ -25,7 +26,7 @@ import type { Vault } from "./vault.js";
 export const SEND_TASK = "send-roundup";
 const SEND_SCHEDULE = "* * * * *";
 /** Longer than any run: its time budget plus one send that does not answer. */
-const LEASE_MS = 2 * 60_000;
+export const LEASE_MS = 2 * 60_000;
 /** Emails refused or unanswered in a row before the send is paused. */
 const PAUSE_AFTER_FAILURES = 5;
 /** Runs in a row that sent nothing, for a reason that may pass, before the send is paused. */
@@ -78,7 +79,8 @@ export interface Send {
 export interface Delivery {
   campaign: string;
   state: "sending" | "sent" | "failed";
-  at: string;
+  /** Absent once erased at the person's request (person.ts); so is `error`. */
+  at?: string;
   error?: string;
 }
 
@@ -236,7 +238,7 @@ async function sendPage(
     if (!claim.applied) {
       // A run that has been replaced gives its claim back, so this page has to be looked at again.
       const other = await deliveries.get(key);
-      if (!other || (other.state === "sending" && config.now() - Date.parse(other.at) < LEASE_MS)) outcome.held = true;
+      if (!other || (other.state === "sending" && config.now() - Date.parse(other.at ?? "") < LEASE_MS)) outcome.held = true;
       continue;
     }
     /** For an email that certainly did not go. */
@@ -323,7 +325,7 @@ async function sendPage(
 async function abandonedClaims(ctx: PluginContext, id: string, leaseUntil: number): Promise<number> {
   const since = new Date(leaseUntil - LEASE_MS).toISOString();
   const { items } = await deliveriesOf(ctx).query({ where: { campaign: id, state: "sending" }, limit: 100 });
-  return items.filter(({ data }) => data.at >= since).length;
+  return items.filter(({ data }) => (data.at ?? "") >= since).length;
 }
 
 /** The oldest send that is waiting and not being worked. */

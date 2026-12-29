@@ -10,10 +10,11 @@ It can [preview a round-up, send a test and, once approved, send it to subscribe
 |-----------|---------------|
 | Several newsletters | |
 | Signup by HTML form or JSON | Export to a file, import and bulk actions |
-| Confirmation by email, consent records | Erasing send records and sent copies for one person |
+| Confirmation by email, consent records | A stated retention period for database backups and sent copies |
 | [Unsubscribing](#unsubscribing) by signed link | |
 | Deletion of unconfirmed signups | |
 | [Subscriber list in the admin](#subscriber-list): see one person's record, remove them | |
+| [One person's data](#one-persons-data): show it to copy, erase it | |
 | Interface for email transports, and a fake one for tests | |
 | [Round-up preview, test send and approved send](#round-up-preview-test-and-send) | |
 | [Bounce and complaint reports](#bounces-and-complaints) (tested only with made-up reports) | |
@@ -333,10 +334,34 @@ Only permanent bounces and complaints count; a full mailbox or a delay changes n
 In the admin, open **Plugins**, then **Subscribers**. It shows how many are confirmed, not confirmed yet and not emailed, then the confirmed and unconfirmed addresses, newest first, 25 at a time. **View** on a row, or **Look up** with an address, shows what the list holds about one person: when they signed up and, for each newsletter, when it was asked for and confirmed, by which route and under which consent wording.
 
 - **Addresses that unsubscribed, bounced or complained are never listed**, only counted. Looking one up says it is not emailed; a signup waiting after an unsubscribe is shown then, though not listed.
-- **Remove from the list**, after asking once more, does what [unsubscribing from everything](#unsubscribing) does: what is held is deleted, except a keyed hash. **An admin cannot undo it**; only the person can, by [signing up again](#signing-up-again). Use it for a request to unsubscribe or be erased. It does not erase [send records, sent copies](#privacy-behaviour) or database backups. It is logged with the user's id, not the address.
+- **Remove from the list**, after asking once more, does what [unsubscribing from everything](#unsubscribing) does: what is held is deleted, except a keyed hash. **An admin cannot undo it**; only the person can, by [signing up again](#signing-up-again). Use it for a request to unsubscribe; for a request to be erased, use [Erase their data](#one-persons-data). It is logged with the user's id, not the address.
 - **An admin cannot add or confirm anyone**, and there is no import, export to a file or bulk action.
 - The page is on the same private route as Round-up: for users who can manage plugins, with EmDash's CSRF header. An API token gets [the counts only](#what-an-api-token-can-see).
 - A record whose key is no longer in `EMDASH_ENCRYPTION_KEY` shows as "Cannot be read".
+
+## One person's data
+
+**View** or **Look up** on the Subscribers page offers two buttons for one address, whether or not the list still holds it. Only a signed-in admin can use them. Check that the request is really from that person first. Both are logged with the user's id, not the address.
+
+**Show their data** shows, as JSON to copy into a file (EmDash's admin offers a plugin no file download): the list record (dates, status, consents, what is waiting, times of recent emails), whether and why it is not emailed, and each round-up recorded as sent or tried to them, with the outcome and time. It leaves out the confirmation token and its hashes. A long answer is split into parts.
+
+**Erase their data** does what [Remove from the list](#subscriber-list) does, then erases their delivery records:
+
+| Round-up | What happens to their delivery record |
+|----------|---------------------------------------|
+| Sent | Deleted. The counts shown for that send drop by one |
+| Sending, paused or cancelled | Kept, cut to which send and how it ended (no time, no error), because it can still run and must not reach them twice |
+| An email that may be on its way | Left, and the admin is told to erase again in a few minutes |
+
+It can be run again at any time, such as after a send finishes. It cannot be undone, and it never emails anyone.
+
+Neither covers:
+
+- **The keyed hash** that stops the address being emailed, with any bounce or complaint noted on it. It stays.
+- **The copies of approved emails** on the site. They hold no address and nothing about a recipient.
+- **Database backups**, which this plugin neither makes nor deletes. How long they are kept is up to the site.
+- **The email service's** logs and suppression list, the recipient's mailbox, and your host's request logs.
+- Records made under a key since removed from `EMDASH_ENCRYPTION_KEY`, which cannot be found by address.
 
 ## Suppressed addresses
 
@@ -398,7 +423,7 @@ The `subscribers` collection holds one document per address:
 
 After [unsubscribing from everything](#unsubscribing) the document holds only `status: "unsubscribed"` and which key was used, plus `reason` after a [bounce or complaint](#bounces-and-complaints), and `optedOut` if they had also unsubscribed. While [signing up again](#signing-up-again) it also holds what a waiting signup does, including the encrypted address.
 
-For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. **Delivery records are not deleted**, including after unsubscribing.
+For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. **Unsubscribing does not delete delivery records**; [erasing one person's data](#one-persons-data) does, as far as is safe.
 
 The `counters` collection holds one hourly total. The plugin stores no names, IP addresses or open or click tracking.
 
