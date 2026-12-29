@@ -1,5 +1,4 @@
-// Publishes every workspace whose version is not yet on GitHub Packages, except private ones
-// (placeholders).
+// Publishes every workspace whose version is not yet on GitHub Packages, except any marked private.
 import { readFileSync } from "node:fs";
 
 export const REGISTRY = "https://npm.pkg.github.com";
