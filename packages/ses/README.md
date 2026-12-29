@@ -2,7 +2,7 @@
 
 Amazon SES email transport for the [EmDash newsletter plugin](https://github.com/cultpodcasts/emdash-newsletter#readme). It sends the plugin's signup emails, one [SES API v2 `SendEmail`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendEmail.html) request each.
 
-**In development. It has never been run against AWS** ([what that leaves untested](#what-is-untested)). It [handles bounces and complaints](#bounces-and-complaints), and the plugin does not send newsletters to subscribers yet, only [tests of them](../../README.md#round-up-preview-and-test-send).
+**In development. It has never been run against AWS** ([what that leaves untested](#what-is-untested)). It [handles bounces and complaints](#bounces-and-complaints). Read [before sending to real subscribers](../../README.md#before-sending-to-real-subscribers).
 
 ## Use
 
@@ -44,7 +44,7 @@ All of this is in one region:
 3. Create the IAM user and policy below, and an access key for the user.
 4. Enter the settings above. Use a From address on the verified domain.
 
-To send to anyone, [request production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html). Do not do that for a real audience until the plugin can send newsletters to subscribers and [bounce and complaint reports](#bounces-and-complaints) are set up and tried.
+To send to anyone, [request production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html). Do not do that for a real audience until [bounce and complaint reports](#bounces-and-complaints) are set up and tried.
 
 ## Bounces and complaints
 

@@ -29,7 +29,7 @@ const STYLE = [
 const link = (url: string, label: string) => `<a href="${escapeHtml(url)}">${escapeHtml(label)}</a>`;
 const paragraph = (html: string) => `<p>${html}</p>`;
 
-export function roundupMessage(context: RoundupContext, content: RenderedContent): MessageBody {
+export function roundupMessage(context: RoundupContext, content: Pick<RenderedContent, "html" | "text">): MessageBody {
   const { site, newsletter, title, articleUrl, privacyUrl, postalAddress, unsubscribe } = context;
   const why = `You are receiving this because you subscribed to ${newsletter} from ${site}.`;
 

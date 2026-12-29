@@ -4,17 +4,17 @@ A newsletter signup plugin for [EmDash CMS](https://github.com/emdash-cms/emdash
 
 ## Status: in development
 
-**It does not send newsletters to subscribers yet, so do not invite real subscribers with it.** It can [preview a round-up and send a test](#round-up-preview-and-test-send). Nothing has been released to the package feed, and nothing has been sent through a real email service.
+It can [preview a round-up, send a test and, once approved, send it to subscribers](#round-up-preview-test-and-send). **Do not invite real subscribers yet:** [bounce and complaint reports](#before-sending-to-real-subscribers) have not been tried with a real service. Nothing has been released to the package feed, and nothing has been sent through a real email service.
 
 | Works now | Not built yet |
 |-----------|---------------|
-| Several newsletters | Sending newsletters to subscribers, with approval |
+| Several newsletters | |
 | Signup by HTML form or JSON | Subscriber list in the admin |
 | Confirmation by email, consent records | Export and erasure of one person |
 | [Unsubscribing](#unsubscribing) by signed link | |
 | Deletion of unconfirmed signups | MCP tools |
 | Interface for email transports, and a fake one for tests | |
-| [Round-up preview and test send](#round-up-preview-and-test-send) | |
+| [Round-up preview, test send and approved send](#round-up-preview-test-and-send) | |
 | [Bounce and complaint reports](#bounces-and-complaints) (tested only with made-up reports) | |
 | Amazon SES, Postmark and Resend transports (tested only against a fake `fetch`) | |
 
@@ -169,7 +169,7 @@ In the admin, open **Plugins**, then the newsletter plugin's settings (`/_emdash
 | From address | Yes | Must be one your email service lets you send from. |
 | From name | No | |
 | Test address | For test sends | The only place a test newsletter goes. |
-| Postal address | Before sending to subscribers | Printed at the foot of newsletters. |
+| Postal address | To send to subscribers | Printed at the foot of newsletters. |
 | Fields of each transport | As that transport requires | Fields of type `secret` are stored encrypted by EmDash. |
 
 ### 7. Add a signup form
@@ -212,6 +212,7 @@ Passed to `newsletter()`. They are built into the site's code: never put a key o
 | `signupsPerHour` | 100 | Signups from everyone together. |
 | `roundupCollection` | `posts` | Collection whose published posts can be made into a newsletter. |
 | `roundupField` | `content` | Its Portable Text field. |
+| `sendBatchSize` | 5 | Most subscribers emailed in one run of a send, 1 to 100. See [batches and limits](#batches-and-limits). |
 
 ## Using the routes from code
 
@@ -229,16 +230,43 @@ The unsubscribe links are `pagePath?unsubscribe=...`. To build your own page, po
 
 To build your own confirmation page: the link is `pagePath?token=...`; post `token` as a form field, from a button, to `/_emdash/api/plugins/emdash-newsletter/confirm`. That redirects to `pagePath?result=confirmed`, `already-confirmed`, `invalid-link` or `unavailable`. To say before the button is pressed that a link was already used, post `{ "token" }` as JSON to the `token-status` route, which answers `{ "success": true, "data": { "used": true } }`, or `false` for `used`. Do not give that page `Referrer-Policy: no-referrer`: the browser then sends `Origin: null` and EmDash rejects the post.
 
-## Round-up preview and test send
+## Round-up preview, test and send
 
-In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest published posts and a newsletter, then **Preview**. **Send test email** sends it, with `[Test]` before the subject, to the **Test address** setting and nowhere else. Nothing on this page reads the subscriber list or sends to it: sending to subscribers is not built.
+In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest published posts and a newsletter, then **Preview**. **Send test email** sends it, with `[Test]` before the subject, to the **Test address** setting and nowhere else. **Approve and send to subscribers** is described [below](#approval-and-sending).
 
 - The email is HTML with a plain-text version. The title is the subject. It links to the article, has a fluid layout up to 600px and colours for dark mode.
 - Only text is carried over: paragraphs, headings, lists, quotes, links, code and dividers. Images, embeds and other blocks stay on the website, with a note in the email; the preview names them.
-- Both versions carry links to unsubscribe from that newsletter and from all, and the [one-click headers](#unsubscribing) on https sites. In a test these links open the real page, but the buttons change nothing.
+- Both versions carry links to unsubscribe from that newsletter and from all, and the [one-click headers](#unsubscribing) on https sites. In a send each subscriber gets their own; in a test the links open the real page, but the buttons change nothing.
 - The preview shows the plain text. To see the HTML, send a test: the admin cannot show it.
-- The page is for users who can manage plugins (admins). EmDash requires its CSRF header on it, and an API token with the `admin` scope can also call it, to the same effect: a test to the Test address.
+- The page is for users who can manage plugins (admins). EmDash requires its CSRF header on it. **An API token with the `admin` scope can also call it, including to approve a real send**, so give that scope only to what you would let email your subscribers.
 - Only transports that say they can send newsletters are used: [Amazon SES](packages/ses/README.md) and [Postmark](packages/postmark/README.md#transactional-and-broadcast), not [Resend](packages/resend/README.md).
+
+### Approval and sending
+
+Approving is offered when the transport can send newsletters, the sender is set, there is a postal address and the site is on https. The admin asks once more before it goes.
+
+- **Approval is for the email you previewed.** It carries a fingerprint of the subject, both bodies, the links, the postal address, the sender and the transport. If any of those would now differ, it is refused and you preview again.
+- **What was approved is kept and sent**, so editing the post afterwards changes nothing. If the transport or sender setting changes during a send, the send pauses.
+- **Who gets it:** those who had confirmed that newsletter when it was approved and are still subscribed when their email is about to go.
+- **One send per post and newsletter.** Approving again is refused, unless the send was cancelled; then whoever it already reached is skipped.
+- **No subscriber is sent it twice.** Before each email a delivery record is created for that subscriber, only if absent, so repeated, resumed or simultaneous runs cannot both send. The price: an email whose outcome is unknown, or that failed, **is never tried again**. The Round-up page counts both.
+- The exception is a refusal that is certainly not about the recipient (sending too fast, quota used up, key or account refused), which SES and Postmark report: that email is tried again later.
+- A send pauses after 5 failures in a row, or 10 runs in a row that could send nothing. **Resume** carries on. **Cancel send** stops it before the next email; one already on its way cannot be taken back.
+
+Not handled: if instances run with different first keys while you [change the key](#changing-the-key), one address can get two records and so two emails.
+
+### Batches and limits
+
+A plugin task runs every minute and sends one batch: at most `sendBatchSize` emails (5 by default, so about 300 an hour), one at a time, starting none after 20 seconds. Each recipient takes about 5 database queries or requests, so size the batch to your host: Cloudflare limits both [per Worker invocation](https://developers.cloudflare.com/workers/platform/limits/), and the free plan allows about 50. Going over the limit part way through can leave a subscriber recorded as "outcome not known" and never sent. On Cloudflare the task needs the same [`scheduled()` handler and Cron Trigger](#scheduled-purge) as the purge, at `* * * * *`; without them, use **Send next batch now**.
+
+### Before sending to real subscribers
+
+**Set up and try [bounce and complaint reports](#bounces-and-complaints) first.** Nothing checks that they are set up. Without them:
+
+- An address that hard-bounces or reports a round-up as spam stays subscribed here and is sent every later one, unless your email service suppresses it itself.
+- Email services suspend accounts whose bounce or complaint rates are high. Watch the rates in your service's console, and turn on its own suppression list.
+
+With or without them, "sent" means the service accepted the email, not that it arrived.
 
 ## Unsubscribing
 
@@ -303,6 +331,8 @@ The `subscribers` collection holds one document per address:
 
 After [unsubscribing from everything](#unsubscribing) the document holds only `status: "unsubscribed"` and which key was used, plus `reason` after a [bounce or complaint](#bounces-and-complaints).
 
+For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. **Delivery records are not deleted**, including after unsubscribing.
+
 The `counters` collection holds one hourly total. The plugin stores no names, IP addresses or open or click tracking.
 
 - The email transport receives each address in order to send to it. Your host's logs may record visitors' IP addresses and the tokens in confirmation and unsubscribe links; that is outside the plugin.
@@ -342,6 +372,8 @@ export const myTransport: EmailTransport = {
 ```
 
 The address and body are made up: use your service's API. `send` must throw if the service did not accept the message. Turn off open and click tracking at the service.
+
+If the service refused the email for a reason that is not the recipient and may pass, such as sending too fast, set `retryable: true` on the error and a [send](#approval-and-sending) tries that subscriber again later. Set it only when the email certainly was not accepted: without it they are never tried twice.
 
 A transport must also send on `message.headers`: they carry the [one-click unsubscribe](#unsubscribing) headers.
 
@@ -384,6 +416,7 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 - The "Already confirmed" check on opening a link in a running Astro site; the tests stand in for `locals.emdash`.
 - Postgres and libSQL. The plugin uses only EmDash's plugin storage and settings, so it is not tied to a database, but only SQLite has been run.
 - Any real email service, including Amazon SES, Postmark and Resend, and their bounce and complaint reports.
+- A send on a running site, its scheduled task, and how long a batch takes against a real service.
 - The Round-up page in a running admin, and how the newsletter looks in real mail programs, on phones or in dark mode.
 - Installing from GitHub Packages; the publish workflow has never run.
 - EmDash versions other than 1.8.0.

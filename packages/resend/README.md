@@ -2,7 +2,7 @@
 
 Resend email transport for the [EmDash newsletter plugin](https://github.com/cultpodcasts/emdash-newsletter#readme). It sends the plugin's signup emails, one [`POST /emails`](https://resend.com/docs/api-reference/emails/send-email) request each.
 
-**In development. It has never been run against Resend** ([what that leaves untested](#what-is-untested)). It does not send newsletters, not even [test sends](../../README.md#round-up-preview-and-test-send), but it [handles bounces and complaints](#bounces-and-complaints) from its signup email.
+**In development. It has never been run against Resend** ([what that leaves untested](#what-is-untested)). It does not send newsletters, not even [test sends](../../README.md#round-up-preview-test-and-send), but it [handles bounces and complaints](#bounces-and-complaints) from its signup email.
 
 ## Use
 

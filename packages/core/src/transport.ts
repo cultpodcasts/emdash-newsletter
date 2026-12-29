@@ -73,7 +73,12 @@ export interface EmailTransport {
    * `name` is logged, so it must not contain a setting's value.
    */
   checkSettings?(settings: TransportContext["settings"]): void | Promise<void>;
-  /** Resolves once the service accepted the message; throws otherwise. */
+  /**
+   * Resolves once the service accepted the message; throws otherwise. Set `retryable: true` on the
+   * error only if the service certainly did not accept it and the reason is not this recipient, such
+   * as sending too fast: the same email is then tried again later. Without it, a recipient of a
+   * newsletter is never tried twice.
+   */
   send(message: OutgoingEmail, context: TransportContext): Promise<SendResult>;
   /**
    * Handles the service's bounce and complaint reports. It must verify that the request is from the

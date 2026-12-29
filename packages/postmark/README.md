@@ -2,7 +2,7 @@
 
 Postmark email transport for the [EmDash newsletter plugin](https://github.com/cultpodcasts/emdash-newsletter#readme). It sends the plugin's signup emails, one [`POST /email`](https://postmarkapp.com/developer/api/email-api) request each.
 
-**In development. It has never been run against Postmark** ([what that leaves untested](#what-is-untested)). It [handles bounces and complaints](#bounces-and-complaints), and the plugin does not send newsletters to subscribers yet, only tests of them.
+**In development. It has never been run against Postmark** ([what that leaves untested](#what-is-untested)). It [handles bounces and complaints](#bounces-and-complaints).
 
 ## Use
 
@@ -34,7 +34,7 @@ In the admin, open **Plugins**, then the newsletter plugin's settings. The From 
 2. Verify your sending domain (DKIM and Return-Path), or confirm a single sender signature. Use a From address it covers.
 3. Copy the server's API token into the setting above.
 
-**A new account is restricted until Postmark approves it**: recipients must be on the same domain as the From address. That is enough for testing signup. Do not ask for approval to reach a real audience until the plugin can send newsletters to subscribers and [bounce and complaint reports](#bounces-and-complaints) are set up and tried.
+**A new account is restricted until Postmark approves it**: recipients must be on the same domain as the From address. That is enough for testing signup. Do not ask for approval to reach a real audience until [bounce and complaint reports](#bounces-and-complaints) are set up and tried.
 
 ## Bounces and complaints
 
@@ -50,7 +50,7 @@ Hard bounces, bad addresses, spam complaints and suppressions (including an unsu
 Postmark keeps [two kinds of sending apart](https://postmarkapp.com/support/article/how-to-create-and-send-through-message-streams): **transactional** streams for one-to-one email set off by something a person did, and **broadcast** streams for one-to-many email such as newsletters.
 
 - The plugin's signup emails are transactional. The transport always sends them on the server's default transactional stream, `outbound`. There is no setting to change it.
-- Messages marked as a newsletter (today only [test sends](../../README.md#round-up-preview-and-test-send)) go to the broadcast stream named in the **Broadcast stream ID** setting, `broadcast` if empty. Signup email stays on `outbound`, which the setting cannot name.
+- Messages marked as a newsletter ([test sends and approved round-ups](../../README.md#round-up-preview-test-and-send)) go to the broadcast stream named in the **Broadcast stream ID** setting, `broadcast` if empty. Signup email stays on `outbound`, which the setting cannot name.
 - **Unresolved:** on a broadcast stream Postmark by default [adds its own unsubscribe link and headers](https://postmarkapp.com/support/article/1299-how-to-include-a-list-unsubscribe-header), which would replace this plugin's, so unsubscribes would not reach your list. Using the plugin's own needs Postmark's approval. Get it before newsletters go to subscribers; look at a test email to see which you got.
 
 The [terms of service](https://postmarkapp.com/terms-of-service), as read in December 2026, require among other things that lists are opted in (none bought or rented), that you keep consent records and honour unsubscribes, a spam complaint rate under 0.1% and a bounce rate under 10%. Some subjects are not allowed, including gambling, pharmaceuticals and affiliate marketing, which matters if a newsletter carries sponsored content. Read the current terms yourself.

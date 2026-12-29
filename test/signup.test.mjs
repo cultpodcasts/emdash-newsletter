@@ -491,7 +491,7 @@ test("a purge run stops at its time budget, and later runs finish the work", asy
 
 test("the purge hook is given longer than its budget", () => {
   const { cron } = createNewsletterPlugin().hooks;
-  assert.equal(cron.timeout, 30_000);
+  assert.equal(cron.timeout, 40_000);
 });
 
 test("near the 7-day limit the email says how long the link really lasts", async () => {
