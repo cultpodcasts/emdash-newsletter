@@ -129,11 +129,34 @@ test("an unsubscribe is shown with no button, and lifting it is refused", async 
   assert.match(why(refused), /^Unsubscribed/);
   assert.equal(await s.count(), 1);
   assert.ok(!s.logs.some((line) => line.includes("suppression lifted")));
+  // The person may undo it: a confirmation is sent, and they stay unsubscribed until they confirm.
   await s.signup();
-  assert.equal(s.fake.sent.length, 0);
+  assert.equal(s.fake.sent.length, 1);
+  assert.match(why(await s.lookup()), /^Unsubscribed/);
 });
 
-test("an unsubscribe under one key keeps a complaint under another from being lifted", async () => {
+for (const reason of ["bounce", "complaint"]) {
+  test(`a ${reason} under an unsubscribe is shown, and lifting it keeps the unsubscribe`, async () => {
+    const s = await site();
+    await s.suppress(reason);
+    await s.suppress("unsubscribe");
+    const looked = await s.lookup();
+    assert.match(why(looked), new RegExp(`^${reason}.*Also unsubscribed$`, "i"));
+    assert.ok(find(looked, "actions"));
+    await s.signup();
+    assert.equal(s.fake.sent.length, 0);
+
+    const lifted = await s.lift();
+    assert.equal(lifted.toast.type, "success");
+    assert.match(why(lifted), /^Unsubscribed/);
+    assert.equal(find(lifted, "actions"), undefined);
+    assert.equal((await s.lift()).toast.type, "error");
+    await s.signup();
+    assert.equal(s.fake.sent.length, 1);
+  });
+}
+
+test("lifting a complaint under one key keeps an unsubscribe under another", async () => {
   const s = await site();
   await s.suppress("unsubscribe");
   process.env.EMDASH_ENCRYPTION_KEY = `${key()},${KEY}`;
@@ -144,9 +167,12 @@ test("an unsubscribe under one key keeps a complaint under another from being li
       keyId: vaults[0].keyId,
       reason: "complaint",
     });
+    assert.match(why(await s.lookup()), /^Complaint.*Also unsubscribed$/);
+    await s.signup();
+    assert.equal(s.fake.sent.length, 0, "a report under any key holds the signup back");
+    assert.equal((await s.lift()).toast.type, "success");
     assert.match(why(await s.lookup()), /^Unsubscribed/);
-    assert.equal((await s.lift()).toast.type, "error");
-    assert.equal(await s.count(), 2, "neither record is deleted");
+    assert.equal(await s.count(), 1, "only the unsubscribe is left");
   } finally {
     process.env.EMDASH_ENCRYPTION_KEY = KEY;
   }

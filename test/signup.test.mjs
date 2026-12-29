@@ -15,6 +15,8 @@ import { createDialect } from "emdash/db/sqlite";
 import { createSettingsAccess, OptionsRepository, PluginStorageRepository } from "emdash/internal/plugins/host";
 import { Kysely } from "kysely";
 // The plugin does not export its key handling; tests use it to read addresses back.
+import { builtinSubscribers } from "../packages/core/dist/builtin-subscribers.js";
+import { resolveOptions } from "../packages/core/dist/options.js";
 import { openVaults } from "../packages/core/dist/vault.js";
 
 const SITE = "https://news.example.com";
@@ -871,7 +873,10 @@ test("the buttons unsubscribe from one newsletter, then all", async () => {
   const sent = s.fake.sent.length;
   s.clock.now += DAY;
   assert.deepEqual((await s.signup({ email: EMAIL })).data, { ok: true }, "answered like any other signup");
-  assert.equal(s.fake.sent.length, sent);
+  assert.equal(s.fake.sent.length, sent + 1, "a confirmation link, as for a new address");
+  assert.equal((await s.all())[0].status, "unsubscribed", "until it is confirmed");
+  assert.equal(await s.confirm(s.token()), "/newsletter?result=confirmed");
+  assert.equal((await s.all())[0].status, "active");
 });
 
 test("one-click unsubscribes without a redirect, and needs no transport or sender", async () => {
@@ -917,4 +922,32 @@ test("links survive an added key, and without the key nothing is claimed to be d
   process.env.EMDASH_ENCRYPTION_KEY = `${newKey()},${oldKey}`;
   assert.equal((await s.unsubscribeRoute(`token=${tokens[1]}`)).status, 200);
   assert.equal((await s.all())[0].status, "unsubscribed");
+});
+
+test("the form answers a new, an unsubscribed and a bounced address alike", async () => {
+  const s = await site();
+  const vaults = await openVaults();
+  const held = builtinSubscribers(s.subscribers, resolveOptions(), { now: () => s.clock.now, vaults });
+  await held.suppress("left@example.org", "unsubscribe");
+  await held.suppress("bounced@example.org", "bounce");
+  const answers = [];
+  for (const email of ["new@example.org", "left@example.org", "bounced@example.org"]) {
+    const { success, data } = await s.signup({ email });
+    answers.push({ success, data });
+  }
+  assert.deepEqual(answers, Array(3).fill(answers[0]));
+  assert.deepEqual(s.fake.sent.map(({ message }) => message.to), ["new@example.org", "left@example.org"]);
+  assert.equal(await s.confirm(s.token()), "/newsletter?result=confirmed");
+});
+
+test("a recipient the email service suppresses is answered as if the email had gone", async () => {
+  const fake = createFakeTransport({
+    async send() {
+      throw Object.assign(new Error("suppressed"), { name: "PostmarkInactiveRecipient", suppressedRecipient: true });
+    },
+  });
+  const s = await site({ transports: [fake] });
+  for (let n = 0; n < 2; n++) assert.equal((await s.signup({ email: "reader@example.org" })).success, true);
+  assert.ok(s.logs.some((line) => line.startsWith("warn") && line.includes("suppresses the recipient")));
+  assert.ok(!s.logs.join("\n").includes("reader@example.org"));
 });

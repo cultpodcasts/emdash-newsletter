@@ -56,15 +56,27 @@ export interface Subscriber {
   sendFailed: boolean;
 }
 
+/** Why the email service says to stop emailing an address. */
+export type Report = "bounce" | "complaint";
+
+/** What a signup keeps while it waits to be confirmed, for someone who had unsubscribed. */
+export type Resubscription = Pick<
+  Subscriber,
+  "email" | "createdAt" | "updatedAt" | "pending" | "pendingSince" | "tokenHash" | "token" | "tokenExpiresAt" | "emailTimes" | "asked" | "sendFailed"
+>;
+
 /**
- * What is left of someone who unsubscribed from everything: the document id, a keyed hash of the
- * address, so that the address is not emailed again, and which key made it.
+ * What is left of an address that is not to be emailed: the document id, a keyed hash of the
+ * address, and which key made it. Someone who unsubscribed themselves may sign up again, and until
+ * they confirm, the fields of that signup are here too, with the status unchanged.
  */
-export interface Suppression {
+export interface Suppression extends Partial<Resubscription> {
   status: "unsubscribed";
   keyId: string;
-  /** Set when the email service reported it, rather than the person asking. */
-  reason?: "bounce" | "complaint";
+  /** Set when the email service reported it. Without it, the person unsubscribed. */
+  reason?: Report;
+  /** With `reason`: the person also unsubscribed, which lifting the report must not undo. */
+  optedOut?: true;
 }
 
 export type SubscriberDocument = Subscriber | Suppression;
@@ -130,10 +142,18 @@ export async function purgeExpiredSignups(
 
 async function purgeOne(subscribers: SubscriberStore, id: string, now: number): Promise<void> {
   const current = await subscribers.getVersioned(id);
-  if (!current || current.value.status === "unsubscribed") return;
+  if (!current) return;
   const record = current.value;
-  const tooOld = record.pendingSince !== null && record.pendingSince <= now - MAX_PENDING_MS;
-  const expired = record.tokenExpiresAt !== null && record.tokenExpiresAt <= now;
+  // Null or absent when nothing is waiting.
+  const tooOld = typeof record.pendingSince === "number" && record.pendingSince <= now - MAX_PENDING_MS;
+  const expired = typeof record.tokenExpiresAt === "number" && record.tokenExpiresAt <= now;
+  // An expired signup is otherwise kept while its emails still count towards the daily limit.
+  const spent = tooOld || (expired && !record.emailTimes!.some((time) => time > now - DAY_MS));
+  if (record.status === "unsubscribed") {
+    // A signup after unsubscribing that was never confirmed: back to the unsubscribe alone.
+    if (spent) await subscribers.compareAndSet(id, current.revision, { status: "unsubscribed", keyId: record.keyId });
+    return;
+  }
   const forget = typeof record.usedTokenExpiresAt === "number" && record.usedTokenExpiresAt <= now;
   if (!tooOld && !expired && !forget) return;
   if (record.status === "active") {
@@ -143,7 +163,6 @@ async function purgeOne(subscribers: SubscriberStore, id: string, now: number): 
       ...(forget ? NO_USED : {}),
     });
   } else if (tooOld || !record.emailTimes.some((time) => time > now - DAY_MS)) {
-    // An expired signup is otherwise kept while its emails still count towards the daily limit.
     await subscribers.compareAndDelete(id, current.revision);
   }
 }

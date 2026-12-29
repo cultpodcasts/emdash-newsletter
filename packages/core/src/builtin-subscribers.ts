@@ -10,6 +10,7 @@ import {
   NO_USED,
   purgeExpiredSignups,
   type ConsentRequest,
+  type Report,
   type Subscriber,
   type SubscriberDocument,
   type SubscriberStore,
@@ -35,12 +36,24 @@ async function findRecord(subscribers: SubscriberStore, vaults: Vault[], email: 
 const usedBy = (record: SubscriberDocument, tokenHash: string, now: number) =>
   record.status !== "unsubscribed" && record.usedTokenHash === tokenHash && (record.usedTokenExpiresAt ?? 0) > now;
 
-/**
- * Which reason counts if records under different keys give different ones. An unsubscribe comes
- * first, so that it is never lifted.
- */
-const REASONS: SuppressionReason[] = ["unsubscribe", "complaint", "bounce"];
-const mostSerious = (found: SuppressionReason[]) => REASONS.find((reason) => found.includes(reason)) ?? null;
+/** Which report counts if records under different keys give different ones. */
+const REPORTS: Report[] = ["complaint", "bounce"];
+const mostSerious = (found: (Report | undefined)[]) => REPORTS.find((reason) => found.includes(reason)) ?? null;
+
+/** Whether the person unsubscribed themselves, whatever else was reported. */
+const optedOut = (record: Suppression) => !record.reason || record.optedOut === true;
+
+/** A suppression with no signup waiting: all that is kept. */
+const bare = (keyId: string, reason: Report | undefined, own: boolean): Suppression => ({
+  status: "unsubscribed",
+  keyId,
+  ...(reason ? { reason } : {}),
+  ...(reason && own ? { optedOut: true } : {}),
+});
+
+/** The signup waiting on a suppression, as a record not yet confirmed. */
+const waitingOn = (record: Suppression) =>
+  ({ ...record, status: "pending", subscriptions: {}, ...NO_USED }) as unknown as Subscriber;
 
 export interface BuiltinContext {
   now: () => number;
@@ -62,15 +75,18 @@ export function builtinSubscribers(
 
   /**
    * Replaces a record with its suppression, or with `insert` makes one. False if there is none.
-   * A suppression is left as it is, except that an unsubscribe takes the place of a reported one, so
-   * that no one can lift it.
+   * `report` is null for the person's own unsubscribe. A suppression keeps the first report and any
+   * unsubscribe already recorded, and loses any signup waiting on it, whose link stops working.
    */
-  const suppressAt = async (id: string, suppression: Suppression, insert: boolean) => {
+  const suppressAt = async (id: string, keyId: string, report: Report | null, insert: boolean) => {
     for (let attempt = 0; attempt < 3; attempt++) {
       const current = await subscribers.getVersioned(id);
       if (!current && !insert) return false;
-      if (current?.value.status === "unsubscribed" && (suppression.reason || !current.value.reason)) return true;
-      if ((await subscribers.compareAndSet(id, current?.revision ?? null, suppression)).applied) return true;
+      const held = current?.value.status === "unsubscribed" ? current.value : null;
+      const reason = held?.reason ?? report ?? undefined;
+      const own = report === null || (!!held && optedOut(held));
+      if (held && held.email === undefined && held.reason === reason && optedOut(held) === own) return true;
+      if ((await subscribers.compareAndSet(id, current?.revision ?? null, bare(keyId, reason, own))).applied) return true;
     }
     throw unavailable();
   };
@@ -78,12 +94,12 @@ export function builtinSubscribers(
   /** The suppressions of an address, under every key. */
   const suppressionsOf = async (address: string) => {
     if (!vaults.length) throw unavailable();
-    const found: { id: string; revision: string; reason: SuppressionReason }[] = [];
+    const found: { id: string; revision: string; record: Suppression }[] = [];
     for (const vault of vaults) {
       const id = await vault.idFor(address);
       const current = await subscribers.getVersioned(id);
       if (current?.value.status !== "unsubscribed") continue;
-      found.push({ id, revision: current.revision, reason: current.value.reason ?? "unsubscribe" });
+      found.push({ id, revision: current.revision, record: current.value });
     }
     return found;
   };
@@ -92,18 +108,21 @@ export function builtinSubscribers(
     isUsedToken,
 
     async suppression(address) {
-      return mostSerious((await suppressionsOf(address)).map(({ reason }) => reason));
+      const records = (await suppressionsOf(address)).map(({ record }) => record);
+      return { unsubscribed: records.some(optedOut), reported: mostSerious(records.map(({ reason }) => reason)) };
     },
 
     async lift(address) {
-      const lifted: SuppressionReason[] = [];
+      const lifted: Report[] = [];
       for (let attempt = 0; attempt < 3; attempt++) {
-        const found = await suppressionsOf(address);
+        const found = (await suppressionsOf(address)).filter(({ record }) => record.reason);
         if (!found.length) return mostSerious(lifted);
-        // The person's own, under any key: nothing is deleted.
-        if (found.some(({ reason }) => reason === "unsubscribe")) return "unsubscribe";
-        for (const { id, revision, reason } of found) {
-          if ((await subscribers.compareAndDelete(id, revision)).applied) lifted.push(reason);
+        for (const { id, revision, record } of found) {
+          // Their own unsubscribe stays; a report alone leaves nothing to keep.
+          const written = optedOut(record)
+            ? await subscribers.compareAndSet(id, revision, bare(record.keyId, undefined, true))
+            : await subscribers.compareAndDelete(id, revision);
+          if (written.applied) lifted.push(record.reason!);
         }
       }
       throw unavailable();
@@ -111,17 +130,13 @@ export function builtinSubscribers(
 
     async suppress(address, reason) {
       if (!vaults.length) throw unavailable();
-      const suppression = (keyId: string): Suppression => ({
-        status: "unsubscribed",
-        keyId,
-        ...(reason === "unsubscribe" ? {} : { reason }),
-      });
+      const report = reason === "unsubscribe" ? null : reason;
       // Every key: instances that disagreed about the first one may each have made a record.
       let held = false;
       for (const vault of vaults) {
-        held = (await suppressAt(await vault.idFor(address), suppression(vault.keyId), false)) || held;
+        held = (await suppressAt(await vault.idFor(address), vault.keyId, report, false)) || held;
       }
-      if (!held) await suppressAt(await vaults[0]!.idFor(address), suppression(vaults[0]!.keyId), true);
+      if (!held) await suppressAt(await vaults[0]!.idFor(address), vaults[0]!.keyId, report, true);
     },
 
     async signup({ email, newsletters: requested, source }) {
@@ -130,9 +145,15 @@ export function builtinSubscribers(
       const at = new Date(asOf).toISOString();
       for (let attempt = 0; attempt < 3; attempt++) {
         const { vault, id, current } = await findRecord(subscribers, vaults, email);
-        // Someone who unsubscribed from everything is not emailed again.
-        if (current?.value.status === "unsubscribed") return { action: "none", lastSendFailed: false };
-        const stored: Subscriber = current?.value ?? {
+        const record = current?.value;
+        // Someone who unsubscribed may sign up again, and stays unsubscribed until they confirm. A
+        // bounce or complaint, under any key, is for an admin to lift.
+        const suppressed = record?.status === "unsubscribed";
+        if (suppressed && (await suppressionsOf(email)).some((found) => found.record.reason)) {
+          return { action: "none", lastSendFailed: false };
+        }
+        const held = record?.status === "unsubscribed" ? (record.email ? waitingOn(record) : undefined) : record;
+        const stored: Subscriber = held ?? {
           email: await vault.seal(email, id),
           keyId: vault.keyId,
           status: "pending",
@@ -194,15 +215,21 @@ export function builtinSubscribers(
           next.tokenExpiresAt = expiresAt;
           send = { action: "confirm", token, newsletters: Object.keys(pending), expiresAt };
         }
+        // Until it is confirmed, a signup after unsubscribing is held on the suppression itself.
+        let document: SubscriberDocument = next;
+        if (suppressed) {
+          const { subscriptions, usedTokenHash, usedTokenExpiresAt, ...waiting } = next;
+          document = { ...waiting, status: "unsubscribed" };
+        }
         // Saved before sending, so that of several simultaneous requests only one sends.
-        const written = await subscribers.compareAndSet(id, current?.revision ?? null, next);
+        const written = await subscribers.compareAndSet(id, current?.revision ?? null, document);
         if (!written.applied) continue;
 
         const decision: SignupDecision = {
           ...send,
           // The message may still arrive, so its link and the attempt stay; only the retry comes sooner.
           async sendFailed() {
-            await subscribers.compareAndSet(id, written.revision, { ...next, sendFailed: true });
+            await subscribers.compareAndSet(id, written.revision, { ...document, sendFailed: true });
           },
         };
         return decision;
@@ -219,20 +246,23 @@ export function builtinSubscribers(
       for (let attempt = 0; attempt < 3; attempt++) {
         const current = await subscribers.getVersioned(match.id);
         const asOf = now();
-        if (!current || current.value.status === "unsubscribed") return "invalid-link";
+        if (!current) return "invalid-link";
         // Another request may have used it since the query above.
         if (usedBy(current.value, tokenHash, asOf)) return "already-confirmed";
+        // A suppression written since the link was made has no token, so the link does nothing.
         if (current.value.tokenHash !== tokenHash || (current.value.tokenExpiresAt ?? 0) <= asOf) return "invalid-link";
+        // Confirming is what ends an unsubscribe: nothing before this has.
+        const record = current.value.status === "unsubscribed" ? waitingOn(current.value) : current.value;
         const confirmedAt = new Date(asOf).toISOString();
-        const subscriptions = { ...current.value.subscriptions };
-        for (const [newsletter, request] of Object.entries(current.value.pending)) {
+        const subscriptions = { ...record.subscriptions };
+        for (const [newsletter, request] of Object.entries(record.pending)) {
           subscriptions[newsletter] = { ...request, confirmedAt };
         }
         const written = await subscribers.compareAndSet(match.id, current.revision, {
-          ...current.value,
+          ...record,
           ...NO_PENDING,
           usedTokenHash: tokenHash,
-          usedTokenExpiresAt: current.value.tokenExpiresAt,
+          usedTokenExpiresAt: record.tokenExpiresAt,
           status: "active",
           updatedAt: confirmedAt,
           subscriptions,
@@ -250,9 +280,9 @@ export function builtinSubscribers(
         if (!current) return done;
         const record = current.value;
         if (record.status === "unsubscribed") {
-          // Whichever link it was, they have now asked too: drop the reason, which could be lifted.
-          if (!record.reason) return "unsubscribed-all";
-          const own: Suppression = { status: "unsubscribed", keyId: record.keyId };
+          // Whichever link it was, they have now asked too: record that, and end any waiting signup.
+          if (record.email === undefined && optedOut(record)) return "unsubscribed-all";
+          const own = bare(record.keyId, record.reason, true);
           if ((await subscribers.compareAndSet(id, current.revision, own)).applied) return "unsubscribed-all";
           continue;
         }

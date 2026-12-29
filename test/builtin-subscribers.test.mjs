@@ -27,7 +27,8 @@ subscriberProviderContract("built-in", async ({ options, now }) => {
   return {
     provider: builtinSubscribers(store, options, { now, vaults }),
     held: async () =>
-      (await store.query({ limit: 100 })).items.filter(({ data }) => data.status !== "unsubscribed").length,
+      // A suppression counts only while a signup is waiting on it, which holds the address.
+      (await store.query({ limit: 100 })).items.filter(({ data }) => data.status !== "unsubscribed" || data.email).length,
     consent: async (email) => (await store.getVersioned(await vaults[0].idFor(email)))?.value.subscriptions,
   };
 });

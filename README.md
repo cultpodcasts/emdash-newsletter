@@ -277,11 +277,17 @@ No sign-in is needed. The "already subscribed" email, the only one the plugin se
 - **Opening a link changes nothing**, so a mail scanner cannot unsubscribe anyone. It takes a button press, or a mail program's one-click POST.
 - **One-click headers.** An email about one newsletter to a subscriber carries `List-Unsubscribe` and `List-Unsubscribe-Post` ([RFC 8058](https://www.rfc-editor.org/rfc/rfc8058)), if the site is on https. An email naming several has none, as the one button could not say which. A transport must pass `headers` on; the SES, Postmark and Resend transports do. Not tried: how mail providers treat them, and whether the sending service's DKIM signature covers them, which they require for the button to appear. A per-visitor rule in front of the plugin's routes must not block these POSTs, which come from the mail provider's servers.
 - **One newsletter** removes that consent and any waiting request for it. The person can sign up for it again.
-- **All newsletters**, or the last one left, replaces the record with the keyed hash of the address, the key's id and the word `unsubscribed`. **Signing up that address again sends and records nothing**, though the form answers as usual. This cannot be lifted, also [by an admin](#suppressed-addresses).
+- **All newsletters**, or the last one left, replaces the record with the keyed hash of the address, the key's id and the word `unsubscribed`. An [admin cannot lift this](#suppressed-addresses); only the person can, by [signing up again](#signing-up-again).
+
+### Signing up again
+
+Someone who unsubscribed can sign up again with the same form. They are sent a confirmation email like any new address, under the same limits, and **stay unsubscribed until they press Confirm**. Until then the address is kept encrypted again, with the waiting request, under the status `unsubscribed`; a signup never confirmed is removed by the [purge](#scheduled-purge), leaving only the keyed hash. No link from before the unsubscribe works, and unsubscribing again (an old link still counts) or a report ends the waiting link. Anyone who knows the address can have these confirmation emails sent to it, within `emailsPerAddressPerDay`.
+
+A **bounce or complaint** still on the address holds the signup back: nothing is sent, the form answers as usual, and an [admin has to lift it](#suppressed-addresses) first. **The email service may also suppress the address itself**, as Postmark does after someone unsubscribes there. Then nothing arrives, and nothing here can change that: remove the suppression at the service. Where the transport reports such a refusal (Postmark does), the form answers as if the email had gone, and the log has `newsletter email not sent: the email service suppresses the recipient`.
 
 ## Bounces and complaints
 
-When the email service reports that an address cannot take email, or that its owner marked a message as spam, the plugin deletes what it holds about the address and keeps only its keyed hash, as for [unsubscribing from everything](#unsubscribing), with `reason` `bounce` or `complaint`. **That address is not emailed again**, not a confirmation either, until an [admin lifts it](#suppressed-addresses). An address with no record is remembered the same way. If they also unsubscribe from everything, before or after, it is kept as an unsubscribe, without a `reason`, and cannot be lifted.
+When the email service reports that an address cannot take email, or that its owner marked a message as spam, the plugin deletes what it holds about the address and keeps only its keyed hash, as for [unsubscribing from everything](#unsubscribing), with `reason` `bounce` or `complaint`. **That address is not emailed again**, not a confirmation either, until an [admin lifts it](#suppressed-addresses). An address with no record is remembered the same way, and so is one that has unsubscribed. If they also unsubscribe from everything, before or after, both are kept (`optedOut`): lifting the report leaves them unsubscribed, and they can then [sign up again](#signing-up-again).
 
 The service posts reports to
 
@@ -301,9 +307,9 @@ Only permanent bounces and complaints count; a full mailbox or a delay changes n
 
 ## Suppressed addresses
 
-In the admin, open **Plugins**, then **Suppressions**, and enter an address. It says whether the address is not emailed and why: a **bounce**, a **complaint**, or **unsubscribed** (asked for on this site or at the email service). There is no list, as only a keyed hash of each address is kept. **Unsubscribed** stands over the others, whichever came first. Of bounce and complaint, it is the one first reported; where records under different keys differ, a complaint is shown before a bounce.
+In the admin, open **Plugins**, then **Suppressions**, and enter an address. It says whether the address is not emailed and why: a **bounce**, a **complaint**, **unsubscribed** (asked for on this site or at the email service), or a bounce or complaint and also unsubscribed. There is no list, as only a keyed hash of each address is kept. Of bounce and complaint, it is the one first reported; where records under different keys differ, a complaint is shown before a bounce.
 
-**Lift suppression** removes a bounce or complaint, after asking once more. **An unsubscribe cannot be lifted**: there is no button, and the server refuses it. That includes a suppression made by hand at Postmark, which it reports as an unsubscribe. It subscribes nobody and sends nothing: everything else about the address was deleted when it was suppressed, so they sign up and confirm again. The log records that a suppression was lifted, its reason and the user's id, not the address; nothing else keeps a note of it.
+**Lift suppression** removes a bounce or complaint, after asking once more. **An admin cannot lift an unsubscribe**: there is no button, and the server does not do it. That includes a suppression made by hand at Postmark, which it reports as an unsubscribe. The person themselves can [sign up again](#signing-up-again). Lifting keeps any unsubscribe, subscribes nobody and sends nothing: everything else about the address was deleted when it was suppressed, so they sign up and confirm again. The log records that a suppression was lifted, its reason and the user's id, not the address; nothing else keeps a note of it.
 
 - Lift a complaint only if they ask you to.
 - The email service may suppress the address too (SES's account list, Postmark's or Resend's suppressions). Remove it there as well, or the next email to it fails and a report may suppress it here again. So does a report that is delivered again or replayed.
@@ -344,7 +350,7 @@ The `subscribers` collection holds one document per address:
 - after a confirmation, a hash of the used token and the expiry its link had, so that opening it again says "already confirmed";
 - what the resend limits need: times of recent emails, newsletters just asked for, and whether the last send failed.
 
-After [unsubscribing from everything](#unsubscribing) the document holds only `status: "unsubscribed"` and which key was used, plus `reason` after a [bounce or complaint](#bounces-and-complaints), unless they also unsubscribed.
+After [unsubscribing from everything](#unsubscribing) the document holds only `status: "unsubscribed"` and which key was used, plus `reason` after a [bounce or complaint](#bounces-and-complaints), and `optedOut` if they had also unsubscribed. While [signing up again](#signing-up-again) it also holds what a waiting signup does, including the encrypted address.
 
 For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. **Delivery records are not deleted**, including after unsubscribing.
 
@@ -353,10 +359,10 @@ The `counters` collection holds one hourly total. The plugin stores no names, IP
 - The email transport receives each address in order to send to it. Your host's logs may record visitors' IP addresses and the tokens in confirmation and unsubscribe links; that is outside the plugin.
 - The used token's hash is kept only until its link would have expired (`confirmHours` after the email, 48 by default, never more than 7 days), then the [scheduled purge](#scheduled-purge) removes it: where that task runs, usually within about 15 minutes, and later if it has a backlog. An expired hash is never answered "already confirmed". It is part of the subscriber's record, so deleting the record removes it too. Only the latest used link is remembered: confirming another one forgets the earlier.
 - Confirmed subscribers are kept until they unsubscribe: there is no erasure on request yet. Older database backups still hold the encrypted record of someone who has unsubscribed.
-- New, waiting and subscribed addresses get the same answer, so the form does not say who is subscribed. A subscribed address gets an "already subscribed" email instead of a link. A request held back by the resend limits answers faster, which can show that the address was emailed recently. The same is true of an address that unsubscribed from everything.
+- New, waiting and subscribed addresses get the same answer, so the form does not say who is subscribed. A subscribed address gets an "already subscribed" email instead of a link. A request held back by the resend limits answers faster, which can show that the address was emailed recently. The same is true of an address that bounced or complained. One that unsubscribed is answered like a new one.
 - Confirming takes a button press, so a mail scanner that only opens links confirms nothing.
 - Tokens are random and work once; using one again changes nothing. A resend carries the same link; asking for more newsletters, or new consent wording, makes a new link and the old one stops working, even if the new email fails to send.
-- A transport has 10 seconds to answer. A failed send counts towards the limits and can be retried after a minute. Until then, and once the daily limit is used up, the answer is `SEND_FAILED` (on the form, `unavailable`), not "check your email".
+- A transport has 10 seconds to answer. A failed send counts towards the limits and can be retried after a minute. Until then, and once the daily limit is used up, the answer is `SEND_FAILED` (on the form, `unavailable`), not "check your email". The exception is a recipient the email service itself suppresses, answered as sent.
 
 ### Changing the key
 
@@ -390,7 +396,7 @@ The address and body are made up: use your service's API. `send` must throw if t
 
 If the service refused the email for a reason that is not the recipient and may pass, such as sending too fast, set `retryable: true` on the error and a [send](#approval-and-sending) tries that subscriber again later. Set it only when the email certainly was not accepted: without it they are never tried twice.
 
-A transport must also send on `message.headers`: they carry the [one-click unsubscribe](#unsubscribing) headers.
+Set `suppressedRecipient: true` on an error from `send` if the service refused the message because it suppresses the recipient, so that signup does not show who is suppressed. A transport must also send on `message.headers`: they carry the [one-click unsubscribe](#unsubscribing) headers.
 
 Set `newsletters: true` only if the service allows newsletters and `send` handles a message marked `newsletter: true` as it requires; without it the plugin sends signup email only.
 

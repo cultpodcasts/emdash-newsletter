@@ -77,7 +77,9 @@ export interface EmailTransport {
    * Resolves once the service accepted the message; throws otherwise. Set `retryable: true` on the
    * error only if the service certainly did not accept it and the reason is not this recipient, such
    * as sending too fast: the same email is then tried again later. Without it, a recipient of a
-   * newsletter is never tried twice.
+   * newsletter is never tried twice. Set `suppressedRecipient: true` if the service refused it because
+   * it suppresses the recipient: a signup is then answered as if the email had gone, so that the form
+   * does not show who is suppressed.
    */
   send(message: OutgoingEmail, context: TransportContext): Promise<SendResult>;
   /**

@@ -26,7 +26,11 @@ export class PostmarkError extends Error {
   ) {
     super(message);
     this.name = name;
+    this.suppressedRecipient = errorCode === 406;
   }
+
+  /** Postmark holds this recipient back: after a bounce, a complaint, an unsubscribe there or by hand. */
+  readonly suppressedRecipient: boolean;
 }
 
 function readSettings(settings: TransportContext["settings"]) {

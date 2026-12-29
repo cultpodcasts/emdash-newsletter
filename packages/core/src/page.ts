@@ -5,7 +5,7 @@ import { PLUGIN_ID } from "./plugin.js";
 import { errorName } from "./signup.js";
 
 const MESSAGES: Record<string, [title: string, text: string]> = {
-  "check-email": ["Check your email", "If there is a signup to confirm, we have emailed you a link. If none arrives, you may already be subscribed, have been emailed recently or have unsubscribed from everything."],
+  "check-email": ["Check your email", "If there is a signup to confirm, we have emailed you a link. If none arrives, you may have been emailed recently, or we may be unable to email this address."],
   confirmed: ["Subscription confirmed", "You are subscribed."],
   "already-confirmed": ["Already confirmed", "You have already confirmed this subscription. There is nothing more to do."],
   "invalid-link": ["Link not valid", "This link has expired or is no longer valid. If you have already pressed Confirm, you were subscribed then. Otherwise sign up again."],
@@ -60,7 +60,7 @@ async function unsubscribeForm(url: URL, token: string, locals: PublicPluginRunt
   const name = typeof info?.["newsletter"] === "string" ? escapeHtml(info["newsletter"]) : "this newsletter";
   return (
     `<p>Press a button to stop these emails. If you unsubscribe from everything, we delete your details ` +
-    `and keep only a coded record so that we do not email you again.</p>` +
+    `and keep only a coded record so that we do not send you anything unless you sign up again.</p>` +
     (match[1] === "_all" ? "" : button("", `Unsubscribe from ${name}`)) +
     button("&amp;all=1", "Unsubscribe from all newsletters")
   );
