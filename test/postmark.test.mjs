@@ -100,7 +100,7 @@ for (const [title, name, status, body, code] of [
   ["suppressed recipient", "PostmarkInactiveRecipient", 422, refusal(406), 406],
   ["account pending", "PostmarkAccountPending", 422, refusal(412), 412],
   ["account not approved", "PostmarkAccountNotApproved", 422, refusal(413), 413],
-  ["other code", "PostmarkError1235", 422, refusal(1235), 1235],
+  ["other code", "PostmarkError1300", 422, refusal(1300), 1300],
   ["rate limit", "PostmarkRateLimited", 429, "", undefined],
   ["not JSON", "PostmarkHttp502", 502, `<html>${TO}</html>`, undefined],
   ["null body", "PostmarkHttp500", 500, "null", undefined],
@@ -159,12 +159,13 @@ test("newsletters go on a broadcast stream, never the transactional one", async 
   assert.equal(postmarkTransport().newsletters, true);
 });
 
-test("only refusals of the token or account, and rate limits, may be tried again", async () => {
+test("only refusals of the token, account, sender or stream, and rate limits, may be tried again", async () => {
   for (const [status, body, retryable] of [
     [401, { ErrorCode: 10 }, true],
     [429, {}, true],
     [422, { ErrorCode: 405 }, true],
     [422, { ErrorCode: 413 }, true],
+    ...[400, 401, 412, 1226, 1235, 1236, 1480].map((ErrorCode) => [422, { ErrorCode }, true]),
     [422, { ErrorCode: 406 }, false],
     [422, { ErrorCode: 300 }, false],
     [500, {}, false],

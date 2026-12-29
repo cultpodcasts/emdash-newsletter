@@ -214,6 +214,7 @@ test("only refusals of the sender or account, and limits, may be tried again", a
     [400, { message: "Maximum sending rate exceeded." }, typed("ThrottlingException"), true],
     [400, { message: "Daily message quota exceeded" }, typed("ThrottlingException"), true],
     [400, {}, typed("SendingPausedException"), true],
+    [404, {}, typed("NotFoundException"), true],
     [400, {}, typed("BadRequestException"), false],
     [500, {}, undefined, false],
   ]) {
