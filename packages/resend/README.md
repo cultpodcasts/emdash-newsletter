@@ -40,6 +40,8 @@ In the admin, open **Plugins**, then the newsletter plugin's settings. The From 
 1. In Resend, under **Webhooks**, add `https://your-site/_emdash/api/plugins/emdash-newsletter/email-events?transport=resend` for `email.bounced`, `email.complained` and `email.suppressed`.
 2. Put the webhook's signing secret (`whsec_...`) in the **Webhook signing secret** setting.
 
+A report the site could not handle is [retried](https://resend.com/docs/webhooks/retries-and-replays) for about a day; after that, replay it from Resend's dashboard. To [lift a suppression](../../README.md#suppressed-addresses), also remove the address from Resend's suppression list.
+
 Permanent bounces, suppressions and complaints suppress the address. A request must be signed with that secret and be at most 5 minutes old or ahead, so keep the server's clock right. Not tried with Resend.
 
 ## Terms and limits

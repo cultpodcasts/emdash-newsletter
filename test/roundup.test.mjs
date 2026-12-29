@@ -98,7 +98,10 @@ const find = (response, type) => response.blocks.find((block) => block.type === 
 
 test("the admin page offers published posts only", async () => {
   const s = await site();
-  assert.deepEqual(s.plugin.admin.pages, [{ path: "/roundup", label: "Round-up" }]);
+  assert.deepEqual(s.plugin.admin.pages, [
+    { path: "/roundup", label: "Round-up" },
+    { path: "/suppressions", label: "Suppressions" },
+  ]);
   assert.ok(s.plugin.capabilities.includes("content:read"));
   const form = find(await s.load(), "form");
   assert.deepEqual(form.fields[0].options.map((o) => o.value), [s.published.id]);

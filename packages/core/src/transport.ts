@@ -86,7 +86,12 @@ export interface EmailTransport {
    * stop emailing, or none for a request that names none.
    *
    * Throw an error with `rejected: true` for a request that is not authentic, which is answered 403
-   * and may be dropped by the service. Any other error is answered 503, so that it is sent again.
+   * and may be dropped by the service. Any other error is answered 503, which the service may send again.
    */
   webhook?(request: WebhookRequest, context: WebhookContext): Promise<DeliveryEvent[]>;
+  /**
+   * Which of `settings` `webhook` needs. Only these are read, and decrypted, for a request, which
+   * nothing has authenticated yet. All of them when absent.
+   */
+  webhookSettings?: string[];
 }

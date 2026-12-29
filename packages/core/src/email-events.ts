@@ -28,7 +28,7 @@ async function authenticate(
   transport: EmailTransport,
 ): Promise<DeliveryEvent[]> {
   const settings: Record<string, unknown> = {};
-  for (const key of Object.keys(transport.settings ?? {})) {
+  for (const key of transport.webhookSettings ?? Object.keys(transport.settings ?? {})) {
     settings[key] = await ctx.settings.get(`${transport.id}_${key}`);
   }
   const signal = AbortSignal.timeout(config.sendTimeoutMs);
@@ -42,7 +42,8 @@ async function authenticate(
 
 /**
  * `?transport=<id>`: any transport, not only the chosen one, as reports arrive after a change of
- * transport. 200 once every address is suppressed, 403 if not authentic, 503 to be sent it again.
+ * transport. 200 once every address is suppressed, 403 if not authentic, and 503 if it could not be
+ * handled. Whether and for how long a service then sends it again is the service's choice.
  */
 export async function emailEvents(ctx: RouteContext, config: SignupConfig) {
   const id = new URL(ctx.request.url).searchParams.get("transport");
@@ -52,19 +53,24 @@ export async function emailEvents(ctx: RouteContext, config: SignupConfig) {
     const events = await authenticate(ctx, config, transport);
     if (!events.length) return answer(200);
     const subscribers = config.subscribers(ctx, { vaults: await openVaults() });
+    const done = new Set<string>();
     for (const { address, type } of events) {
       const email = storedForm(address);
       if (!email) {
         ctx.log.warn("newsletter report names an unreadable address", { transport: transport.id, type });
         continue;
       }
+      // A report may give one address twice, in different forms.
+      if (done.has(email)) continue;
+      done.add(email);
       await subscribers.suppress(email, type);
       ctx.log.info("newsletter address suppressed", { transport: transport.id, type });
     }
     return answer(200);
   } catch (error) {
     const rejected = (error as { rejected?: unknown } | null)?.rejected === true;
-    ctx.log.error(rejected ? "newsletter report refused" : "newsletter report failed", {
+    // Anyone can have a request refused, so that is only a warning.
+    ctx.log[rejected ? "warn" : "error"](rejected ? "newsletter report refused" : "newsletter report failed", {
       transport: transport.id,
       error: errorName(error),
     });

@@ -95,7 +95,26 @@ function certificateUrl(value: unknown, host: string): string {
   return url.href;
 }
 
-async function verify(message: Message, host: string, { fetch, signal }: WebhookContext): Promise<void> {
+/** Public keys by certificate URL. SNS signs with one certificate per region, under a new URL when it changes. */
+export type Certificates = Map<string, Uint8Array<ArrayBuffer>>;
+const CERTIFICATES_KEPT = 4;
+
+/**
+ * The certificate's public key, fetched once: a request costs a fetch only until it has been read.
+ * A fetch or a certificate that fails is not remembered.
+ */
+async function publicKeyAt(url: string, certificates: Certificates, { fetch, signal }: WebhookContext) {
+  const kept = certificates.get(url);
+  if (kept) return kept;
+  const response = await fetch(url, { redirect: "error", signal });
+  if (!response.ok) throw new SnsError("SnsCertificateUnavailable", "the SNS certificate could not be fetched");
+  const key = publicKeyOf(await response.text());
+  if (certificates.size >= CERTIFICATES_KEPT) certificates.delete(certificates.keys().next().value!);
+  certificates.set(url, key);
+  return key;
+}
+
+async function verify(message: Message, host: string, certificates: Certificates, context: WebhookContext): Promise<void> {
   const type = String(message["Type"]);
   const hash = ({ "1": "SHA-1", "2": "SHA-256" } as Record<string, string>)[String(message["SignatureVersion"])];
   if (!Object.hasOwn(SIGNED, type) || !hash) throw refused("SnsMessageNotUnderstood");
@@ -112,10 +131,9 @@ async function verify(message: Message, host: string, { fetch, signal }: Webhook
   } catch {
     throw refused("SnsSignatureRefused");
   }
-  const response = await fetch(certificateUrl(message["SigningCertURL"], host), { redirect: "error", signal });
-  if (!response.ok) throw new SnsError("SnsCertificateUnavailable", "the SNS certificate could not be fetched");
+  const publicKey = await publicKeyAt(certificateUrl(message["SigningCertURL"], host), certificates, context);
   const algorithm = { name: "RSASSA-PKCS1-v1_5", hash };
-  const key = await crypto.subtle.importKey("spki", publicKeyOf(await response.text()), algorithm, false, ["verify"]);
+  const key = await crypto.subtle.importKey("spki", publicKey, algorithm, false, ["verify"]);
   if (!(await crypto.subtle.verify(algorithm, key, signature, new TextEncoder().encode(signed)))) {
     throw refused("SnsSignatureRefused");
   }
@@ -133,7 +151,14 @@ function deliveryEvents(report: Message): DeliveryEvent[] {
       .map((recipient) => recipient?.["emailAddress"])
       .filter((address): address is string => typeof address === "string");
   if (kind === "Bounce" && detail("bounce")["bounceType"] === "Permanent") {
-    return addresses(detail("bounce")["bouncedRecipients"]).map((address) => ({ address, type: "bounce" }));
+    const bounced = addresses(detail("bounce")["bouncedRecipients"]);
+    // A bounce from a forwarding address names where it forwards to, not who we wrote to. With one
+    // recipient, as the plugin always sends, that is the one in mail.destination.
+    const destination = detail("mail")["destination"];
+    if (Array.isArray(destination) && destination.length === 1 && typeof destination[0] === "string") {
+      bounced.push(destination[0]);
+    }
+    return bounced.map((address) => ({ address, type: "bounce" }));
   }
   // "not-spam" reports that a message was wrongly filed as spam.
   if (kind === "Complaint" && detail("complaint")["complaintFeedbackType"] !== "not-spam") {
@@ -146,11 +171,12 @@ export async function snsWebhook(
   { body }: WebhookRequest,
   context: WebhookContext,
   regions: readonly string[],
+  certificates: Certificates,
 ): Promise<DeliveryEvent[]> {
   const topic = readTopic(context.settings, regions);
   const message = parseObject(body);
   if (!message || message["TopicArn"] !== topic.arn) throw refused("SnsTopicRefused");
-  await verify(message, topic.host, context);
+  await verify(message, topic.host, certificates, context);
 
   if (message["Type"] === "SubscriptionConfirmation") {
     const query = new URLSearchParams({

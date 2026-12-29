@@ -40,10 +40,14 @@ In the admin, open **Plugins**, then the newsletter plugin's settings. The From 
 
 Postmark does not sign webhooks, so they carry a password:
 
-1. Put a long random password (at least 20 characters, without `@`, `:` or `/`) in the **Webhook password** setting.
+1. Put a long random password (at least 20 characters, **letters and digits only**, as others can break it in the URL below) in the **Webhook password** setting.
 2. For **each** stream used (the transactional one and the broadcast one), add a webhook with the URL `https://newsletter:PASSWORD@your-site/_emdash/api/plugins/emdash-newsletter/email-events?transport=postmark` (or enter the user name and password as its Basic auth), for **Bounce**, **Spam complaint** and **Subscription change**.
 
-Hard bounces, bad addresses, spam complaints and suppressions (including an unsubscribe made at Postmark) suppress the address. Postmark does not retry a `403`, so a wrong password loses the report: check the webhook's activity after setting it up. The password is sent with every report, so the site must be on https. Not tried with Postmark.
+Hard bounces, bad addresses, spam complaints and suppressions (including an unsubscribe made at Postmark) suppress the address. Postmark does not retry a `403`, so a wrong password loses the report: check the webhook's activity after setting it up. A report the site could not handle (`503`) is [retried](https://postmarkapp.com/developer/webhooks/webhooks-overview) for under an hour and then dropped.
+
+To [lift a suppression](../../README.md#suppressed-addresses), also reactivate the address in Postmark, which keeps its own list for each stream.
+
+ The password is sent with every report, so the site must be on https. Not tried with Postmark.
 
 ## Streams and terms
 

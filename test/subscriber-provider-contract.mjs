@@ -196,6 +196,30 @@ export function subscriberProviderContract(name, create) {
     assert.equal(await s.held(), 0);
   });
 
+  contract("lifting a suppression forgets it, says why it was there, and subscribes nobody", async (s) => {
+    for (const reason of ["bounce", "complaint", "unsubscribe"]) {
+      const email = `${reason}@example.org`;
+      assert.equal(await s.provider.suppression(email), null);
+      assert.equal(await s.provider.lift(email), null);
+      await s.provider.suppress(email, reason);
+      assert.equal(await s.provider.suppression(email), reason);
+      assert.equal(await s.provider.lift(email), reason);
+      assert.equal(await s.provider.suppression(email), null);
+      assert.equal(await s.provider.lift(email), null);
+      assert.equal(await s.held(), 0);
+    }
+    // As a new address: a link to confirm, not "already subscribed".
+    await link(s.signup(["weekly"], "bounce@example.org"));
+  });
+
+  contract("lifting what is not suppressed leaves a subscriber as they are", async (s) => {
+    await s.provider.confirm((await link(s.signup())).token);
+    const before = await s.consent(EMAIL);
+    assert.equal(await s.provider.lift(EMAIL), null);
+    assert.deepEqual(await s.consent(EMAIL), before);
+    assert.equal(await s.held(), 1);
+  });
+
   /** A subscriber to both newsletters, and the provider's reference to them. */
   const subscribed = async (s) => {
     await s.provider.confirm((await link(s.signup(["weekly", "extra"]))).token);

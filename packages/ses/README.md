@@ -50,16 +50,38 @@ To send to anyone, [request production access](https://docs.aws.amazon.com/ses/l
 
 SES publishes them to an SNS topic, and SNS posts them to the site. In the same region as the identity:
 
-1. In the SNS console, create a **Standard** topic. Put its ARN in the **SNS topic ARN** setting first: the site refuses everything else, the subscription request included.
+1. In the SNS console, create a **Standard** topic. Put its ARN in the **SNS topic ARN** setting first: the site refuses everything else, the subscription request included. Then set the topic to sign with SHA-256 (`SignatureVersion` 2; the default, 1, is SHA-1):
+
+   ```sh
+   aws sns set-topic-attributes --topic-arn TOPIC_ARN --attribute-name SignatureVersion --attribute-value 2
+   ```
+
 2. Subscribe `https://your-site/_emdash/api/plugins/emdash-newsletter/email-events?transport=ses` to the topic with the **HTTPS** protocol. Leave **raw message delivery off**: it removes the signature. The site confirms the subscription itself; check that it shows as confirmed.
-3. On the SES identity, under **Notifications**, set the topic for **Bounce** and **Complaint** feedback. (A configuration set's event destination for those two events works too. Use one of the two.)
-4. Try it by [sending to the mailbox simulator](https://docs.aws.amazon.com/ses/latest/dg/send-an-email-from-console.html) addresses `bounce@simulator.amazonses.com` and `complaint@simulator.amazonses.com`, as the test address, and check the site's log for `newsletter address suppressed`.
+3. Keep reports the site cannot take. **By default SNS [retries 3 times, 20 seconds apart](https://docs.aws.amazon.com/sns/latest/dg/sns-message-delivery-retries.html), then discards the message**, so one sent during an outage or a deploy, or before a setting is fixed, is lost. It does not retry a `403` at all. On the subscription, do one or both:
+   - Set an HTTP/S **delivery policy** that retries for longer. An hour is the most SNS allows; this is about 50 minutes:
+
+     ```json
+     {
+       "healthyRetryPolicy": {
+         "minDelayTarget": 20,
+         "maxDelayTarget": 300,
+         "numRetries": 14,
+         "numMaxDelayRetries": 7,
+         "backoffFunction": "linear"
+       }
+     }
+     ```
+
+   - Add a **dead-letter queue**: an SQS queue named in the subscription's redrive policy, with a queue policy that lets the topic send to it. It keeps what could not be delivered for up to 14 days, for you to act on: nothing sends it to the site again. The messages hold email addresses.
+4. Turn on SES's [account-level suppression list](https://docs.aws.amazon.com/ses/latest/dg/sending-email-suppression-list.html) for bounces and complaints, so that SES itself holds back an address whose report was lost.
+5. On the SES identity, under **Notifications**, set the topic for **Bounce** and **Complaint** feedback. (A configuration set's event destination for those two events works too. Use one of the two.)
+6. Try it by [sending to the mailbox simulator](https://docs.aws.amazon.com/ses/latest/dg/send-an-email-from-console.html) addresses `bounce@simulator.amazonses.com` and `complaint@simulator.amazonses.com`, as the test address, and check the site's log for `newsletter address suppressed`.
 
 If the topic is encrypted with a KMS key, SES needs permission to use it. No IAM permission is needed for the site: it only receives, fetches SNS's public certificate and confirms the subscription with the token SNS sent.
 
-A message is accepted only if its signature (`SignatureVersion` 1 or 2) checks against a certificate fetched over HTTPS from `sns.<the topic's region>.amazonaws.com`, and its `TopicArn` is the one in the settings. The certificate's chain is not checked separately. Only `Permanent` bounces and complaints (other than `not-spam`) suppress an address. Anyone who can publish to the topic can suppress addresses, so let only SES publish to it.
+A message is accepted only if its signature (`SignatureVersion` 1 or 2) checks against a certificate fetched over HTTPS from `sns.<the topic's region>.amazonaws.com`, and its `TopicArn` is the one in the settings. The certificate's chain is not checked separately. Only `Permanent` bounces and complaints (other than `not-spam`) suppress an address. A forwarding address's bounce can name where it forwards to instead of the subscriber, so when the report's `mail.destination` has exactly one address, as with every email the plugin sends, a permanent bounce suppresses that one too. Anyone who can publish to the topic can suppress addresses, so let only SES publish to it.
 
-SES also has its own [account-level suppression list](https://docs.aws.amazon.com/ses/latest/dg/sending-email-suppression-list.html), which is separate: the plugin neither reads nor changes it.
+SES's account-level suppression list is separate: the plugin neither reads nor changes it. To [lift a suppression](../../README.md#suppressed-addresses), also remove the address there.
 
 ### How long SES keeps records
 

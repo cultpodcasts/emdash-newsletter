@@ -134,6 +134,7 @@ export function postmarkTransport(): EmailTransport {
       readSettings(settings);
     },
     webhook: postmarkWebhook,
+    webhookSettings: ["webhookSecret"],
     async send(message, { settings, fetch, signal }) {
       const { serverToken } = readSettings(settings);
       const body = requestBody(message, message.newsletter ? broadcastStream(settings) : TRANSACTIONAL_STREAM);

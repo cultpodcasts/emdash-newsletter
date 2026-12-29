@@ -108,6 +108,7 @@ export function resendTransport(): EmailTransport {
       readSettings(settings);
     },
     webhook: resendWebhook,
+    webhookSettings: ["webhookSecret"],
     async send(message, { settings, fetch, signal }) {
       const { apiKey } = readSettings(settings);
       const body = requestBody(message);

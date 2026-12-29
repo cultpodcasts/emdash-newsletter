@@ -6,6 +6,7 @@
  * Approval carries the digest of what was previewed, and is refused if the email would now differ.
  */
 import type { PluginContext, RouteContext } from "emdash";
+import { banner, record, type Block } from "./blocks.js";
 import { renderPortableText } from "./portable-text.js";
 import {
   approve,
@@ -36,22 +37,13 @@ const POSTS_OFFERED = 20;
 const SENDS_SHOWN = 5;
 const PREVIEW_COLUMNS = 72;
 
-type Block = Record<string, unknown>;
 type Toast = { type: "success" | "error"; message: string };
 type Response = { blocks: Block[]; toast?: Toast };
 
 /** A reason shown to the admin. */
 class Refused extends Error {}
 
-const record = (value: unknown) => (typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {});
 const titleOf = (data: Record<string, unknown>) => (typeof data["title"] === "string" ? data["title"].trim() : "");
-
-const banner = (title: string, description: string, variant: "default" | "alert" | "error" = "alert"): Block => ({
-  type: "banner",
-  title,
-  description,
-  variant,
-});
 
 /**
  * For the preview only, as its code block does not wrap: breaks long lines at spaces, keeping a
