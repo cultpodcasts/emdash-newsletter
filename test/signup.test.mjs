@@ -868,7 +868,7 @@ test("the buttons unsubscribe from one newsletter, then all", async () => {
   const kept = (await s.subscribers.query({ limit: 10 })).items;
   assert.equal(kept.length, 1);
   assert.equal(kept[0].id, id, "the keyed hash of the address");
-  assert.deepEqual(Object.keys(kept[0].data).sort(), ["keyId", "status"]);
+  assert.deepEqual(Object.keys(kept[0].data).sort(), ["emailTimes", "emailTimesExpireAt", "keyId", "status"]);
 
   const sent = s.fake.sent.length;
   s.clock.now += DAY;

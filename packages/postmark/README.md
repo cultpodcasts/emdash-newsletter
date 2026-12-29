@@ -45,7 +45,12 @@ Postmark does not sign webhooks, so they carry a password:
 
 Hard bounces, bad addresses, spam complaints and suppressions (including an unsubscribe made at Postmark) suppress the address. Postmark does not retry a `403`, so a wrong password loses the report: check the webhook's activity after setting it up. A report the site could not handle (`503`) is [retried](https://postmarkapp.com/developer/webhooks/webhooks-overview) for under an hour and then dropped.
 
-An admin cannot lift an unsubscribe, including a suppression made by hand. The person can [sign up again](../../README.md#signing-up-again), but **Postmark keeps suppressing the address until it is reactivated there**, so the confirmation email does not arrive. The form answers as if it had, and the log says the service suppresses the recipient. A retried or replayed report of the old unsubscribe also unsubscribes them again. To [lift a bounce or complaint](../../README.md#suppressed-addresses), also reactivate the address in Postmark, which keeps its own list for each stream.
+An admin cannot lift an unsubscribe, including a suppression made by hand. The person can [sign up again](../../README.md#signing-up-again), but **Postmark keeps suppressing the address until it is reactivated there**, on [the stream it was suppressed on](https://postmarkapp.com/manual) only:
+
+- **Unsubscribed on the broadcast stream:** the confirmation email, sent on `outbound`, should still arrive, and they can confirm. Newsletters stay refused until the address is reactivated on the broadcast stream; each refused one counts as failed in that send and is not tried again.
+- **Suppressed on `outbound`:** the confirmation email does not arrive. The form answers as if it had, and the log says the service suppresses the recipient.
+
+A retried or replayed report of the old unsubscribe also unsubscribes them again. To [lift a bounce or complaint](../../README.md#suppressed-addresses), also reactivate the address in Postmark, on each stream that lists it; Postmark does not let you reactivate a spam complaint yourself. Its documentation does not say whether a bounce or complaint on one stream also blocks the other.
 
  The password is sent with every report, so the site must be on https. Not tried with Postmark.
 
@@ -72,7 +77,7 @@ For every other failure the visitor only sees that the email could not be sent, 
 | `PostmarkSettingsInvalid (server API token)` | The token is missing or malformed. Nothing was sent to Postmark. |
 | `PostmarkUnauthorized` | Wrong token, or an account token instead of a server token. |
 | `PostmarkSendValidation` | Postmark rejected the message. Check the From address is verified. |
-| `PostmarkInactiveRecipient` | Postmark has suppressed the recipient after a hard bounce, a spam complaint or by hand. A signup is answered as if the email had gone, and the log has `newsletter email not sent: the email service suppresses the recipient`. |
+| `PostmarkInactiveRecipient` | Postmark has suppressed the recipient on that stream, after a hard bounce, a spam complaint, an unsubscribe or by hand. A signup is answered as if the email had gone, and the log has `newsletter email not sent: the email service suppresses the recipient`. |
 | `PostmarkAccountPending` | Account not yet approved: the recipient must be on the From address's domain. |
 | `PostmarkAccountNotApproved` | The account is not approved to send. |
 | `PostmarkSenderNotFound`, `PostmarkSenderNotConfirmed` | The From address has no confirmed sender signature or verified domain. |

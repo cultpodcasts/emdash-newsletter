@@ -155,7 +155,7 @@ async function detail(subscribers: SubscriberProvider, options: ResolvedOptions,
             style: "danger",
             confirm: {
               title: "Remove this address?",
-              text: `As if ${address} had unsubscribed from everything: what is held is deleted, except a keyed hash so it is not emailed again. You cannot undo this. Only they can, by signing up and confirming.`,
+              text: `As if ${address} had unsubscribed from everything: what is held is deleted, except a keyed hash so it is not emailed again and, for up to a day, when it was emailed. You cannot undo this. Only they can, by signing up and confirming.`,
               confirm: "Remove",
               deny: "Keep",
               style: "danger",

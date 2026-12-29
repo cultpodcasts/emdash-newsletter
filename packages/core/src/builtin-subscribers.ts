@@ -8,6 +8,7 @@ import {
   MAX_PENDING_MS,
   NO_PENDING,
   NO_USED,
+  bareSuppression,
   purgeExpiredSignups,
   type ConsentRequest,
   type Report,
@@ -42,14 +43,6 @@ const mostSerious = (found: (Report | undefined)[]) => REPORTS.find((reason) => 
 
 /** Whether the person unsubscribed themselves, whatever else was reported. */
 const optedOut = (record: Suppression) => !record.reason || record.optedOut === true;
-
-/** A suppression with no signup waiting: all that is kept. */
-const bare = (keyId: string, reason: Report | undefined, own: boolean): Suppression => ({
-  status: "unsubscribed",
-  keyId,
-  ...(reason ? { reason } : {}),
-  ...(reason && own ? { optedOut: true } : {}),
-});
 
 /** The signup waiting on a suppression, as a record not yet confirmed. */
 const waitingOn = (record: Suppression) =>
@@ -86,7 +79,8 @@ export function builtinSubscribers(
       const reason = held?.reason ?? report ?? undefined;
       const own = report === null || (!!held && optedOut(held));
       if (held && held.email === undefined && held.reason === reason && optedOut(held) === own) return true;
-      if ((await subscribers.compareAndSet(id, current?.revision ?? null, bare(keyId, reason, own))).applied) return true;
+      const bare = bareSuppression(keyId, reason, own, current?.value.emailTimes, now());
+      if ((await subscribers.compareAndSet(id, current?.revision ?? null, bare)).applied) return true;
     }
     throw unavailable();
   };
@@ -169,7 +163,7 @@ export function builtinSubscribers(
         for (const { id, revision, record } of found) {
           // Their own unsubscribe stays; a report alone leaves nothing to keep.
           const written = optedOut(record)
-            ? await subscribers.compareAndSet(id, revision, bare(record.keyId, undefined, true))
+            ? await subscribers.compareAndSet(id, revision, bareSuppression(record.keyId, undefined, true, record.emailTimes, now()))
             : await subscribers.compareAndDelete(id, revision);
           if (written.applied) lifted.push(record.reason!);
         }
@@ -211,7 +205,8 @@ export function builtinSubscribers(
           subscriptions: {},
           ...NO_PENDING,
           ...NO_USED,
-          emailTimes: [],
+          // Kept across an unsubscribe.
+          emailTimes: record?.emailTimes ?? [],
           asked: [],
           sendFailed: false,
         };
@@ -331,11 +326,11 @@ export function builtinSubscribers(
         if (record.status === "unsubscribed") {
           // Whichever link it was, they have now asked too: record that, and end any waiting signup.
           if (record.email === undefined && optedOut(record)) return "unsubscribed-all";
-          const own = bare(record.keyId, record.reason, true);
+          const own = bareSuppression(record.keyId, record.reason, true, record.emailTimes, now());
           if ((await subscribers.compareAndSet(id, current.revision, own)).applied) return "unsubscribed-all";
           continue;
         }
-        let next: SubscriberDocument = { status: "unsubscribed", keyId: record.keyId };
+        let next: SubscriberDocument = bareSuppression(record.keyId, undefined, true, record.emailTimes, now());
         if (newsletter !== null) {
           const { [newsletter]: confirmed, ...subscriptions } = record.subscriptions;
           const { [newsletter]: waiting, ...pending } = record.pending;

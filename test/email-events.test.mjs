@@ -192,7 +192,10 @@ for (const version of ["1", "2"]) {
     const s = await subscribed();
     assert.equal(await s.events("ses", report(bounce(`Reader <${EMAIL.toUpperCase()}>`), { version })), 200);
     const record = await s.get(EMAIL);
-    assert.deepEqual(record, { status: "unsubscribed", keyId: record.keyId, reason: "bounce" });
+    // When it was emailed, for the daily limit, and nothing else about it.
+    const { emailTimes, emailTimesExpireAt, ...rest } = record;
+    assert.deepEqual(rest, { status: "unsubscribed", keyId: record.keyId, reason: "bounce" });
+    assert.equal(emailTimes.length, 1);
     assert.deepEqual(s.fetched, [{ url: CERT_URL, redirect: "error" }]);
     // Signing up again sends and records nothing, and a repeat of the report changes nothing.
     const sent = s.fake.sent.length;

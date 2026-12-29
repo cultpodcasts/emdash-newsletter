@@ -67,8 +67,9 @@ export type Resubscription = Pick<
 
 /**
  * What is left of an address that is not to be emailed: the document id, a keyed hash of the
- * address, and which key made it. Someone who unsubscribed themselves may sign up again, and until
- * they confirm, the fields of that signup are here too, with the status unchanged.
+ * address, and which key made it, plus for up to a day when it was last emailed. Someone who
+ * unsubscribed themselves may sign up again, and until they confirm, the fields of that signup are
+ * here too, with the status unchanged.
  */
 export interface Suppression extends Partial<Resubscription> {
   status: "unsubscribed";
@@ -77,11 +78,16 @@ export interface Suppression extends Partial<Resubscription> {
   reason?: Report;
   /** With `reason`: the person also unsubscribed, which lifting the report must not undo. */
   optedOut?: true;
+  /**
+   * When `emailTimes` no longer counts towards the daily limit, so that the purge removes both.
+   * Only on a suppression with no signup waiting.
+   */
+  emailTimesExpireAt?: number | null;
 }
 
 export type SubscriberDocument = Subscriber | Suppression;
 
-export const SUBSCRIBER_INDEXES = ["status", "createdAt", "tokenHash", "tokenExpiresAt", "pendingSince", "usedTokenHash", "usedTokenExpiresAt"];
+export const SUBSCRIBER_INDEXES = ["status", "createdAt", "tokenHash", "tokenExpiresAt", "pendingSince", "usedTokenHash", "usedTokenExpiresAt", "emailTimesExpireAt"];
 
 /**
  * The record store underneath the built-in subscriber provider: all the plugin needs from wherever subscriber
@@ -110,8 +116,30 @@ export const NO_PENDING = { pending: {}, pendingSince: null, tokenHash: null, to
 export const NO_USED = { usedTokenHash: null, usedTokenExpiresAt: null };
 
 /**
+ * A suppression with no signup waiting: all that is kept. `emailTimes` is what the record it replaces
+ * had: the times within the last day stay, or unsubscribing would give the address a fresh daily limit.
+ */
+export function bareSuppression(
+  keyId: string,
+  reason: Report | undefined,
+  optedOut: boolean,
+  emailTimes: number[] | undefined,
+  now: number,
+): Suppression {
+  const recent = emailTimes?.filter((time) => time > now - DAY_MS) ?? [];
+  return {
+    status: "unsubscribed",
+    keyId,
+    ...(reason ? { reason } : {}),
+    ...(reason && optedOut ? { optedOut: true } : {}),
+    ...(recent.length ? { emailTimes: recent, emailTimesExpireAt: Math.max(...recent) + DAY_MS } : {}),
+  };
+}
+
+/**
  * Deletes signups that were never confirmed, drops unconfirmed requests from subscribers, and
- * forgets used tokens once their links would have expired.
+ * forgets used tokens once their links would have expired, and the send times kept on a suppression
+ * once they are a day old.
  * Needs no key. A run stops cleanly once `budgetMs` has passed, and the next one carries on. Signups
  * past the age limit go first. `maxBatches` further bounds the work done as part of a request.
  */
@@ -123,7 +151,12 @@ export async function purgeExpiredSignups(
   const deadline = Date.now() + budgetMs;
   const tooOld = { lte: now - MAX_PENDING_MS };
   const expired = { lte: now };
-  const clauses: WhereClause[] = [{ pendingSince: tooOld }, { tokenExpiresAt: expired }, { usedTokenExpiresAt: expired }];
+  const clauses: WhereClause[] = [
+    { pendingSince: tooOld },
+    { tokenExpiresAt: expired },
+    { usedTokenExpiresAt: expired },
+    { emailTimesExpireAt: expired },
+  ];
   for (const where of clauses) {
     let cursor: string | undefined;
     for (let batch = 0; batch < maxBatches; batch++) {
@@ -150,8 +183,13 @@ async function purgeOne(subscribers: SubscriberStore, id: string, now: number): 
   // An expired signup is otherwise kept while its emails still count towards the daily limit.
   const spent = tooOld || (expired && !record.emailTimes!.some((time) => time > now - DAY_MS));
   if (record.status === "unsubscribed") {
-    // A signup after unsubscribing that was never confirmed: back to the unsubscribe alone.
-    if (spent) await subscribers.compareAndSet(id, current.revision, { status: "unsubscribed", keyId: record.keyId });
+    // A signup after unsubscribing that was never confirmed goes back to the unsubscribe alone, as
+    // does a suppression whose send times have aged out.
+    const aged = typeof record.emailTimesExpireAt === "number" && record.emailTimesExpireAt <= now;
+    if (record.email === undefined ? aged : spent) {
+      const bare = bareSuppression(record.keyId, record.reason, record.optedOut === true, record.emailTimes, now);
+      await subscribers.compareAndSet(id, current.revision, bare);
+    }
     return;
   }
   const forget = typeof record.usedTokenExpiresAt === "number" && record.usedTokenExpiresAt <= now;

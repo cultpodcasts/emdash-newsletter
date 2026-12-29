@@ -17,14 +17,16 @@
  * - nothing unconfirmed is kept, or has a working link, more than 7 days after it was asked for,
  *   however often it is resent;
  * - an address is emailed at most once per resend gap (except to add a newsletter) and
- *   `emailsPerAddressPerDay` times a day; after a failed send it may be tried again in a minute;
+ *   `emailsPerAddressPerDay` times a day; after a failed send it may be tried again in a minute.
+ *   Unsubscribing does not start the day's count again;
  * - whether a signup is held back, and `lastSendFailed`, depend only on earlier signups and sends,
  *   never on whether the address is subscribed, so the form does not say who is;
  * - each confirmed newsletter keeps its proof of consent (a `Consent`);
  * - unsubscribing ends the newsletter's waiting request and any used link too; once nothing is left,
- *   nothing but a keyed hash of the address is kept;
+ *   nothing but a keyed hash of the address is kept, and for up to a day the times it was emailed,
+ *   for the daily limit;
  * - someone who unsubscribed from everything may sign up again: they stay unsubscribed until they
- *   confirm, no link from before works, and a signup never confirmed leaves only the keyed hash;
+ *   confirm, no link from before works, and a signup never confirmed leaves what unsubscribing does;
  * - a bounce or complaint is remembered for an address whether or not it was held or had
  *   unsubscribed, and while it is, a signup is answered "none";
  * - a suppression or unsubscribe ends any waiting link;
