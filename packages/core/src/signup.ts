@@ -1,6 +1,7 @@
 import { PluginRouteError, type PluginContext, type RouteContext } from "emdash";
 import { alreadySubscribedMessage, confirmationMessage, type MessageBody, type MessageContext } from "./messages.js";
 import type { ResolvedOptions } from "./options.js";
+import { forgetDeliveries } from "./person.js";
 import type { EmailTransport, OutgoingEmail } from "./transport.js";
 import { hit, type Counters } from "./rate-limit.js";
 import {
@@ -265,7 +266,8 @@ export async function unsubscribeTarget(ctx: PluginContext, token: unknown): Pro
 
 /**
  * Ends what a signed link names, or all of the subscriber's newsletters if `all` is set. Needs only
- * the key: no transport or other setting can stop someone unsubscribing.
+ * the key: no transport or other setting can stop someone unsubscribing. Their delivery records for
+ * what they left are forgotten afterwards (person.ts).
  */
 export async function unsubscribe(
   ctx: RouteContext,
@@ -275,7 +277,11 @@ export async function unsubscribe(
 ): Promise<Unsubscription | "invalid-unsubscribe"> {
   const target = await unsubscribeTarget(ctx, token);
   if (!target) return "invalid-unsubscribe";
-  return config.subscribers(ctx).unsubscribe(target.subscriber, all ? null : target.newsletter);
+  const newsletter = all ? null : target.newsletter;
+  const result = await config.subscribers(ctx).unsubscribe(target.subscriber, newsletter);
+  // With no newsletter left they have unsubscribed from everything, whichever link it was.
+  await forgetDeliveries(ctx, [target.subscriber], result === "unsubscribed-all" ? null : newsletter, config.now());
+  return result;
 }
 
 /** True for a used link that can still be recognised. Changes nothing. */

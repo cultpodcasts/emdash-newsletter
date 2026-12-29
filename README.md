@@ -299,6 +299,18 @@ No sign-in is needed. The "already subscribed" email, the only one the plugin se
 - **One newsletter** removes that consent and any waiting request for it. The person can sign up for it again.
 - **All newsletters**, or the last one left, replaces the record with the keyed hash of the address, the key's id and the word `unsubscribed`. An [admin cannot lift this](#suppressed-addresses); only the person can, by [signing up again](#signing-up-again).
 
+### Delivery records
+
+Unsubscribing also deletes the person's [delivery records](#privacy-behaviour) for round-ups that have finished sending: from one newsletter, that newsletter's; from all, or the last one left, every one. It happens however they unsubscribe: by link, by a report from the email service that they unsubscribed there, or by an admin [removing them](#subscriber-list). **A bounce or complaint is not them unsubscribing, and leaves the records.**
+
+| Round-up | What happens to their delivery record |
+|----------|---------------------------------------|
+| Sent | Deleted. The counts shown for that send drop by one |
+| Sending, paused or cancelled | Kept, cut to which send and how it ended (no time, no error), because it can still run and must not reach them twice, even if they sign up again. Deleted if the send later finishes |
+| An email that may be on its way | Left, and dealt with by a later run of the send task |
+
+The unsubscribe is recorded first and does not depend on this. The request itself changes at most 10 records; the rest, and whatever failed, is queued for the send task (`* * * * *`), which works through it in runs that send no email, so **during a long send it waits until the send finishes**. Where that task does not run (no Cron Trigger, see [batches and limits](#batches-and-limits)), what is left stays. Records of people who unsubscribed before this was added are not looked for; [erasing](#one-persons-data) removes them.
+
 ### Unsubscribing resets the email limits
 
 The times of earlier emails are part of the record that unsubscribing from everything deletes, so **the address starts again with no resend gap and a full `emailsPerAddressPerDay`**: it can be emailed more than that many times in 24 hours. The same happens when an admin [removes it](#subscriber-list), when a bounce or complaint is recorded (which also stops all email until it is lifted), and when a signup made after unsubscribing expires unconfirmed. This is deliberate: nothing but the keyed hash is kept.
@@ -345,13 +357,13 @@ In the admin, open **Plugins**, then **Subscribers**. It shows how many are conf
 
 **Show their data** shows, as JSON to copy into a file (EmDash's admin offers a plugin no file download): the list record (dates, status, consents, what is waiting, times of recent emails), whether and why it is not emailed, and each round-up recorded as sent or tried to them, with the outcome and time. It leaves out the confirmation token and its hashes. A long answer is split into parts.
 
-**Erase their data** does what [Remove from the list](#subscriber-list) does, then erases their delivery records:
+**Erase their data** does what [Remove from the list](#subscriber-list) does, then erases all their delivery records, including after a bounce or complaint:
 
 | Round-up | What happens to their delivery record |
 |----------|---------------------------------------|
 | Sent | Deleted. The counts shown for that send drop by one |
 | Sending, paused or cancelled | Kept, cut to which send and how it ended (no time, no error), because it can still run and must not reach them twice |
-| An email that may be on its way | Left, and the admin is told to erase again in a few minutes |
+| An email that may be on its way | Left, and the admin is told to erase again in a few minutes. The send task also takes it up |
 
 It can be run again at any time, such as after a send finishes. It cannot be undone, and it never emails anyone.
 
@@ -423,7 +435,7 @@ The `subscribers` collection holds one document per address:
 
 After [unsubscribing from everything](#unsubscribing) the document holds only `status: "unsubscribed"` and which key was used, plus `reason` after a [bounce or complaint](#bounces-and-complaints), and `optedOut` if they had also unsubscribed. While [signing up again](#signing-up-again) it also holds what a waiting signup does, including the encrypted address.
 
-For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. **Unsubscribing does not delete delivery records**; [erasing one person's data](#one-persons-data) does, as far as is safe.
+For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. [Unsubscribing](#delivery-records) and [erasing one person's data](#one-persons-data) delete them, as far as is safe. While some are still to be dealt with, the `cleanups` collection holds the keyed hash, the newsletter and when they unsubscribed.
 
 The `counters` collection holds one hourly total. The plugin stores no names, IP addresses or open or click tracking.
 

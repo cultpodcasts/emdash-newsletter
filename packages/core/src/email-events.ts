@@ -3,6 +3,7 @@
  * the transport named in the URL has authenticated the request with its own settings.
  */
 import { pluginResponse, type RouteContext } from "emdash";
+import { forgetAddress } from "./person.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
 import type { DeliveryEvent, EmailTransport } from "./transport.js";
 import { openVaults } from "./vault.js";
@@ -65,6 +66,8 @@ export async function emailEvents(ctx: RouteContext, config: SignupConfig) {
       done.add(email);
       await subscribers.suppress(email, type);
       ctx.log.info("newsletter address suppressed", { transport: transport.id, type });
+      // A bounce or complaint is not them unsubscribing, so their delivery records stay.
+      if (type === "unsubscribe") await forgetAddress(ctx, subscribers, email, config.now());
     }
     return answer(200);
   } catch (error) {

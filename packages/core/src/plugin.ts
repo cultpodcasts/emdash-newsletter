@@ -14,6 +14,7 @@ import { COUNTER_INDEXES } from "./rate-limit.js";
 import { roundupAdmin, ROUNDUP_PAGE } from "./roundup.js";
 import { MCP_TOOLS, mcpRoutes } from "./mcp.js";
 import { suppressionsAdmin, SUPPRESSIONS_PAGE } from "./suppressions.js";
+import { CLEANUP_INDEXES, runCleanups } from "./person.js";
 import { subscribersAdmin, SUBSCRIBERS_PAGE } from "./subscribers-page.js";
 import { DELIVERY_INDEXES, runSend, SEND_INDEXES, SEND_TASK } from "./send.js";
 import {
@@ -176,6 +177,7 @@ export function createNewsletterPlugin(
       counters: { indexes: COUNTER_INDEXES },
       sends: { indexes: SEND_INDEXES },
       deliveries: { indexes: DELIVERY_INDEXES },
+      cleanups: { indexes: CLEANUP_INDEXES },
     },
     mcp: MCP_TOOLS,
     admin: { settingsSchema: settingsSchema(transports), pages: [ROUNDUP_PAGE, SUBSCRIBERS_PAGE, SUPPRESSIONS_PAGE] },
@@ -185,7 +187,11 @@ export function createNewsletterPlugin(
         timeout: Math.max(purgeBudgetMs, sendBudgetMs + sendTimeoutMs) + 10_000,
         handler: async (event, ctx) => {
           if (event.name === PURGE_TASK) await config.subscribers(ctx).purge({ budgetMs: purgeBudgetMs });
-          if (event.name === SEND_TASK) await runSend(ctx, config);
+          if (event.name === SEND_TASK) {
+            const batch = await runSend(ctx, config);
+            // Only when no email went, so that the two do not share a host's limits.
+            if (!batch || batch.sent + batch.failed === 0) await runCleanups(ctx, config.now());
+          }
         },
       },
     },

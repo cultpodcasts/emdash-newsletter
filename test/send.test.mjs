@@ -12,6 +12,7 @@ import { createSettingsAccess, OptionsRepository, PluginStorageRepository } from
 import { Kysely } from "kysely";
 import { builtinSubscribers } from "../packages/core/dist/builtin-subscribers.js";
 import { resolveOptions } from "../packages/core/dist/options.js";
+import { unsubscribeLinks } from "../packages/core/dist/unsubscribe.js";
 import { openVaults } from "../packages/core/dist/vault.js";
 
 const SITE = "https://news.example.com";
@@ -66,10 +67,26 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
     log: { debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") },
     cron: cronMissing ? undefined : cron,
   });
-  const route = plugin.routes.admin.handler;
-  plugin.routes.admin.handler = (ctx) => route(runtime(ctx));
+  /** While true, delivery records cannot be read. */
+  const fault = { deliveries: false };
+  const faulty = (ctx) => ({
+    ...ctx,
+    storage: {
+      ...ctx.storage,
+      deliveries: new Proxy(ctx.storage.deliveries, {
+        get: (target, key) => {
+          if (fault.deliveries && key === "getMany") return async () => { throw new Error("storage is down"); };
+          return typeof target[key] === "function" ? target[key].bind(target) : target[key];
+        },
+      }),
+    },
+  });
+  for (const name of ["admin", "unsubscribe", "email-events"]) {
+    const route = plugin.routes[name].handler;
+    plugin.routes[name].handler = (ctx) => route(faulty(runtime(ctx)));
+  }
   const hook = plugin.hooks.cron.handler;
-  plugin.hooks.cron.handler = (event, ctx) => hook(event, runtime(ctx));
+  plugin.hooks.cron.handler = (event, ctx) => hook(event, faulty(runtime(ctx)));
   const manager = new PluginManager({ db });
   manager.register(plugin);
   await manager.activate(PLUGIN_ID);
@@ -80,6 +97,28 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
   const subscribers = storage("subscribers");
   const deliveries = storage("deliveries");
   const sends = storage("sends");
+  const cleanups = storage("cleanups");
+
+  /** A button press on a signed unsubscribe link, as the page or a mail program makes it. */
+  const unsubscribe = async (subscriber, newsletter = null) => {
+    const [vault] = await openVaults();
+    const links = await unsubscribeLinks(vault, { url: (path) => SITE + path, pagePath: "/newsletter" }, { subscriber, newsletter });
+    const token = new URL(links.url).searchParams.get("unsubscribe");
+    const result = await manager.invokeRoute(PLUGIN_ID, "unsubscribe", {
+      request: new Request(`${SITE}/_emdash/api/plugins/${PLUGIN_ID}/unsubscribe?token=${token}`, { method: "POST" }),
+    });
+    assert.ok(result.success, JSON.stringify(result.error));
+    return result.data.status;
+  };
+  /** A report from the email service; the fake transport believes its body. */
+  const report = async (address, type) => {
+    const result = await manager.invokeRoute(PLUGIN_ID, "email-events", {
+      request: new Request(`${SITE}/_emdash/api/plugins/${PLUGIN_ID}/email-events?transport=fake`, { method: "POST" }),
+      body: new TextEncoder().encode(JSON.stringify([{ address, type }])),
+    });
+    assert.ok(result.success, JSON.stringify(result.error));
+    return result.data.status;
+  };
 
   const admin = async (body) => {
     const result = await manager.invokeRoute(PLUGIN_ID, "admin", {
@@ -167,6 +206,11 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
     subscribers,
     deliveries,
     sends,
+    cleanups,
+    fault,
+    unsubscribe,
+    report,
+    queued: async () => (await cleanups.query({ limit: 100 })).items,
     send,
     run,
     drain,
@@ -697,7 +741,7 @@ test("erasing never lets a round-up be sent to them twice", async () => {
   await s.sends.put(campaign, { ...data, status: "cancelled", cursor: null });
   assert.equal((await s.person("erase", ONE)).toast.message, "Erased.");
   const [kept] = await deliveryFor(s, id);
-  assert.deepEqual(kept.data, { campaign, state: "sent" });
+  assert.deepEqual(kept.data, { campaign, state: "sent", cut: true });
   s.clock.now += 60_000;
   await subscribeAgain(s, ONE);
   s.clock.now += 60_000;
@@ -749,11 +793,177 @@ test("a claim a dead run left is not cut down before the send has noticed it", a
   assert.equal((await s.send()).data.status, "paused");
   assert.equal((await s.person("erase", ONE)).toast.message, "Erased.");
   const [kept] = await deliveryFor(s, id);
-  assert.deepEqual(Object.keys(kept.data).sort(), ["campaign", "state"]);
+  assert.deepEqual(Object.keys(kept.data).sort(), ["campaign", "cut", "state"]);
 });
 
 test("erasing an address never held records nothing about it", async () => {
   const s = await site();
   assert.equal((await s.person("erase", "never@example.org")).toast.message, "There was nothing to erase.");
   assert.deepEqual((await s.subscribers.query({ limit: 10 })).items, []);
+});
+
+const reporting = () => createFakeTransport({ webhook: async ({ body }) => JSON.parse(body) });
+const BOTH = { weekly: WEEKLY, extra: WEEKLY };
+
+/** Sends the post to one newsletter and waits for it to finish. */
+async function sendTo(s, newsletter) {
+  const approve = s.buttons(await s.preview({ post: s.post.id, newsletter })).find((b) => b.action_id === "approve");
+  await s.press("approve", approve.value);
+  for (let i = 0; i < 20 && (await s.sends.get(`${newsletter}.${s.post.id}`)).status === "sending"; i++) await s.run();
+}
+
+/** A finished send's records put straight in, for one subscriber. */
+async function finishedSends(s, subscriber, count) {
+  const { data } = await s.send();
+  for (let i = 0; i < count; i++) {
+    const campaign = `weekly.old-${i}`;
+    await s.sends.put(campaign, { ...data, status: "sent" });
+    await s.deliveries.put(`${campaign}/${subscriber}`, { campaign, state: "sent", at: new Date(s.clock.now).toISOString() });
+  }
+}
+
+test("unsubscribing from all by link deletes their records of finished sends, and no one else's", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE, BOTH);
+  await s.subscribe("two@example.org");
+  await sendTo(s, "weekly");
+  await sendTo(s, "extra");
+  assert.equal(await s.unsubscribe(id), 200);
+  assert.deepEqual(await deliveryFor(s, id), []);
+  assert.equal((await s.deliveries.query({ limit: 100 })).items.length, 1);
+  assert.deepEqual(await s.queued(), []);
+  assert.equal(await s.unsubscribe(id), 200, "again");
+});
+
+test("unsubscribing from one newsletter deletes only that one's records, until it is the last", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE, BOTH);
+  await sendTo(s, "weekly");
+  await sendTo(s, "extra");
+  await s.unsubscribe(id, "weekly");
+  assert.deepEqual((await deliveryFor(s, id)).map((d) => d.data.campaign), [`extra.${s.post.id}`]);
+  assert.deepEqual(Object.keys((await s.subscribers.get(id)).subscriptions), ["extra"]);
+  await s.unsubscribe(id, "extra");
+  assert.deepEqual(await deliveryFor(s, id), []);
+});
+
+test("a service's unsubscribe report deletes the records; a bounce or complaint leaves them", async () => {
+  for (const [type, left] of [["unsubscribe", 0], ["bounce", 1], ["complaint", 1]]) {
+    const s = await site({ transport: reporting() });
+    const id = await s.subscribe(ONE);
+    await s.approve();
+    await s.drain();
+    assert.equal(await s.report(ONE, type), 200);
+    assert.equal((await deliveryFor(s, id)).length, left, type);
+  }
+});
+
+test("removing someone from the list deletes their records of finished sends", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  assert.equal((await s.person("remove", ONE)).toast.message, "Removed from the list.");
+  assert.deepEqual(await deliveryFor(s, id), []);
+});
+
+test("an unfinished send keeps the record without its time, nobody gets it twice, and it goes once finished", async () => {
+  const s = await site({ options: { sendBatchSize: 1 } });
+  const id = await s.subscribe(ONE);
+  await s.subscribe("two@example.org");
+  await s.approve();
+  await s.run();
+  const { id: campaign, data } = await s.send();
+  await s.sends.put(campaign, { ...data, status: "cancelled", cursor: null });
+  await s.unsubscribe(id);
+  const [kept] = await deliveryFor(s, id);
+  assert.deepEqual(kept.data, { campaign, state: "sent", cut: true });
+  assert.deepEqual(await s.queued(), []);
+  s.clock.now += 60_000;
+  await subscribeAgain(s, ONE);
+  s.clock.now += 60_000;
+  await s.approve();
+  await s.drain();
+  assert.equal((await s.send()).data.status, "sent");
+  assert.deepEqual(s.recipients(), ["one@example.org", "two@example.org"]);
+  assert.deepEqual(await deliveryFor(s, id), []);
+});
+
+test("an email on its way while they unsubscribe is dealt with by a later run", async () => {
+  let s;
+  let during;
+  const transport = createFakeTransport({
+    async send(message) {
+      during ??= await s.unsubscribe(id);
+      transport.sent.push({ message });
+      return {};
+    },
+  });
+  s = await site({ transport });
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  assert.equal(during, 200);
+  assert.equal((await s.send()).data.status, "sent");
+  assert.equal((await deliveryFor(s, id)).length, 1, "recorded when the send finished");
+  assert.equal((await s.queued()).length, 1);
+  s.clock.now += 60_000;
+  await s.run();
+  assert.deepEqual(await deliveryFor(s, id), []);
+  assert.deepEqual(await s.queued(), []);
+});
+
+test("an unsubscribe succeeds when its cleanup cannot run, which a later run does", async () => {
+  const s = await site({ transport: reporting() });
+  const id = await s.subscribe(ONE);
+  const two = await s.subscribe("two@example.org");
+  await s.approve();
+  await s.drain();
+  s.fault.deliveries = true;
+  assert.equal(await s.unsubscribe(id), 200);
+  assert.equal(await s.report("two@example.org", "unsubscribe"), 200);
+  assert.equal((await s.subscribers.get(id)).status, "unsubscribed");
+  assert.equal((await s.queued()).length, 2);
+  await s.run();
+  assert.equal((await s.queued()).length, 2, "kept after failing again");
+  s.fault.deliveries = false;
+  s.clock.now += 60 * 60_000;
+  await s.run();
+  assert.deepEqual(await deliveryFor(s, id), []);
+  assert.deepEqual(await deliveryFor(s, two), []);
+  assert.deepEqual(await s.queued(), []);
+  assert.ok(s.logs.some((line) => line.includes("cleanup failed")));
+  assert.ok(s.logs.every((line) => !line.includes(id) && !line.includes(ONE)));
+});
+
+test("a long history is cleared a few records at a time", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  await finishedSends(s, id, 30);
+  await s.unsubscribe(id);
+  assert.equal((await deliveryFor(s, id)).length, 31 - 10);
+  await s.run();
+  assert.equal((await deliveryFor(s, id)).length, 31 - 10 - 12);
+  s.clock.now += 60_000;
+  await s.run();
+  assert.deepEqual(await deliveryFor(s, id), []);
+  assert.deepEqual(await s.queued(), []);
+});
+
+test("a cleanup taken up after they subscribed again leaves what was sent since", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  s.fault.deliveries = true;
+  await s.unsubscribe(id);
+  s.fault.deliveries = false;
+  s.clock.now += 60_000;
+  const campaign = "weekly.since";
+  await s.sends.put(campaign, (await s.send()).data);
+  await s.deliveries.put(`${campaign}/${id}`, { campaign, state: "sent", at: new Date(s.clock.now).toISOString() });
+  await s.run();
+  assert.deepEqual((await deliveryFor(s, id)).map((d) => d.data.campaign), [campaign]);
 });
