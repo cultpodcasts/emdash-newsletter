@@ -2,7 +2,7 @@
 
 Resend email transport for the [EmDash newsletter plugin](https://github.com/cultpodcasts/emdash-newsletter#readme). It sends the plugin's signup emails, one [`POST /emails`](https://resend.com/docs/api-reference/emails/send-email) request each.
 
-**In development. It has never been run against Resend** ([what that leaves untested](#what-is-untested)). It does not send newsletters, not even [test sends](../../README.md#round-up-preview-and-test-send), or handle bounces and complaints.
+**In development. It has never been run against Resend** ([what that leaves untested](#what-is-untested)). It does not send newsletters, not even [test sends](../../README.md#round-up-preview-and-test-send), but it [handles bounces and complaints](#bounces-and-complaints) from its signup email.
 
 ## Use
 
@@ -26,6 +26,7 @@ In the admin, open **Plugins**, then the newsletter plugin's settings. The From 
 | Setting | Needed | |
 |---------|--------|-|
 | Resend: API key | Yes | From the **API Keys** page. A `secret` setting: EmDash stores it encrypted. Enter it only here. |
+| Resend: Webhook signing secret | For bounce reports | Of its [webhook](#bounces-and-complaints). A `secret` setting. |
 
 ## Set up Resend
 
@@ -33,6 +34,13 @@ In the admin, open **Plugins**, then the newsletter plugin's settings. The From 
 2. [Add and verify your sending domain](https://resend.com/docs/dashboard/domains/introduction), and use a From address on it. Without one, Resend's test domain only sends to your own account's address.
 3. **Leave click and open tracking off for that domain** (they are [off by default](https://resend.com/docs/dashboard/domains/tracking)). The transport cannot turn them off per message, and click tracking would rewrite confirmation and unsubscribe links, passing their tokens through Resend's tracking server.
 4. [Create an API key](https://resend.com/docs/create-an-api-key) with **Sending access**, restricted to that domain, and put it in the setting above.
+
+## Bounces and complaints
+
+1. In Resend, under **Webhooks**, add `https://your-site/_emdash/api/plugins/emdash-newsletter/email-events?transport=resend` for `email.bounced`, `email.complained` and `email.suppressed`.
+2. Put the webhook's signing secret (`whsec_...`) in the **Webhook signing secret** setting.
+
+Permanent bounces, suppressions and complaints suppress the address. A request must be signed with that secret and be at most 5 minutes old or ahead, so keep the server's clock right. Not tried with Resend.
 
 ## Terms and limits
 

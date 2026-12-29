@@ -63,6 +63,8 @@ export interface Subscriber {
 export interface Suppression {
   status: "unsubscribed";
   keyId: string;
+  /** Set when the email service reported it, rather than the person asking. */
+  reason?: "bounce" | "complaint";
 }
 
 export type SubscriberDocument = Subscriber | Suppression;

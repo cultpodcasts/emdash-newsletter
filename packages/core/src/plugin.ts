@@ -9,6 +9,7 @@ import {
 } from "emdash";
 import { resolveOptions, type NewsletterOptions } from "./options.js";
 import type { EmailTransport } from "./transport.js";
+import { EMAIL_EVENTS_MAX_BYTES, emailEvents } from "./email-events.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
 import { roundupAdmin, ROUNDUP_PAGE } from "./roundup.js";
 import {
@@ -233,6 +234,15 @@ export function createNewsletterPlugin(
         request: { body: "bytes", maxBytes: 4096 },
         response: "raw",
         handler: unsubscribeRoute,
+      },
+      // Bounce and complaint reports from the email service, which the transport authenticates.
+      "email-events": {
+        public: true,
+        methods: ["POST"],
+        // Any content type: SNS sends JSON as text/plain.
+        request: { body: "bytes", maxBytes: EMAIL_EVENTS_MAX_BYTES },
+        response: "raw",
+        handler: (ctx: RouteContext) => emailEvents(ctx, config),
       },
       // For the unsubscribe page: whether a link is this site's, and the newsletter's name. Changes nothing.
       "unsubscribe-info": {

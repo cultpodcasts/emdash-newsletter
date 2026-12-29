@@ -3,6 +3,9 @@
 // messages copy text from AWS, which can include email addresses.
 import type { EmailTransport, OutgoingEmail, TransportContext } from "@cultpodcasts/emdash-newsletter";
 import { AwsV4Signer } from "aws4fetch";
+import { snsWebhook } from "./events.js";
+
+export { publicKeyOf, SnsError } from "./events.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter-ses";
 
@@ -175,7 +178,8 @@ export function sesTransport(): EmailTransport {
     id: "ses",
     name: "Amazon SES",
     newsletters: true,
-    allowedHosts: SES_REGIONS.map(host),
+    // SES to send; SNS for the certificate and to confirm the subscription for bounce reports.
+    allowedHosts: [...SES_REGIONS.map(host), ...SES_REGIONS.map((region) => `sns.${region}.amazonaws.com`)],
     settings: {
       region: {
         type: "select",
@@ -186,10 +190,16 @@ export function sesTransport(): EmailTransport {
       accessKeyId: { type: "string", label: "Access key id", description: "Of an IAM user that may only send email." },
       secretAccessKey: { type: "secret", label: "Secret access key" },
       configurationSet: { type: "string", label: "Configuration set", description: "Optional." },
+      topicArn: {
+        type: "string",
+        label: "SNS topic ARN",
+        description: "Of the topic SES publishes bounces and complaints to. Reports from any other are refused.",
+      },
     },
     checkSettings(settings) {
       readSettings(settings);
     },
+    webhook: (request, context) => snsWebhook(request, context, SES_REGIONS),
     async send(message, { settings, fetch, signal }) {
       const { region, accessKeyId, secretAccessKey, configurationSet } = readSettings(settings);
       const signed = await new AwsV4Signer({

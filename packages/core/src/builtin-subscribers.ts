@@ -13,6 +13,7 @@ import {
   type Subscriber,
   type SubscriberDocument,
   type SubscriberStore,
+  type Suppression,
 } from "./subscribers.js";
 import type { Vault } from "./vault.js";
 
@@ -52,8 +53,34 @@ export function builtinSubscribers(
     return !!match && usedBy(match.data, usedTokenHash, now());
   };
 
+  /** Replaces a record with its suppression, or with `insert` makes one. False if there is none. */
+  const suppressAt = async (id: string, suppression: Suppression, insert: boolean) => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const current = await subscribers.getVersioned(id);
+      if (!current && !insert) return false;
+      if (current?.value.status === "unsubscribed") return true;
+      if ((await subscribers.compareAndSet(id, current?.revision ?? null, suppression)).applied) return true;
+    }
+    throw unavailable();
+  };
+
   return {
     isUsedToken,
+
+    async suppress(address, reason) {
+      if (!vaults.length) throw unavailable();
+      const suppression = (keyId: string): Suppression => ({
+        status: "unsubscribed",
+        keyId,
+        ...(reason === "unsubscribe" ? {} : { reason }),
+      });
+      // Every key: instances that disagreed about the first one may each have made a record.
+      let held = false;
+      for (const vault of vaults) {
+        held = (await suppressAt(await vault.idFor(address), suppression(vault.keyId), false)) || held;
+      }
+      if (!held) await suppressAt(await vaults[0]!.idFor(address), suppression(vaults[0]!.keyId), true);
+    },
 
     async signup({ email, newsletters: requested, source }) {
       if (!vaults.length) throw unavailable();

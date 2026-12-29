@@ -11,10 +11,11 @@ A newsletter signup plugin for [EmDash CMS](https://github.com/emdash-cms/emdash
 | Several newsletters | Sending newsletters to subscribers, with approval |
 | Signup by HTML form or JSON | Subscriber list in the admin |
 | Confirmation by email, consent records | Export and erasure of one person |
-| [Unsubscribing](#unsubscribing) by signed link | Bounce and complaint handling |
+| [Unsubscribing](#unsubscribing) by signed link | |
 | Deletion of unconfirmed signups | MCP tools |
 | Interface for email transports, and a fake one for tests | |
 | [Round-up preview and test send](#round-up-preview-and-test-send) | |
+| [Bounce and complaint reports](#bounces-and-complaints) (tested only with made-up reports) | |
 | Amazon SES, Postmark and Resend transports (tested only against a fake `fetch`) | |
 
 Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not been tried](#what-has-not-been-tried).
@@ -249,6 +250,22 @@ No sign-in is needed. The "already subscribed" email, the only one the plugin se
 - **One newsletter** removes that consent and any waiting request for it. The person can sign up for it again.
 - **All newsletters**, or the last one left, replaces the record with the keyed hash of the address, the key's id and the word `unsubscribed`. **Signing up that address again sends and records nothing**, though the form answers as usual. There is no way yet to lift this.
 
+## Bounces and complaints
+
+When the email service reports that an address cannot take email, or that its owner marked a message as spam, the plugin deletes what it holds about the address and keeps only its keyed hash, as for [unsubscribing from everything](#unsubscribing), with `reason` `bounce` or `complaint`. **That address is not emailed again**: not a confirmation either, and there is no way yet to lift it, even for a bounce caused by a fault since fixed. An address with no record is remembered the same way.
+
+The service posts reports to
+
+```
+https://your-site/_emdash/api/plugins/emdash-newsletter/email-events?transport=ses
+```
+
+(`postmark`, `resend`), which has to be set up at the service: see [Amazon SES](packages/ses/README.md#bounces-and-complaints), [Postmark](packages/postmark/README.md#bounces-and-complaints) or [Resend](packages/resend/README.md#bounces-and-complaints). **Until then nothing is suppressed**, and the plugin does not check or warn that it is set up.
+
+The route is public, so each transport accepts only what it can authenticate, with a setting entered in the admin. It answers `200` once done, `403` if the request is not authentic, `503` if it could not be handled and should be sent again (including a missing setting), and `404` for a transport without reports. Keep the setting of a transport you have stopped using until its reports have stopped. A per-visitor or bot rule in front of the plugin's routes must not block these requests.
+
+Only permanent bounces and complaints count; a full mailbox or a delay changes nothing. A mail provider that does not tell the service about complaints gives the plugin nothing to act on.
+
 ## Scheduled purge
 
 A signup that is never confirmed is deleted within 7 days, and usually sooner once its link has expired. The hash of a used token is removed once its link has expired. An EmDash plugin task does both every 15 minutes, working for at most 20 seconds and leaving any rest to the next run; used-token hashes come last. The task is created by the first signup.
@@ -284,7 +301,7 @@ The `subscribers` collection holds one document per address:
 - after a confirmation, a hash of the used token and the expiry its link had, so that opening it again says "already confirmed";
 - what the resend limits need: times of recent emails, newsletters just asked for, and whether the last send failed.
 
-After [unsubscribing from everything](#unsubscribing) the document holds only `status: "unsubscribed"` and which key was used.
+After [unsubscribing from everything](#unsubscribing) the document holds only `status: "unsubscribed"` and which key was used, plus `reason` after a [bounce or complaint](#bounces-and-complaints).
 
 The `counters` collection holds one hourly total. The plugin stores no names, IP addresses or open or click tracking.
 
@@ -332,6 +349,8 @@ Set `newsletters: true` only if the service allows newsletters and `send` handle
 
 A transport may also have `checkSettings(settings)`, which throws when a setting is missing or malformed (it may be `async`, and reject). Signup is then answered `UNAVAILABLE` before anything is stored or counted, and the log has the error's `name`, which must not contain a setting's value.
 
+A transport may also have `webhook(request, context)`, for [bounce and complaint reports](#bounces-and-complaints). It gets the request's headers and body and returns `{ address, type }` for each address to stop emailing, `type` being `bounce` (permanent ones only), `complaint` or `unsubscribe`. **It must authenticate the request first**, and throw an error with `rejected: true` if it cannot.
+
 ## Testing
 
 `createFakeTransport()` keeps messages in memory and sends nothing:
@@ -364,7 +383,7 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 - Cloudflare Workers, including the Cron Trigger and D1.
 - The "Already confirmed" check on opening a link in a running Astro site; the tests stand in for `locals.emdash`.
 - Postgres and libSQL. The plugin uses only EmDash's plugin storage and settings, so it is not tied to a database, but only SQLite has been run.
-- Any real email service, including Amazon SES, Postmark and Resend.
+- Any real email service, including Amazon SES, Postmark and Resend, and their bounce and complaint reports.
 - The Round-up page in a running admin, and how the newsletter looks in real mail programs, on phones or in dark mode.
 - Installing from GitHub Packages; the publish workflow has never run.
 - EmDash versions other than 1.8.0.

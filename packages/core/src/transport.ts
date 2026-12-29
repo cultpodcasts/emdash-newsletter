@@ -33,6 +33,25 @@ export interface TransportContext {
   signal: AbortSignal;
 }
 
+/** Why a service says to stop emailing an address. */
+export interface DeliveryEvent {
+  address: string;
+  /** "bounce" is a permanent failure only; "unsubscribe" is one made at the service. */
+  type: "bounce" | "complaint" | "unsubscribe";
+}
+
+/** A request from the service to the plugin's public `email-events` route. Nothing in it is trusted yet. */
+export interface WebhookRequest {
+  headers: Headers;
+  /** Exactly as received, for signatures made over it. */
+  body: string;
+}
+
+export interface WebhookContext extends TransportContext {
+  /** The time, for refusing old signed requests. */
+  now: number;
+}
+
 /** A delivery service. A transport is passed to `createNewsletterPlugin`. */
 export interface EmailTransport {
   /** Lower-case letters, digits and hyphens. Saved in the settings, so never change it. */
@@ -56,4 +75,13 @@ export interface EmailTransport {
   checkSettings?(settings: TransportContext["settings"]): void | Promise<void>;
   /** Resolves once the service accepted the message; throws otherwise. */
   send(message: OutgoingEmail, context: TransportContext): Promise<SendResult>;
+  /**
+   * Handles the service's bounce and complaint reports. It must verify that the request is from the
+   * service, and for this site's account, before acting on anything in it. Returns the addresses to
+   * stop emailing, or none for a request that names none.
+   *
+   * Throw an error with `rejected: true` for a request that is not authentic, which is answered 403
+   * and may be dropped by the service. Any other error is answered 503, so that it is sent again.
+   */
+  webhook?(request: WebhookRequest, context: WebhookContext): Promise<DeliveryEvent[]>;
 }
