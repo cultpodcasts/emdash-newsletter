@@ -19,6 +19,7 @@ const EMAIL = "reader@example.org";
 const key = () => `emdash_enc_v1_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}`;
 const KEY = key();
 process.env.EMDASH_ENCRYPTION_KEY = KEY;
+const ADMIN = { id: "admin-1", email: "admin@example.com", name: "Admin", role: 50, createdAt: new Date().toISOString() };
 
 async function site() {
   const fake = createFakeTransport();
@@ -47,7 +48,11 @@ async function site() {
   const store = new PluginStorageRepository(db, PLUGIN_ID, "subscribers", plugin.storage.subscribers.indexes);
   const invoke = async (route, body) => {
     const result = await manager.invokeRoute(PLUGIN_ID, route, {
-      request: new Request(`${SITE}/_emdash/api/plugins/${PLUGIN_ID}/${route}`, { method: "POST" }),
+      request: new Request(`${SITE}/_emdash/api/plugins/${PLUGIN_ID}/${route}`, {
+        method: "POST",
+        headers: { "x-emdash-request": "1" },
+      }),
+      user: ADMIN,
       body,
     });
     assert.ok(result.success, JSON.stringify(result.error));

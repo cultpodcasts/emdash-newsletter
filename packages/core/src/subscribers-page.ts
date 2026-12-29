@@ -4,12 +4,14 @@
  * admin can undo it. Nothing here adds or confirms anyone, and no address that unsubscribed, bounced
  * or complained is listed. It is served by the plugin's private `admin` route, like the Round-up
  * page. Addresses travel in request and response bodies only, and are never logged.
+ * Anyone but a signed-in person (see caller.ts) is shown the counts and can do nothing else.
  */
 import type { RouteContext } from "emdash";
 import { banner, record, type Block } from "./blocks.js";
+import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
 import type { ResolvedOptions } from "./options.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
-import type { Held, SubscriberProvider } from "./subscriber-provider.js";
+import type { Counts, Held, SubscriberProvider } from "./subscriber-provider.js";
 import { openVaults } from "./vault.js";
 
 export const SUBSCRIBERS_PAGE = { path: "/subscribers", label: "Subscribers" };
@@ -27,6 +29,15 @@ const LOOKUP: Block = {
 const BACK: Block = { type: "actions", elements: [{ type: "button", action_id: "back", label: "Back to the list" }] };
 
 const day = (time: string) => time.slice(0, 10);
+
+const stats = ({ confirmed, unconfirmed, notEmailed }: Counts): Block => ({
+  type: "stats",
+  items: [
+    { label: "Confirmed", value: confirmed },
+    { label: "Not confirmed yet", value: unconfirmed },
+    { label: "Not emailed", value: notEmailed },
+  ],
+});
 
 const nameOf = (id: string, { newsletters }: ResolvedOptions) => newsletters.find((n) => n.id === id)?.name ?? id;
 
@@ -50,14 +61,7 @@ async function list(subscribers: SubscriberProvider, options: ResolvedOptions, c
   return {
     blocks: [
       HEADER,
-      {
-        type: "stats",
-        items: [
-          { label: "Confirmed", value: counts.confirmed },
-          { label: "Not confirmed yet", value: counts.unconfirmed },
-          { label: "Not emailed", value: counts.notEmailed },
-        ],
-      },
+      stats(counts),
       {
         type: "context",
         text: "Newest first. Addresses that unsubscribed, bounced or complained are not listed: look one up on the Suppressions page. Admins cannot add anyone: people sign up and confirm for themselves.",
@@ -174,6 +178,10 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
       return { blocks: [HEADER, banner("Subscribers", "Set EMDASH_ENCRYPTION_KEY first.", "error")] };
     }
     const subscribers = config.subscribers(ctx, { vaults });
+    // Before the action is looked at: nothing below this is for a token.
+    if (!isSignedInPerson(ctx)) {
+      return { blocks: [HEADER, stats(await subscribers.counts()), banner("Counts only", COUNTS_ONLY, "default")] };
+    }
     if (action === "lookup" || action === "view" || action === "remove") {
       let address: string;
       try {

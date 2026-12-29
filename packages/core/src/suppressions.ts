@@ -7,6 +7,7 @@
  */
 import type { RouteContext } from "emdash";
 import { banner, record, type Block } from "./blocks.js";
+import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
 import type { Standing, SubscriberProvider } from "./subscriber-provider.js";
 import type { Report } from "./subscribers.js";
@@ -94,6 +95,10 @@ async function show(subscribers: SubscriberProvider, address: string): Promise<R
 
 /** Handles a Block Kit interaction on the Suppressions page. */
 export async function suppressionsAdmin(ctx: RouteContext, config: SignupConfig): Promise<Response> {
+  // Every lookup and lift is about one person, and there is nothing to count here.
+  if (!isSignedInPerson(ctx)) {
+    return { blocks: [{ type: "header", text: "Suppressions" }, banner("Signed-in admins only", COUNTS_ONLY, "default")] };
+  }
   const input = record(ctx.input);
   const action = input["action_id"];
   if (action !== "lookup" && action !== "lift") return page();
