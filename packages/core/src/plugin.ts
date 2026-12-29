@@ -11,6 +11,7 @@ import { resolveOptions, type NewsletterOptions } from "./options.js";
 import type { EmailTransport } from "./transport.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
 import { roundupAdmin, ROUNDUP_PAGE } from "./roundup.js";
+import { DELIVERY_INDEXES, runSend, SEND_INDEXES, SEND_TASK } from "./send.js";
 import {
   confirm,
   errorName,
@@ -57,6 +58,8 @@ export interface PluginDependencies {
   sendTimeoutMs?: number;
   /** How long one scheduled purge run works before leaving the rest to the next. Defaults to 20 seconds. */
   purgeBudgetMs?: number;
+  /** How long one run of a send starts new emails. Defaults to 20 seconds. */
+  sendBudgetMs?: number;
 }
 
 interface FormEntry {
@@ -100,7 +103,7 @@ function settingsSchema(transports: EmailTransport[]): Record<string, SettingFie
 
 export function createNewsletterPlugin(
   options: NewsletterOptions = {},
-  { transports = [], now = Date.now, sendTimeoutMs = 10_000, purgeBudgetMs = 20_000 }: PluginDependencies = {},
+  { transports = [], now = Date.now, sendTimeoutMs = 10_000, purgeBudgetMs = 20_000, sendBudgetMs = 20_000 }: PluginDependencies = {},
 ): ResolvedPlugin {
   const ids = transports.map(({ id }) => id);
   if (ids.some((id) => !/^[a-z0-9-]+$/.test(id)) || new Set(ids).size !== ids.length) {
@@ -114,6 +117,7 @@ export function createNewsletterPlugin(
     now,
     sendTimeoutMs,
     purgeBudgetMs,
+    sendBudgetMs,
   };
   const allowedHosts = [...new Set(transports.flatMap((transport) => transport.allowedHosts ?? []))];
 
@@ -166,15 +170,17 @@ export function createNewsletterPlugin(
     storage: {
       subscribers: { indexes: SUBSCRIBER_INDEXES },
       counters: { indexes: COUNTER_INDEXES },
+      sends: { indexes: SEND_INDEXES },
+      deliveries: { indexes: DELIVERY_INDEXES },
     },
     admin: { settingsSchema: settingsSchema(transports), pages: [ROUNDUP_PAGE] },
     hooks: {
       cron: {
         // EmDash's default is 5 seconds. A run stops itself well before this.
-        timeout: purgeBudgetMs + 10_000,
+        timeout: Math.max(purgeBudgetMs, sendBudgetMs + sendTimeoutMs) + 10_000,
         handler: async (event, ctx) => {
-          if (event.name !== PURGE_TASK) return;
-          await config.subscribers(ctx).purge({ budgetMs: purgeBudgetMs });
+          if (event.name === PURGE_TASK) await config.subscribers(ctx).purge({ budgetMs: purgeBudgetMs });
+          if (event.name === SEND_TASK) await runSend(ctx, config);
         },
       },
     },

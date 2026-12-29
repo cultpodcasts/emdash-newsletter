@@ -1,0 +1,457 @@
+// Approval and the real send, through EmDash's PluginManager with an in-memory database. The fake
+// transport sends nothing.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createNewsletterPlugin, PLUGIN_ID } from "@cultpodcasts/emdash-newsletter";
+import { createFakeTransport } from "@cultpodcasts/emdash-newsletter/testing";
+import { validateBlocks } from "@emdash-cms/blocks/server";
+import { ContentRepository, PluginManager, SchemaRegistry } from "emdash";
+import { runMigrations } from "emdash/db";
+import { createDialect } from "emdash/db/sqlite";
+import { createSettingsAccess, OptionsRepository, PluginStorageRepository } from "emdash/internal/plugins/host";
+import { Kysely } from "kysely";
+import { openVaults } from "../packages/core/dist/vault.js";
+
+const SITE = "https://news.example.com";
+const APPROVED_AT = Date.parse("2030-01-02T00:00:00Z");
+process.env.EMDASH_ENCRYPTION_KEY = `emdash_enc_v1_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}`;
+
+const block = (text) => ({
+  _type: "block",
+  _key: crypto.randomUUID(),
+  style: "normal",
+  markDefs: [],
+  children: [{ _type: "span", _key: crypto.randomUUID(), text, marks: [] }],
+});
+const SETTINGS = { fromAddress: "news@example.com", testAddress: "editor@example.org", postalAddress: "1 Example Street" };
+const WEEKLY = { confirmedAt: "2030-01-01T00:00:00.000Z" };
+
+async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, sendBudgetMs, cronMissing = false } = {}) {
+  const fake = transport ?? createFakeTransport();
+  const clock = { now: APPROVED_AT };
+  const logs = [];
+  const scheduled = [];
+  const db = new Kysely({ dialect: createDialect({ url: ":memory:" }) });
+  await runMigrations(db);
+  const registry = new SchemaRegistry(db);
+  await registry.createCollection({ slug: "posts", label: "Posts", urlPattern: "/posts/{slug}" });
+  await registry.createField("posts", { slug: "title", label: "Title", type: "string" });
+  await registry.createField("posts", { slug: "content", label: "Content", type: "portableText" });
+  const content = new ContentRepository(db);
+  const post = await content.create({
+    type: "posts",
+    slug: "week-1",
+    status: "published",
+    data: { title: "Weekly summary", content: [block("The first words")] },
+    publishedAt: "2030-01-01T00:00:00.000Z",
+  });
+
+  const plugin = createNewsletterPlugin(
+    { newsletters: [{ id: "weekly", name: "Weekly round-up" }, { id: "extra", name: "Extra" }], ...options },
+    { transports: [fake], now: () => clock.now, sendBudgetMs },
+  );
+  const record = (level) => (message, data) => logs.push(`${level} ${message} ${JSON.stringify(data)}`);
+  const cron = {
+    list: async () => scheduled,
+    schedule: async (name, { schedule }) => scheduled.push({ name, schedule }),
+  };
+  // PluginManager has no site URL, site name or cron; the EmDash runtime does.
+  const runtime = (ctx) => ({
+    ...ctx,
+    content: ctx.content && { ...ctx.content, getPublicUrl: async () => `${siteUrl}/posts/week-1` },
+    site: { ...ctx.site, name: "Example News", url: siteUrl },
+    url: (path) => siteUrl + path,
+    log: { debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") },
+    cron: cronMissing ? undefined : cron,
+  });
+  const route = plugin.routes.admin.handler;
+  plugin.routes.admin.handler = (ctx) => route(runtime(ctx));
+  const hook = plugin.hooks.cron.handler;
+  plugin.hooks.cron.handler = (event, ctx) => hook(event, runtime(ctx));
+  const manager = new PluginManager({ db });
+  manager.register(plugin);
+  await manager.activate(PLUGIN_ID);
+  const access = createSettingsAccess(new OptionsRepository(db), PLUGIN_ID, plugin.admin.settingsSchema);
+  for (const [key, value] of Object.entries(settings)) await access.set(key, value);
+
+  const storage = (name) => new PluginStorageRepository(db, PLUGIN_ID, name, plugin.storage[name].indexes);
+  const subscribers = storage("subscribers");
+  const deliveries = storage("deliveries");
+  const sends = storage("sends");
+
+  const admin = async (body) => {
+    const result = await manager.invokeRoute(PLUGIN_ID, "admin", {
+      request: new Request(`${SITE}/_emdash/api/plugins/${PLUGIN_ID}/admin`, { method: "POST" }),
+      body,
+    });
+    assert.ok(result.success, JSON.stringify(result.error));
+    const checked = validateBlocks(result.data.blocks);
+    assert.ok(checked.valid, JSON.stringify(checked.errors));
+    return result.data;
+  };
+  const press = (action_id, value) => admin({ type: "block_action", action_id, value });
+  const choice = { post: post.id, newsletter: "weekly" };
+  const preview = (values = choice) => admin({ type: "form_submit", action_id: "preview", values });
+  const buttons = (response) => response.blocks.flatMap((b) => (b.type === "actions" ? b.elements : []));
+  const approveValue = async () => buttons(await preview()).find((b) => b.action_id === "approve")?.value;
+
+  let next = 0;
+  /** A subscriber record as confirmation leaves it. */
+  const subscribe = async (email, subscriptions = { weekly: WEEKLY }, extra = {}) => {
+    const [vault] = await openVaults();
+    const id = await vault.idFor(email);
+    const at = new Date(Date.parse("2030-01-01T00:00:00Z") + next++ * 1000).toISOString();
+    await subscribers.put(id, {
+      email: await vault.seal(email, id),
+      keyId: vault.keyId,
+      status: "active",
+      createdAt: at,
+      updatedAt: at,
+      subscriptions,
+      pending: {},
+      emailTimes: [],
+      asked: [],
+      sendFailed: false,
+      ...extra,
+    });
+    return id;
+  };
+  const subscribeMany = async (count) => {
+    for (let i = 0; i < count; i++) await subscribe(`reader${i}@example.org`);
+  };
+  const run = () => manager.invokeCronHook(PLUGIN_ID, { name: "send-roundup", scheduledAt: new Date().toISOString() });
+  const send = async () => (await sends.query({})).items[0];
+  /** Runs the task until the send is no longer sending. */
+  const drain = async () => {
+    for (let i = 0; i < 50 && (await send()).data.status === "sending"; i++) await run();
+  };
+  return {
+    fake,
+    clock,
+    logs,
+    scheduled,
+    plugin,
+    content,
+    post,
+    access,
+    admin,
+    press,
+    preview,
+    buttons,
+    approveValue,
+    approve: async () => press("approve", await approveValue()),
+    subscribe,
+    subscribeMany,
+    subscribers,
+    deliveries,
+    sends,
+    send,
+    run,
+    drain,
+    recipients: () => fake.sent.map(({ message }) => message.to).sort(),
+    states: async () => (await deliveries.query({ limit: 100 })).items.map(({ data }) => data.state).sort(),
+  };
+}
+
+const readers = (count) => Array.from({ length: count }, (_, i) => `reader${i}@example.org`).sort();
+
+test("approval records the send, sends nothing itself, and schedules the task", async () => {
+  const s = await site();
+  await s.subscribeMany(2);
+  const preview = await s.preview();
+  const approve = s.buttons(preview).find((b) => b.action_id === "approve");
+  assert.ok(approve.confirm, "asks before sending");
+  const response = await s.press("approve", approve.value);
+  assert.equal(response.toast.type, "success");
+  assert.equal(s.fake.sent.length, 0);
+  assert.deepEqual(s.scheduled, [{ name: "send-roundup", schedule: "* * * * *" }]);
+  assert.equal((await s.send()).data.status, "sending");
+  assert.ok(!s.buttons(response).some((b) => b.action_id === "approve"), "no second approval offered");
+});
+
+test("each confirmed subscriber is sent HTML and text, with their own unsubscribe links and headers", async () => {
+  const s = await site();
+  const id = await s.subscribe("one@example.org");
+  await s.subscribe("two@example.org");
+  await s.approve();
+  await s.drain();
+  assert.deepEqual(s.recipients(), ["one@example.org", "two@example.org"]);
+  const { message } = s.fake.sent.find((item) => item.message.to === "one@example.org");
+  assert.equal(message.newsletter, true);
+  assert.equal(message.subject, "Weekly summary");
+  for (const part of [message.text, message.html]) {
+    assert.ok(part.includes(`?unsubscribe=u1.${id}.weekly.`), "this newsletter");
+    assert.ok(part.includes(`?unsubscribe=u1.${id}._all.`), "all newsletters");
+    assert.ok(part.includes("The first words"));
+    assert.ok(part.includes("1 Example Street"));
+  }
+  assert.ok(message.headers["List-Unsubscribe"].includes(`u1.${id}.weekly.`));
+  assert.equal(message.headers["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click");
+  assert.equal((await s.send()).data.status, "sent");
+});
+
+test("approval is refused once the email would differ from the preview", async () => {
+  for (const change of [
+    (s) => s.content.update("posts", s.post.id, { data: { title: "Weekly summary", content: [block("Other words")] } }),
+    (s) => s.content.update("posts", s.post.id, { data: { title: "Another title" } }),
+    (s) => s.access.set("postalAddress", "2 Example Street"),
+    (s) => s.access.set("fromAddress", "other@example.com"),
+  ]) {
+    const s = await site();
+    const value = await s.approveValue();
+    await change(s);
+    const response = await s.press("approve", value);
+    assert.match(response.toast.message, /changed since that preview/);
+    assert.equal(await s.send(), undefined);
+  }
+  const s = await site();
+  const value = await s.approveValue();
+  for (const digest of [undefined, "", "0".repeat(64)]) {
+    assert.equal((await s.press("approve", { ...value, digest })).toast.type, "error");
+  }
+  assert.equal((await s.press("approve", { ...value, newsletter: "extra" })).toast.type, "error");
+  assert.equal(await s.send(), undefined);
+});
+
+test("what was approved is what goes out, even if the post is edited afterwards", async () => {
+  const s = await site();
+  await s.subscribeMany(1);
+  await s.approve();
+  await s.content.update("posts", s.post.id, { data: { title: "Rewritten", content: [block("Never approved")] } });
+  await s.drain();
+  const { message } = s.fake.sent[0];
+  assert.equal(message.subject, "Weekly summary");
+  assert.ok(message.text.includes("The first words") && !message.text.includes("Never approved"));
+});
+
+test("approval is not offered without a postal address, https, or a newsletter transport", async () => {
+  for (const given of [
+    { settings: { fromAddress: "news@example.com" } },
+    { siteUrl: "http://news.example.com" },
+    { transport: createFakeTransport({ newsletters: false }) },
+    { settings: { postalAddress: "1 Example Street" } },
+  ]) {
+    const s = await site(given);
+    const response = await s.preview();
+    assert.ok(!s.buttons(response).some((b) => b.action_id === "approve"), JSON.stringify(given));
+    assert.ok(response.blocks.some((b) => b.title === "Cannot be sent to subscribers yet"));
+  }
+});
+
+test("approving twice, even at once, makes one send and one email each", async () => {
+  const s = await site();
+  await s.subscribeMany(3);
+  const value = await s.approveValue();
+  const responses = await Promise.all([s.press("approve", value), s.press("approve", value)]);
+  assert.deepEqual(responses.map((r) => r.toast.type).sort(), ["error", "success"]);
+  await s.drain();
+  assert.equal((await s.press("approve", value)).toast.type, "error");
+  await s.run();
+  assert.deepEqual(s.recipients(), readers(3));
+});
+
+test("batches carry on where they left off", async () => {
+  const s = await site({ options: { sendBatchSize: 2 } });
+  await s.subscribeMany(5);
+  await s.approve();
+  await s.run();
+  assert.equal(s.fake.sent.length, 2);
+  await s.run();
+  assert.equal(s.fake.sent.length, 4);
+  await s.run();
+  assert.equal((await s.send()).data.status, "sent");
+  await s.run();
+  assert.deepEqual(s.recipients(), readers(5));
+});
+
+test("a run that runs out of time leaves the rest to the next", async () => {
+  const s = await site({ sendBudgetMs: 0 });
+  await s.subscribeMany(3);
+  await s.approve();
+  await s.run();
+  assert.equal(s.fake.sent.length, 1);
+  await s.drain();
+  assert.deepEqual(s.recipients(), readers(3));
+});
+
+test("runs at the same time, and a lost cursor, send nobody twice", async () => {
+  const s = await site();
+  await s.subscribeMany(6);
+  await s.approve();
+  await Promise.all([s.run(), s.run(), s.press("send_batch", { id: (await s.send()).id })]);
+  await s.drain();
+  assert.deepEqual(s.recipients(), readers(6));
+
+  // As if the run had died after sending but before saving where it got to, lease and all.
+  const { id, data } = await s.send();
+  await s.sends.put(id, { ...data, status: "sending", cursor: null, leaseUntil: 0 });
+  await s.drain();
+  assert.deepEqual(s.recipients(), readers(6));
+});
+
+test("an email whose outcome is not known is not sent again", async () => {
+  const s = await site();
+  const id = await s.subscribe("one@example.org");
+  await s.subscribe("two@example.org");
+  await s.approve();
+  const campaign = (await s.send()).id;
+  // Left by a run that stopped between claiming and finishing.
+  await s.deliveries.put(`${campaign}/${id}`, { campaign, state: "sending", at: new Date().toISOString() });
+  await s.drain();
+  assert.deepEqual(s.recipients(), ["two@example.org"]);
+  const page = await s.admin({ type: "page_load", page: "/roundup" });
+  const fields = page.blocks.find((b) => b.type === "fields").fields;
+  assert.equal(fields.find((f) => f.label === "Outcome not known").value, "1");
+});
+
+test("only those subscribed both at approval and at send time are sent it", async () => {
+  const s = await site({ options: { sendBatchSize: 1 } });
+  await s.subscribe("yes@example.org");
+  const leaving = await s.subscribe("left@example.org");
+  const gone = await s.subscribe("gone@example.org");
+  await s.subscribe("other@example.org", { extra: WEEKLY });
+  await s.subscribe("waiting@example.org", {}, { status: "pending" });
+  await s.subscribe("late@example.org", { weekly: { confirmedAt: "2030-01-03T00:00:00.000Z" } });
+  await s.approve();
+  await s.run();
+  // After approval and part way through: one leaves this newsletter, one unsubscribes from all.
+  const record = await s.subscribers.get(leaving);
+  await s.subscribers.put(leaving, { ...record, subscriptions: { extra: WEEKLY } });
+  await s.subscribers.put(gone, { status: "unsubscribed", keyId: record.keyId });
+  await s.drain();
+  assert.deepEqual(s.recipients(), ["yes@example.org"]);
+  assert.equal((await s.send()).data.status, "sent");
+});
+
+test("someone who unsubscribes while a batch is running is left out of it", async () => {
+  let s;
+  const transport = createFakeTransport({
+    async send(message) {
+      transport.sent.push({ message });
+      if (transport.sent.length === 1) {
+        const later = message.to === "one@example.org" ? "two@example.org" : "one@example.org";
+        const [vault] = await openVaults();
+        await s.subscribers.put(await vault.idFor(later), { status: "unsubscribed", keyId: vault.keyId });
+      }
+      return {};
+    },
+  });
+  s = await site({ transport });
+  await s.subscribe("one@example.org");
+  await s.subscribe("two@example.org");
+  await s.approve();
+  await s.drain();
+  assert.equal(transport.sent.length, 1);
+  assert.deepEqual(await s.states(), ["sent"]);
+});
+
+test("a refusal that may pass, such as sending too fast, is tried again later", async () => {
+  const s = await site();
+  await s.subscribeMany(3);
+  await s.approve();
+  let refusals = 2;
+  const real = s.fake.send;
+  s.fake.send = async (message, context) => {
+    if (refusals-- > 0) throw Object.assign(new Error("slow down"), { name: "TooFast", retryable: true });
+    return real(message, context);
+  };
+  await s.run();
+  assert.deepEqual(await s.states(), [], "no claim is left");
+  assert.match((await s.send()).data.problem, /TooFast/);
+  await s.drain();
+  assert.deepEqual(s.recipients(), readers(3));
+  assert.equal((await s.send()).data.problem, null);
+});
+
+test("a send that keeps being refused is paused, and can be resumed", async () => {
+  const s = await site();
+  await s.subscribeMany(2);
+  await s.approve();
+  const real = s.fake.send;
+  s.fake.send = async () => {
+    throw Object.assign(new Error("no"), { name: "Unauthorised", retryable: true });
+  };
+  for (let i = 0; i < 9; i++) await s.run();
+  assert.equal((await s.send()).data.status, "sending");
+  await s.run();
+  assert.equal((await s.send()).data.status, "paused");
+  await s.run();
+  s.fake.send = real;
+  assert.equal((await s.press("resume", { id: (await s.send()).id })).toast.type, "success");
+  await s.drain();
+  assert.deepEqual(s.recipients(), readers(2));
+});
+
+test("failures in a row pause the send, and failed recipients are not retried", async () => {
+  const s = await site({ options: { sendBatchSize: 10 } });
+  await s.subscribeMany(8);
+  // Bigger than the number of failures that pauses a send.
+  await s.approve();
+  s.fake.failing = true;
+  await s.run();
+  assert.equal((await s.send()).data.status, "paused");
+  assert.deepEqual(await s.states(), Array(5).fill("failed"));
+  s.fake.failing = false;
+  await s.press("resume", { id: (await s.send()).id });
+  await s.drain();
+  assert.equal(s.fake.sent.length, 3);
+  assert.equal((await s.send()).data.status, "sent");
+  assert.ok(!s.logs.join().includes("@example.org"), "no address is logged");
+});
+
+test("a cancelled send stops, and approving again does not repeat what went", async () => {
+  const s = await site({ options: { sendBatchSize: 2 } });
+  await s.subscribeMany(4);
+  await s.approve();
+  await s.run();
+  const { id } = await s.send();
+  assert.equal((await s.press("cancel", { id })).toast.type, "success");
+  await s.run();
+  assert.equal(s.fake.sent.length, 2);
+  assert.equal((await s.press("resume", { id })).toast.type, "error");
+  assert.equal((await s.approve()).toast.type, "success");
+  await s.drain();
+  assert.deepEqual(s.recipients(), readers(4));
+});
+
+test("cancelling while a batch runs stops it, and is not undone when it finishes", async () => {
+  let s;
+  const transport = createFakeTransport({
+    async send(message) {
+      transport.sent.push({ message });
+      if (transport.sent.length === 1) await s.press("cancel", { id: (await s.send()).id });
+      return {};
+    },
+  });
+  s = await site({ transport, options: { sendBatchSize: 2 } });
+  await s.subscribeMany(4);
+  await s.approve();
+  await s.run();
+  await s.run();
+  assert.equal((await s.send()).data.status, "cancelled");
+  assert.equal(transport.sent.length, 1, "the rest of the batch is not sent");
+  assert.deepEqual(await s.states(), ["sent"], "and is not left claimed");
+});
+
+test("changing the sender after approval pauses the send", async () => {
+  const s = await site();
+  await s.subscribeMany(2);
+  await s.approve();
+  await s.access.set("fromAddress", "someone-else@example.com");
+  await s.run();
+  assert.equal((await s.send()).data.status, "paused");
+  assert.equal(s.fake.sent.length, 0);
+});
+
+test("without the scheduler the approval says so, and batches can be sent by hand", async () => {
+  const s = await site({ cronMissing: true });
+  await s.subscribeMany(2);
+  const response = await s.approve();
+  assert.match(response.toast.message, /could not be scheduled/);
+  await s.press("send_batch", { id: (await s.send()).id });
+  assert.deepEqual(s.recipients(), readers(2));
+});
+
+test("the batch size is bounded", () => {
+  for (const sendBatchSize of [0, 101, 1.5]) assert.throws(() => createNewsletterPlugin({ sendBatchSize }), /sendBatchSize/);
+});

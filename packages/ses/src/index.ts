@@ -56,6 +56,8 @@ export class SesError extends Error {
     message: string,
     /** The HTTP status, if SES answered. */
     readonly status?: number,
+    /** SES refused it for a reason that is not the recipient, so the same email may go later. */
+    readonly retryable = false,
   ) {
     super(message);
     this.name = name;
@@ -135,8 +137,10 @@ async function failure(response: Response, message: OutgoingEmail): Promise<SesE
     const literal = `${prefix}${address}`.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     return new RegExp(`(?<![a-z0-9.!#$%&*+=?^_\`{|}~@-])${literal}(?![a-z0-9_@-]|\\.[a-z0-9])`).test(detail);
   };
-  const error = (name: string, explanation: string) =>
-    new SesError(name, `Amazon SES answered ${status} ${code}: ${explanation}`, status);
+  const error = (name: string, explanation: string, retryable = false) =>
+    new SesError(name, `Amazon SES answered ${status} ${code}: ${explanation}`, status, retryable);
+  // Refusals of the sender or the account, which say nothing about the recipient.
+  const account = ["AccountSuspendedException", "SendingPausedException", "MailFromDomainNotVerifiedException"];
 
   if (code === "MessageRejected" && mentions("not verified")) {
     if (namesAddress(message.to)) {
@@ -146,7 +150,7 @@ async function failure(response: Response, message: OutgoingEmail): Promise<SesE
       );
     }
     if (namesAddress(message.from.email)) {
-      return error("SesSenderNotVerified", "the From address or its domain is not verified in the chosen region");
+      return error("SesSenderNotVerified", "the From address or its domain is not verified in the chosen region", true);
     }
     return error("SesAddressNotVerified", "an address or domain is not verified in the chosen region");
   }
@@ -157,15 +161,18 @@ async function failure(response: Response, message: OutgoingEmail): Promise<SesE
         "the IAM policy does not allow sending with the recipient's verified identity, which the SES sandbox can also check",
       );
     }
-    return error("SesAccessDeniedException", "the IAM policy does not allow ses:SendEmail on a resource this send uses");
+    return error("SesAccessDeniedException", "the IAM policy does not allow ses:SendEmail on a resource this send uses", true);
   }
-  if (mentions("daily message quota exceeded")) return error("SesDailyQuotaExceeded", "the daily sending quota is used up");
-  if (mentions("maximum sending rate exceeded")) return error("SesSendRateExceeded", "sending too fast");
+  if (mentions("daily message quota exceeded")) {
+    return error("SesDailyQuotaExceeded", "the daily sending quota is used up", true);
+  }
+  if (mentions("maximum sending rate exceeded")) return error("SesSendRateExceeded", "sending too fast", true);
   return error(
     code.startsWith("Ses") ? code : `Ses${code}`,
     status === 403
       ? "check the access key id and secret access key, and the server's clock"
       : "see the SendEmail errors in the AWS documentation",
+    status === 403 || status === 429 || account.includes(code),
   );
 }
 

@@ -20,6 +20,8 @@ export class PostmarkError extends Error {
     readonly status?: number,
     /** Postmark's API error code, if it gave one. */
     readonly errorCode?: number,
+    /** Postmark refused it for a reason that is not the recipient, so the same email may go later. */
+    readonly retryable = false,
   ) {
     super(message);
     this.name = name;
@@ -86,6 +88,9 @@ const ERRORS: Record<number, [name: string, explanation: string]> = {
   413: ["PostmarkAccountNotApproved", "the account is not approved to send"],
 };
 
+/** Refusals of the token or the account: unauthorised, out of credits, not approved. */
+const ACCOUNT_CODES = [10, 405, 413];
+
 function failure(status: number, code: number | undefined): PostmarkError {
   const [name, explanation] =
     (code === undefined ? undefined : ERRORS[code]) ??
@@ -96,7 +101,8 @@ function failure(status: number, code: number | undefined): PostmarkError {
           "see the API error codes in Postmark's documentation",
         ]);
   const answered = code === undefined ? `${status}` : `${status} with error code ${code}`;
-  return new PostmarkError(name, `Postmark answered ${answered}: ${explanation}`, status, code);
+  const retryable = status === 401 || status === 429 || (code !== undefined && ACCOUNT_CODES.includes(code));
+  return new PostmarkError(name, `Postmark answered ${answered}: ${explanation}`, status, code, retryable);
 }
 
 /** A Postmark transport for `createNewsletterPlugin(options, { transports: [postmarkTransport()] })`. */

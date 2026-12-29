@@ -157,3 +157,17 @@ test("newsletters go on a broadcast stream, never the transactional one", async 
   }
   assert.equal(postmarkTransport().newsletters, true);
 });
+
+test("only refusals of the token or account, and rate limits, may be tried again", async () => {
+  for (const [status, body, retryable] of [
+    [401, { ErrorCode: 10 }, true],
+    [429, {}, true],
+    [422, { ErrorCode: 405 }, true],
+    [422, { ErrorCode: 413 }, true],
+    [422, { ErrorCode: 406 }, false],
+    [422, { ErrorCode: 300 }, false],
+    [500, {}, false],
+  ]) {
+    await assert.rejects(send({ response: () => answer(status, body) }), (error) => error.retryable === retryable);
+  }
+});
