@@ -573,7 +573,7 @@ test("the admin chooses the transport, which gets its own settings with secrets 
     transports: [first, second],
     settings: { fromAddress: "news@example.com", fromName: "News", transport: "second", second_key: "made-up-value" },
   });
-  assert.deepEqual(s.plugin.capabilities, ["network:request"]);
+  assert.deepEqual(s.plugin.capabilities, ["content:read", "network:request"]);
   assert.deepEqual(s.plugin.allowedHosts, ["api.example.com"]);
   assert.equal(s.plugin.admin.settingsSchema.second_key.type, "secret");
   assert.deepEqual(s.plugin.admin.settingsSchema.transport.options.map((o) => o.value), ["fake", "second"]);
@@ -658,10 +658,15 @@ test("an unexpected error still sends a form user to the page", async () => {
   assert.equal(await s.signupForm([["email", EMAIL], ["newsletter", "weekly"]]), "/newsletter?result=unavailable");
 });
 
-test("only the public signup, confirm, token and unsubscribe routes exist; all but the last POST only", async () => {
+test("the only public routes are signup, confirm, token and unsubscribe; all but the last POST only", async () => {
   const { plugin } = await site();
-  assert.deepEqual(Object.keys(plugin.routes).sort(), ["confirm", "signup", "signup-form", "token-status", "unsubscribe", "unsubscribe-info"]);
-  for (const [name, route] of Object.entries(plugin.routes)) {
+  assert.deepEqual(Object.keys(plugin.routes).sort(), ["admin", "confirm", "signup", "signup-form", "token-status", "unsubscribe", "unsubscribe-info"]);
+  const { admin, ...open } = plugin.routes;
+  // The admin pages' route: a signed-in user with plugins:manage, and EmDash's CSRF header.
+  assert.notEqual(admin.public, true);
+  assert.equal(admin.permission, "plugins:manage");
+  assert.deepEqual(admin.methods, ["POST"]);
+  for (const [name, route] of Object.entries(open)) {
     assert.equal(route.public, true);
     // Opening an unsubscribe address only redirects to the page.
     assert.deepEqual(route.methods, name === "unsubscribe" ? ["GET", "POST"] : ["POST"]);

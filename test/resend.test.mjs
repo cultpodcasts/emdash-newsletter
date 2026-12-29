@@ -130,3 +130,7 @@ test("the plugin accepts the transport and allows its host", () => {
   assert.deepEqual(plugin.allowedHosts, ["api.resend.com"]);
   assert.equal(plugin.admin.settingsSchema["resend_apiKey"].type, "secret");
 });
+
+test("does not offer to send newsletters", () => {
+  assert.ok(!resendTransport().newsletters);
+});

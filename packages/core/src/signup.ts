@@ -1,7 +1,7 @@
 import { PluginRouteError, type PluginContext, type RouteContext } from "emdash";
 import { alreadySubscribedMessage, confirmationMessage, type MessageBody, type MessageContext } from "./messages.js";
 import type { ResolvedOptions } from "./options.js";
-import type { EmailTransport } from "./transport.js";
+import type { EmailTransport, OutgoingEmail } from "./transport.js";
 import { hit, type Counters } from "./rate-limit.js";
 import {
   unavailable,
@@ -71,8 +71,11 @@ async function loadVaults(ctx: PluginContext): Promise<Vault[]> {
   }
 }
 
-/** The keys, transport and sender, or an error. Nothing is stored while any is missing or refused. */
-async function createMailer(ctx: RouteContext, config: SignupConfig) {
+/**
+ * The keys, transport and sender, or what is wrong with the set-up. `problem` names settings and
+ * error kinds only, never a setting's value.
+ */
+export async function loadMailer(ctx: RouteContext, config: SignupConfig) {
   const { transports } = config;
   const vaults = await loadVaults(ctx);
   const chosen = await ctx.settings.get<string>("transport");
@@ -87,21 +90,18 @@ async function createMailer(ctx: RouteContext, config: SignupConfig) {
       !transport && "email transport",
       !fromAddress && "from address",
     ].filter(Boolean);
-    ctx.log.error(`signup unavailable, missing: ${missing.join(", ")}`);
-    throw unavailable();
+    return { ok: false as const, problem: `missing: ${missing.join(", ")}` };
   }
   const settings: Record<string, unknown> = {};
   for (const key of Object.keys(transport.settings ?? {})) {
     settings[key] = await ctx.settings.get(`${transport.id}_${key}`);
   }
-  // Here, ahead of the rate limit and any storage, so that fixing a setting is enough to sign up.
   try {
     await transport.checkSettings?.(settings);
   } catch (error) {
-    ctx.log.error("signup unavailable, check the email transport's settings", { error: errorName(error) });
-    throw unavailable();
+    return { ok: false as const, problem: "check the email transport's settings", error: errorName(error) };
   }
-  const send = async (to: string, message: MessageBody, headers: Record<string, string> = {}) => {
+  const send = async (to: string, message: Omit<OutgoingEmail, "from" | "to">) => {
     const abort = new AbortController();
     const fetch = async (url: string, init?: RequestInit) => {
       if (!ctx.http) throw new Error(`${transport.id}: list its hosts in allowedHosts`);
@@ -115,14 +115,26 @@ async function createMailer(ctx: RouteContext, config: SignupConfig) {
       }, config.sendTimeoutMs);
     });
     const from = { email: fromAddress, ...(fromName ? { name: fromName } : {}) };
+    const { headers = {}, ...body } = message;
     try {
-      const email = { from, to, ...message, ...(Object.keys(headers).length ? { headers } : {}) };
+      const email = { from, to, ...body, ...(Object.keys(headers).length ? { headers } : {}) };
       await Promise.race([transport.send(email, { settings, fetch, signal: abort.signal }), timeout]);
     } finally {
       clearTimeout(timer);
     }
   };
-  return { vaults, send };
+  return { ok: true as const, vaults, transport, send };
+}
+
+/** A signup's mailer, or an error. Nothing is stored while anything is missing or refused. */
+async function createMailer(ctx: RouteContext, config: SignupConfig) {
+  // Ahead of the rate limit and any storage, so that fixing a setting is enough to sign up.
+  const mailer = await loadMailer(ctx, config);
+  if (!mailer.ok) {
+    ctx.log.error(`signup unavailable, ${mailer.problem}`, mailer.error ? { error: mailer.error } : undefined);
+    throw unavailable();
+  }
+  return mailer;
 }
 
 async function checkRateLimit(ctx: RouteContext, config: SignupConfig, now: number): Promise<void> {
@@ -190,7 +202,7 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
         { ...context, newsletters: names(requested) },
         requested,
       );
-      await send(email, message, headers);
+      await send(email, { ...message, headers });
     } else {
       // Not yet a subscriber to these, so there is nothing to unsubscribe from: ignoring it is enough.
       const message = confirmationMessage(

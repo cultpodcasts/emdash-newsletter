@@ -6,11 +6,10 @@ import type { EmailTransport, OutgoingEmail, TransportContext } from "@cultpodca
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter-postmark";
 
 const HOST = "api.postmarkapp.com";
-/**
- * The default transactional stream of every Postmark server. The plugin only sends signup emails,
- * which belong on it; Postmark keeps broadcast streams for bulk email.
- */
-const MESSAGE_STREAM = "outbound";
+/** The default transactional stream of every Postmark server, for signup email. */
+const TRANSACTIONAL_STREAM = "outbound";
+/** The broadcast stream a new Postmark server comes with. Postmark keeps bulk email apart. */
+const BROADCAST_STREAM = "broadcast";
 
 /** A send that did not happen, or that Postmark did not confirm. */
 export class PostmarkError extends Error {
@@ -40,12 +39,25 @@ function readSettings(settings: TransportContext["settings"]) {
   return { serverToken };
 }
 
+/** Where newsletters go. Never the transactional stream, which Postmark does not allow them on. */
+function broadcastStream(settings: TransportContext["settings"]): string {
+  const value = settings["broadcastStream"];
+  const stream = (typeof value === "string" ? value.trim() : "") || BROADCAST_STREAM;
+  if (!/^[A-Za-z0-9_-]+$/.test(stream) || stream === TRANSACTIONAL_STREAM) {
+    throw new PostmarkError(
+      "PostmarkSettingsInvalid (broadcast stream)",
+      "Postmark: check these in the plugin's settings: broadcast stream ID",
+    );
+  }
+  return stream;
+}
+
 function formatAddress({ email, name }: OutgoingEmail["from"]): string {
   const clean = name?.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
   return clean ? `"${clean.replace(/["\\]/g, "\\$&")}" <${email}>` : email;
 }
 
-function requestBody(message: OutgoingEmail): string {
+function requestBody(message: OutgoingEmail, stream: string): string {
   const headers = Object.entries(message.headers ?? {}).map(([Name, Value]) => ({ Name, Value }));
   return JSON.stringify({
     From: formatAddress(message.from),
@@ -58,7 +70,7 @@ function requestBody(message: OutgoingEmail): string {
     // confirmation link would pass its token through a tracking server.
     TrackOpens: false,
     TrackLinks: "None",
-    MessageStream: MESSAGE_STREAM,
+    MessageStream: stream,
   });
 }
 
@@ -93,11 +105,17 @@ export function postmarkTransport(): EmailTransport {
     id: "postmark",
     name: "Postmark",
     allowedHosts: [HOST],
+    newsletters: true,
     settings: {
       serverToken: {
         type: "secret",
         label: "Server API token",
         description: "From the API Tokens tab of your Postmark server.",
+      },
+      broadcastStream: {
+        type: "string",
+        label: "Broadcast stream ID",
+        description: `For newsletters. Empty means "${BROADCAST_STREAM}".`,
       },
     },
     checkSettings(settings) {
@@ -105,7 +123,7 @@ export function postmarkTransport(): EmailTransport {
     },
     async send(message, { settings, fetch, signal }) {
       const { serverToken } = readSettings(settings);
-      const body = requestBody(message);
+      const body = requestBody(message, message.newsletter ? broadcastStream(settings) : TRANSACTIONAL_STREAM);
 
       let response: Response;
       try {

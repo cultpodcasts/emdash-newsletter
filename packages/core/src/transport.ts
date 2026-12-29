@@ -1,6 +1,6 @@
 import type { SettingField } from "emdash";
 
-/** One message to one recipient. The plugin only sends signup emails so far. */
+/** One message to one recipient: a signup email, or a test send of a newsletter. */
 export interface OutgoingEmail {
   from: { email: string; name?: string };
   to: string;
@@ -12,6 +12,11 @@ export interface OutgoingEmail {
    * headers on email to a subscriber.
    */
   headers?: Record<string, string>;
+  /**
+   * True for a newsletter (bulk mail), which a service may require to be sent apart from signup
+   * email. Absent on signup email.
+   */
+  newsletter?: boolean;
 }
 
 export interface SendResult {
@@ -36,6 +41,11 @@ export interface EmailTransport {
   name: string;
   /** Hosts the transport calls, such as "api.example.com" or "*.example.com". */
   allowedHosts?: string[];
+  /**
+   * True if newsletters may be sent through this transport: the service allows it, and `send` sends a
+   * message marked `newsletter` as the service requires. Without it the plugin sends signup email only.
+   */
+  newsletters?: boolean;
   /** Admin settings fields. Use type "secret" for keys, which EmDash stores encrypted. */
   settings?: Record<string, SettingField>;
   /**

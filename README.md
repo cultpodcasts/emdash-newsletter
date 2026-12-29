@@ -4,16 +4,17 @@ A newsletter signup plugin for [EmDash CMS](https://github.com/emdash-cms/emdash
 
 ## Status: in development
 
-**It does not send newsletters yet, so do not invite real subscribers with it.** Nothing has been released to the package feed, and nothing has been sent through a real email service.
+**It does not send newsletters to subscribers yet, so do not invite real subscribers with it.** It can [preview a round-up and send a test](#round-up-preview-and-test-send). Nothing has been released to the package feed, and nothing has been sent through a real email service.
 
 | Works now | Not built yet |
 |-----------|---------------|
-| Several newsletters | Writing and sending newsletters |
+| Several newsletters | Sending newsletters to subscribers, with approval |
 | Signup by HTML form or JSON | Subscriber list in the admin |
 | Confirmation by email, consent records | Export and erasure of one person |
 | [Unsubscribing](#unsubscribing) by signed link | Bounce and complaint handling |
 | Deletion of unconfirmed signups | MCP tools |
 | Interface for email transports, and a fake one for tests | |
+| [Round-up preview and test send](#round-up-preview-and-test-send) | |
 | Amazon SES, Postmark and Resend transports (tested only against a fake `fetch`) | |
 
 Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not been tried](#what-has-not-been-tried).
@@ -166,6 +167,8 @@ In the admin, open **Plugins**, then the newsletter plugin's settings (`/_emdash
 | Email transport | Only with more than one | With one transport it is used without being chosen, and the list shows blank. |
 | From address | Yes | Must be one your email service lets you send from. |
 | From name | No | |
+| Test address | For test sends | The only place a test newsletter goes. |
+| Postal address | Before sending to subscribers | Printed at the foot of newsletters. |
 | Fields of each transport | As that transport requires | Fields of type `secret` are stored encrypted by EmDash. |
 
 ### 7. Add a signup form
@@ -206,6 +209,8 @@ Passed to `newsletter()`. They are built into the site's code: never put a key o
 | `resendMinutes` | 10 | Shortest gap between two emails to one address. A signup naming another newsletter is still emailed. |
 | `emailsPerAddressPerDay` | 3 | Most emails to one address in 24 hours. Past it a signup sends and records nothing new, though the visitor still sees "check your email". |
 | `signupsPerHour` | 100 | Signups from everyone together. |
+| `roundupCollection` | `posts` | Collection whose published posts can be made into a newsletter. |
+| `roundupField` | `content` | Its Portable Text field. |
 
 ## Using the routes from code
 
@@ -222,6 +227,17 @@ The HTML form route instead redirects to `pagePath?result=` `check-email`, `inva
 The unsubscribe links are `pagePath?unsubscribe=...`. To build your own page, post a form to `/_emdash/api/plugins/emdash-newsletter/unsubscribe?token=...&from=page`, adding `&all=1` for every newsletter; it redirects to `pagePath?result=` `unsubscribed`, `unsubscribed-all`, `invalid-unsubscribe` or `unsubscribe-failed`. Without `from=page` a POST is answered 200, 400 or 503 and no redirect. To check a link and name its newsletter before a button is pressed, post `{ "token" }` as JSON to `unsubscribe-info`.
 
 To build your own confirmation page: the link is `pagePath?token=...`; post `token` as a form field, from a button, to `/_emdash/api/plugins/emdash-newsletter/confirm`. That redirects to `pagePath?result=confirmed`, `already-confirmed`, `invalid-link` or `unavailable`. To say before the button is pressed that a link was already used, post `{ "token" }` as JSON to the `token-status` route, which answers `{ "success": true, "data": { "used": true } }`, or `false` for `used`. Do not give that page `Referrer-Policy: no-referrer`: the browser then sends `Origin: null` and EmDash rejects the post.
+
+## Round-up preview and test send
+
+In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest published posts and a newsletter, then **Preview**. **Send test email** sends it, with `[Test]` before the subject, to the **Test address** setting and nowhere else. Nothing on this page reads the subscriber list or sends to it: sending to subscribers is not built.
+
+- The email is HTML with a plain-text version. The title is the subject. It links to the article, has a fluid layout up to 600px and colours for dark mode.
+- Only text is carried over: paragraphs, headings, lists, quotes, links, code and dividers. Images, embeds and other blocks stay on the website, with a note in the email; the preview names them.
+- Both versions carry links to unsubscribe from that newsletter and from all, and the [one-click headers](#unsubscribing) on https sites. In a test these links open the real page, but the buttons change nothing.
+- The preview shows the plain text. To see the HTML, send a test: the admin cannot show it.
+- The page is for users who can manage plugins (admins). EmDash requires its CSRF header on it, and an API token with the `admin` scope can also call it, to the same effect: a test to the Test address.
+- Only transports that say they can send newsletters are used: [Amazon SES](packages/ses/README.md) and [Postmark](packages/postmark/README.md#transactional-and-broadcast), not [Resend](packages/resend/README.md).
 
 ## Unsubscribing
 
@@ -312,6 +328,8 @@ The address and body are made up: use your service's API. `send` must throw if t
 
 A transport must also send on `message.headers`: they carry the [one-click unsubscribe](#unsubscribing) headers.
 
+Set `newsletters: true` only if the service allows newsletters and `send` handles a message marked `newsletter: true` as it requires; without it the plugin sends signup email only.
+
 A transport may also have `checkSettings(settings)`, which throws when a setting is missing or malformed (it may be `async`, and reject). Signup is then answered `UNAVAILABLE` before anything is stored or counted, and the log has the error's `name`, which must not contain a setting's value.
 
 ## Testing
@@ -347,6 +365,7 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 - The "Already confirmed" check on opening a link in a running Astro site; the tests stand in for `locals.emdash`.
 - Postgres and libSQL. The plugin uses only EmDash's plugin storage and settings, so it is not tied to a database, but only SQLite has been run.
 - Any real email service, including Amazon SES, Postmark and Resend.
+- The Round-up page in a running admin, and how the newsletter looks in real mail programs, on phones or in dark mode.
 - Installing from GitHub Packages; the publish workflow has never run.
 - EmDash versions other than 1.8.0.
 
