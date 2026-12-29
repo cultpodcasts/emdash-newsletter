@@ -533,6 +533,25 @@ test("nothing is stored or sent while signup is not configured", async () => {
   }
 });
 
+test("an async settings check is awaited: a rejection stops the signup, success lets it through", async () => {
+  let valid = false;
+  const fake = createFakeTransport({
+    async checkSettings() {
+      if (!valid) throw Object.assign(new Error("bad key made-up-value"), { name: "ExampleSettingsInvalid" });
+    },
+  });
+  const s = await site({ transports: [fake], options: { signupsPerHour: 1 } });
+  assert.equal((await s.signup({ email: EMAIL })).error.code, "UNAVAILABLE");
+  assert.equal(await s.dump(), "[]");
+  assert.equal(fake.sent.length, 0);
+  assert.ok(s.logs.some((line) => line.includes("check the email transport's settings") && line.includes("ExampleSettingsInvalid")));
+  assert.ok(!s.logs.join().includes("made-up-value"));
+
+  valid = true;
+  assert.deepEqual((await s.signup({ email: EMAIL })).data, { ok: true });
+  assert.equal(fake.sent.length, 1);
+});
+
 test("the admin chooses the transport, which gets its own settings with secrets decrypted", async () => {
   const first = createFakeTransport();
   const second = createFakeTransport({

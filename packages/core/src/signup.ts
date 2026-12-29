@@ -85,7 +85,7 @@ async function createMailer(ctx: RouteContext, config: SignupConfig) {
   }
   // Here, ahead of the rate limit and any storage, so that fixing a setting is enough to sign up.
   try {
-    transport.checkSettings?.(settings);
+    await transport.checkSettings?.(settings);
   } catch (error) {
     ctx.log.error("signup unavailable, check the email transport's settings", { error: errorName(error) });
     throw unavailable();

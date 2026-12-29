@@ -298,7 +298,7 @@ export const myTransport: EmailTransport = {
 
 The address and body are made up: use your service's API. `send` must throw if the service did not accept the message. Turn off open and click tracking at the service.
 
-A transport may also have `checkSettings(settings)`, which throws when a setting is missing or malformed. Signup is then answered `UNAVAILABLE` before anything is stored or counted, and the log has the error's `name`, which must not contain a setting's value.
+A transport may also have `checkSettings(settings)`, which throws when a setting is missing or malformed (it may be `async`, and reject). Signup is then answered `UNAVAILABLE` before anything is stored or counted, and the log has the error's `name`, which must not contain a setting's value.
 
 ## Testing
 
