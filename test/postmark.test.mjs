@@ -1,0 +1,149 @@
+// The Postmark transport against a fake fetch: nothing here reaches Postmark. Addresses and tokens
+// are made up.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createNewsletterPlugin } from "@cultpodcasts/emdash-newsletter";
+import { PostmarkError, postmarkTransport } from "@cultpodcasts/emdash-newsletter-postmark";
+
+const FROM = "news@example.com";
+const TO = "reader@example.org";
+const TOKEN = "not-a-real-server-token";
+const SETTINGS = { serverToken: TOKEN };
+const MESSAGE = { from: { email: FROM }, to: TO, subject: "Confirm", text: "Plain", html: "<p>Rich</p>" };
+
+const answer = (status, body) => new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
+
+async function send({
+  message = {},
+  settings = {},
+  response = () => answer(200, { ErrorCode: 0, Message: "OK", MessageID: "abc" }),
+} = {}) {
+  const calls = [];
+  const signal = new AbortController().signal;
+  const result = await postmarkTransport().send(
+    { ...MESSAGE, ...message },
+    {
+      settings: { ...SETTINGS, ...settings },
+      signal,
+      fetch: async (url, init) => {
+        calls.push({ url, init });
+        return response();
+      },
+    },
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init.signal, signal);
+  return { result, ...calls[0], body: JSON.parse(calls[0].init.body) };
+}
+
+test("posts one email to the transactional stream, with tracking off", async () => {
+  const { result, url, init, body } = await send({ settings: { serverToken: ` ${TOKEN}\n` } });
+  assert.deepEqual(result, { messageId: "abc" });
+  assert.equal(url, "https://api.postmarkapp.com/email");
+  assert.equal(init.method, "POST");
+  assert.deepEqual(init.headers, {
+    accept: "application/json",
+    "content-type": "application/json",
+    "x-postmark-server-token": TOKEN,
+  });
+  assert.deepEqual(body, {
+    From: FROM,
+    To: TO,
+    Subject: "Confirm",
+    TextBody: "Plain",
+    HtmlBody: "<p>Rich</p>",
+    TrackOpens: false,
+    TrackLinks: "None",
+    MessageStream: "outbound",
+  });
+});
+
+test("passes extra headers on", async () => {
+  const headers = { "List-Unsubscribe": "<https://example.com/u>", "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" };
+  const { body } = await send({ message: { headers } });
+  assert.deepEqual(body.Headers, [
+    { Name: "List-Unsubscribe", Value: "<https://example.com/u>" },
+    { Name: "List-Unsubscribe-Post", Value: "List-Unsubscribe=One-Click" },
+  ]);
+});
+
+test("quotes the sender name", async () => {
+  const sender = async (name) => (await send({ message: { from: { email: FROM, name } } })).body.From;
+  assert.equal(await sender('The "Daily", News'), `"The \\"Daily\\", News" <${FROM}>`);
+  assert.equal(await sender("A\r\nBcc: x"), `"A Bcc: x" <${FROM}>`);
+  assert.equal(await sender("Nouvelles d’été"), `"Nouvelles d’été" <${FROM}>`);
+  assert.equal(await sender("  "), FROM);
+});
+
+test("refuses a missing or malformed token without calling Postmark", async () => {
+  const expected = { name: "PostmarkSettingsInvalid (server API token)" };
+  for (const serverToken of [undefined, "", "  ", "two words", "tokén"]) {
+    assert.throws(() => postmarkTransport().checkSettings({ serverToken }), expected);
+    await assert.rejects(
+      postmarkTransport().send(MESSAGE, {
+        settings: { serverToken },
+        signal: new AbortController().signal,
+        fetch: () => assert.fail("called"),
+      }),
+      expected,
+    );
+  }
+  assert.doesNotThrow(() => postmarkTransport().checkSettings(SETTINGS));
+});
+
+// Postmark's own message can name the address, so each refusal carries it.
+const refusal = (ErrorCode) => ({ ErrorCode, Message: `Refused: ${TO} from ${FROM} with ${TOKEN}` });
+
+for (const [title, name, status, body, code] of [
+  ["wrong token", "PostmarkUnauthorized", 401, refusal(10), 10],
+  ["send validation", "PostmarkSendValidation", 422, refusal(300), 300],
+  ["suppressed recipient", "PostmarkInactiveRecipient", 422, refusal(406), 406],
+  ["account pending", "PostmarkAccountPending", 422, refusal(412), 412],
+  ["account not approved", "PostmarkAccountNotApproved", 422, refusal(413), 413],
+  ["other code", "PostmarkError1235", 422, refusal(1235), 1235],
+  ["rate limit", "PostmarkRateLimited", 429, "", undefined],
+  ["not JSON", "PostmarkHttp502", 502, `<html>${TO}</html>`, undefined],
+  ["null body", "PostmarkHttp500", 500, "null", undefined],
+  ["address as a code", "PostmarkHttp422", 422, { ErrorCode: TO }, undefined],
+  ["error code with a 200", "PostmarkInactiveRecipient", 200, refusal(406), 406],
+]) {
+  test(`Postmark error: ${title}`, async () => {
+    await assert.rejects(send({ response: () => answer(status, body) }), (error) => {
+      assert.ok(error instanceof PostmarkError);
+      assert.equal(error.name, name);
+      assert.equal(error.status, status);
+      assert.equal(error.errorCode, code);
+      const shown = `${error.name} ${error.message} ${error.stack} ${JSON.stringify(error)}`.toLowerCase();
+      for (const private_ of [TO, FROM, TOKEN]) assert.ok(!shown.includes(private_), private_);
+      return true;
+    });
+  });
+}
+
+test("a failed connection says so, without the underlying text, and is not retried", async () => {
+  let calls = 0;
+  await assert.rejects(
+    send({
+      response: () => {
+        calls += 1;
+        throw new TypeError(`fetch failed for ${TO}`);
+      },
+    }),
+    (error) => error.name === "PostmarkUnreachable (TypeError)" && !error.message.includes(TO) && !error.cause,
+  );
+  assert.equal(calls, 1);
+  const named = () => {
+    throw Object.assign(new Error("x"), { name: TO });
+  };
+  await assert.rejects(send({ response: named }), { name: "PostmarkUnreachable" });
+});
+
+test("accepts a 200 without a readable body", async () => {
+  assert.deepEqual((await send({ response: () => answer(200, "") })).result, {});
+});
+
+test("gives the plugin its host and an encrypted setting for the token", () => {
+  const plugin = createNewsletterPlugin({}, { transports: [postmarkTransport()] });
+  assert.deepEqual(plugin.allowedHosts, ["api.postmarkapp.com"]);
+  assert.equal(plugin.admin.settingsSchema.postmark_serverToken.type, "secret");
+});
