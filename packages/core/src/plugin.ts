@@ -11,7 +11,8 @@ import { resolveOptions, type NewsletterOptions } from "./options.js";
 import type { EmailTransport } from "./transport.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
 import { confirm, errorName, isUsedToken, PURGE_TASK, signup, type SignupConfig } from "./signup.js";
-import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
+import { builtinSubscribers } from "./builtin-subscribers.js";
+import { storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter";
 /** Unscoped: it is part of every route URL. */
@@ -85,7 +86,15 @@ export function createNewsletterPlugin(
   if (ids.some((id) => !/^[a-z0-9-]+$/.test(id)) || new Set(ids).size !== ids.length) {
     throw new Error("newsletter: transport ids must be unique, lower-case letters, digits and hyphens");
   }
-  const config: SignupConfig = { options: resolveOptions(options), transports, now, sendTimeoutMs, purgeBudgetMs };
+  const resolved = resolveOptions(options);
+  const config: SignupConfig = {
+    options: resolved,
+    transports,
+    subscribers: (ctx) => builtinSubscribers(storeFor(ctx), resolved, now),
+    now,
+    sendTimeoutMs,
+    purgeBudgetMs,
+  };
   const allowedHosts = [...new Set(transports.flatMap((transport) => transport.allowedHosts ?? []))];
 
   /** Plain HTML forms get sent back to the site's page, since plugin routes cannot return HTML. */
@@ -120,7 +129,7 @@ export function createNewsletterPlugin(
         timeout: purgeBudgetMs + 10_000,
         handler: async (event, ctx) => {
           if (event.name !== PURGE_TASK) return;
-          await purgeExpiredSignups(storeFor(ctx), now(), { budgetMs: purgeBudgetMs });
+          await config.subscribers(ctx).purge({ budgetMs: purgeBudgetMs });
         },
       },
     },

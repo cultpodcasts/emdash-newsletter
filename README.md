@@ -20,7 +20,7 @@ Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not 
 
 ## Two providers
 
-- **Subscriber provider**: who holds the list. Today there is one, built in: EmDash's plugin storage, in whatever database your site uses. You cannot plug in another; an optional external one is only planned.
+- **Subscriber provider**: who holds the list. Today there is one, built in: EmDash's plugin storage, in whatever database your site uses. The code reaches it through a `SubscriberProvider` interface (signup, confirm, used-link check, purge; rules in [`test/subscriber-provider-contract.mjs`](test/subscriber-provider-contract.mjs)), but a site cannot plug in another yet; external databases and contact services are only planned. The interface will change as unsubscribe and other providers are built.
 - **Email transport**: who sends the email. You pass one or more into the plugin and choose in the admin.
 
 | Email transport | State |
