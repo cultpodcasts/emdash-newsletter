@@ -20,6 +20,7 @@ const TEST_SUBSCRIBER = "test";
 /** Gmail hides the end of a longer HTML email, which is where the unsubscribe links are. */
 const CLIPPED_OVER_BYTES = 100_000;
 const POSTS_OFFERED = 20;
+const PREVIEW_COLUMNS = 72;
 
 type Block = Record<string, unknown>;
 type Toast = { type: "success" | "error"; message: string };
@@ -37,6 +38,31 @@ const banner = (title: string, description: string, variant: "default" | "alert"
   description,
   variant,
 });
+
+/**
+ * For the preview only, as its code block does not wrap: breaks long lines at spaces, keeping a
+ * list's indent and a quote's ">". A word longer than a line, such as a link, stays whole.
+ */
+function softWrap(value: string): string {
+  return value
+    .split("\n")
+    .map((line) => {
+      const lead = /^(?:> |\s*(?:-|\d+\.) |\s*)/.exec(line)![0];
+      const indent = lead === "> " ? lead : " ".repeat(lead.length);
+      const lines: string[] = [];
+      let current = "";
+      for (const word of line.slice(lead.length).split(" ")) {
+        const start = lines.length ? indent : lead;
+        if (current && start.length + current.length + 1 + word.length > PREVIEW_COLUMNS) {
+          lines.push(start + current);
+          current = word;
+        } else current = current ? `${current} ${word}` : word;
+      }
+      lines.push((lines.length ? indent : lead) + current);
+      return lines.join("\n");
+    })
+    .join("\n");
+}
 
 async function chooser(ctx: RouteContext, { options }: SignupConfig): Promise<Response> {
   const posts = await ctx.content!.list(options.roundupCollection, {
@@ -89,7 +115,7 @@ async function compose(ctx: RouteContext, { options }: SignupConfig, choice: Rec
   }
   const articleUrl = (await ctx.content!.getPublicUrl?.(options.roundupCollection, post.id)) ?? "";
   const content = renderPortableText(post.data[options.roundupField], { url: (path) => ctx.url(path), articleUrl });
-  if (!content.text.trim()) throw new Refused(`The post has no text in its "${options.roundupField}" field.`);
+  if (!content.hasText) throw new Refused(`The post has no text in its "${options.roundupField}" field.`);
 
   const site = { url: (path: string) => ctx.url(path), pagePath: options.pagePath };
   const links = (scope: string | null) => unsubscribeLinks(vault, site, { subscriber: TEST_SUBSCRIBER, newsletter: scope });
@@ -142,7 +168,7 @@ async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<s
       },
       ...warnings,
       { type: "context", text: "Below is the plain-text version. To see the HTML version, send a test and open it." },
-      { type: "code", code: message.text },
+      { type: "code", code: softWrap(message.text) },
       {
         type: "actions",
         elements: [

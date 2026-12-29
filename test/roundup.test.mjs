@@ -109,8 +109,37 @@ test("preview shows the email and sends nothing", async () => {
   const response = await s.preview();
   const { code } = find(response, "code");
   assert.ok(code.includes("A bold <claim> and a source (https://news.example.com/sources)"));
-  assert.ok(code.includes("Unsubscribe from Weekly round-up: https://news.example.com/newsletter?unsubscribe=u1.test.weekly."));
+  // A link too long for the line moves to the next one, whole.
+  assert.ok(code.includes("Unsubscribe from Weekly round-up:\nhttps://news.example.com/newsletter?unsubscribe=u1.test.weekly."));
   assert.match(find(response, "banner").description, /image/);
+  assert.equal(s.fake.sent.length, 0);
+});
+
+// PluginManager skips EmDash's HTTP policy, so the declaration it reads is checked here.
+test("the admin route is private and needs plugins:manage", async () => {
+  const { admin } = (await site()).plugin.routes;
+  assert.notEqual(admin.public, true);
+  assert.equal(admin.permission, "plugins:manage");
+});
+
+test("the preview wraps long lines, and the email sent does not", async () => {
+  const words = Array.from({ length: 60 }, (_, i) => `word${i}`).join(" ");
+  const s = await site({
+    body: [para([span(words)]), para([span(words)], { listItem: "bullet", level: 1 }), para([span(words)], { style: "blockquote" })],
+  });
+  const lines = find(await s.preview(), "code").code.split("\n");
+  for (const line of lines) assert.ok(line.length <= 72 || !line.trim().includes(" ") || line.includes("https://"), line);
+  assert.ok(lines.some((line) => line.startsWith("- word0 ")));
+  assert.ok(lines.some((line) => line.startsWith("  word")), "list continuation is indented");
+  assert.ok(lines.filter((line) => line.startsWith("> word")).length > 1, "every quoted line is marked");
+  await s.sendTest();
+  assert.ok(s.fake.sent[0].message.text.includes(`\n\n- ${words}\n\n> ${words}\n\n`));
+});
+
+test("a post with only images, embeds and dividers is not emailed", async () => {
+  const s = await site({ body: [{ _type: "image" }, { _type: "break" }, para([span("  ")]), { _type: "video" }] });
+  assert.match(find(await s.preview(), "banner").description, /no text/);
+  assert.equal(find(await s.sendTest(), "banner").variant, "error");
   assert.equal(s.fake.sent.length, 0);
 });
 

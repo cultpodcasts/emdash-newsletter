@@ -8,6 +8,8 @@ import { escapeHtml } from "./messages.js";
 export interface RenderedContent {
   html: string;
   text: string;
+  /** False if no words of the post were carried over, only notes and dividers. */
+  hasText: boolean;
   /** The kinds of block left out, each once. */
   omitted: string[];
 }
@@ -74,6 +76,10 @@ export function renderPortableText(content: unknown, options: RenderOptions): Re
   const lists: Array<{ tag: "ul" | "ol"; count: number }> = [];
   let listLines: string[] = [];
   let noted = false;
+  let hasText = false;
+  const carried = (value: string) => {
+    if (value.trim()) hasText = true;
+  };
 
   const closeLists = (depth: number) => {
     while (lists.length > depth) html.push(`</li></${lists.pop()!.tag}>`);
@@ -99,6 +105,7 @@ export function renderPortableText(content: unknown, options: RenderOptions): Re
       const list = lists[level - 1]!;
       list.count++;
       const line = inline(block, options);
+      carried(line.text);
       html.push(`<li>${line.html}`);
       listLines.push(`${"  ".repeat(level - 1)}${tag === "ol" ? `${list.count}.` : "-"} ${line.text}`);
       noted = false;
@@ -108,12 +115,14 @@ export function renderPortableText(content: unknown, options: RenderOptions): Re
     if (type === "block") {
       const line = inline(block, options);
       if (!line.text.trim()) continue;
+      carried(line.text);
       const style = text(block["style"]);
       const tag = style === "blockquote" ? "blockquote" : HEADINGS.has(style) ? style : "p";
       html.push(`<${tag}>${line.html}</${tag}>`);
       plain.push(tag === "blockquote" ? line.text.replace(/^/gm, "> ") : line.text);
     } else if (type === "code") {
       const code = text(block["code"]);
+      carried(code);
       html.push(`<pre>${escapeHtml(code)}</pre>`);
       plain.push(code);
     } else if (type === "break" || type === "divider") {
@@ -136,5 +145,5 @@ export function renderPortableText(content: unknown, options: RenderOptions): Re
     noted = false;
   }
   closeLists(0);
-  return { html: html.join(""), text: plain.join("\n\n"), omitted: [...omitted] };
+  return { html: html.join(""), text: plain.join("\n\n"), hasText, omitted: [...omitted] };
 }
