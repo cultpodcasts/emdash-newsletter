@@ -90,7 +90,7 @@ export function createNewsletterPlugin(
   const config: SignupConfig = {
     options: resolved,
     transports,
-    subscribers: (ctx) => builtinSubscribers(storeFor(ctx), resolved, now),
+    subscribers: (ctx, request) => builtinSubscribers(storeFor(ctx), resolved, { now, ...request }),
     now,
     sendTimeoutMs,
     purgeBudgetMs,

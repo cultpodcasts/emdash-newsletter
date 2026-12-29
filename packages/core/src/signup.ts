@@ -10,8 +10,8 @@ import { openVaults, type Vault } from "./vault.js";
 export interface SignupConfig {
   options: ResolvedOptions;
   transports: EmailTransport[];
-  /** Who holds the list. */
-  subscribers: (ctx: PluginContext) => SubscriberProvider;
+  /** Who holds the list. `request` replaces the clock and gives the keys that signup needs. */
+  subscribers: (ctx: PluginContext, request?: { now?: () => number; vaults?: Vault[] }) => SubscriberProvider;
   now: () => number;
   sendTimeoutMs: number;
   purgeBudgetMs: number;
@@ -120,7 +120,7 @@ async function checkRateLimit(ctx: RouteContext, config: SignupConfig, now: numb
   if (overall === "new-window") {
     // A backstop for the scheduled purge; a failure here must not fail the signup.
     try {
-      await config.subscribers(ctx).purge({ budgetMs: REQUEST_PURGE_BUDGET_MS, maxBatches: 1 });
+      await config.subscribers(ctx, { now: () => now }).purge({ budgetMs: REQUEST_PURGE_BUDGET_MS, maxBatches: 1 });
     } catch (error) {
       ctx.log.warn("newsletter cleanup failed", { error: errorName(error) });
     }
@@ -159,9 +159,10 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
   };
   const names = (ids: string[]) => options.newsletters.filter((n) => ids.includes(n.id)).map((n) => n.name);
 
+  // The provider works at the same instant as the rate limit and the email.
   const decision = await config
-    .subscribers(ctx)
-    .signup({ email, newsletters: requested, source: request.source, now, vaults });
+    .subscribers(ctx, { now: () => now, vaults })
+    .signup({ email, newsletters: requested, source: request.source });
   if (decision.action === "none") {
     // Never "check your email" for a message that was not sent.
     if (decision.lastSendFailed) throw sendFailed();

@@ -33,10 +33,16 @@ async function findRecord(subscribers: SubscriberStore, vaults: Vault[], email: 
 const usedBy = (record: Subscriber, tokenHash: string, now: number) =>
   record.usedTokenHash === tokenHash && (record.usedTokenExpiresAt ?? 0) > now;
 
+export interface BuiltinContext {
+  now: () => number;
+  /** The site's keys, the one for new records first. Only `signup` needs them. */
+  vaults?: Vault[];
+}
+
 export function builtinSubscribers(
   subscribers: SubscriberStore,
   options: ResolvedOptions,
-  now: () => number,
+  { now, vaults = [] }: BuiltinContext,
 ): SubscriberProvider {
   const isUsedToken = async (token: string) => {
     if (!TOKEN_PATTERN.test(token)) return false;
@@ -48,7 +54,9 @@ export function builtinSubscribers(
   return {
     isUsedToken,
 
-    async signup({ email, newsletters: requested, source, now: asOf, vaults }) {
+    async signup({ email, newsletters: requested, source }) {
+      if (!vaults.length) throw unavailable();
+      const asOf = now();
       const at = new Date(asOf).toISOString();
       for (let attempt = 0; attempt < 3; attempt++) {
         const { vault, id, current } = await findRecord(subscribers, vaults, email);

@@ -4,11 +4,26 @@
  * who is waiting and who is subscribed. It only covers what the plugin does today: there is no
  * unsubscribe, suppression, erasure, export or import yet.
  *
- * The rules a provider must keep are in test/subscriber-provider-contract.mjs.
+ * Providers live in this package for now: none of this is exported, and a site cannot pass one in.
+ *
+ * A provider keeps its own pending state. A token is only a 43-character key to it, and
+ * `confirm` is given nothing else, so a signup cannot travel in the link. A provider that stores
+ * nothing until confirmation needs a change to this interface and to the confirmation page.
+ *
+ * A provider reads the time from whatever it was built with; no method takes it.
+ *
+ * Rules a provider must keep, checked by test/subscriber-provider-contract.mjs:
+ * - a resend carries the same link; asking for more newsletters makes a new one and ends the old;
+ * - nothing unconfirmed is kept, or has a working link, more than 7 days after it was asked for,
+ *   however often it is resent;
+ * - an address is emailed at most once per resend gap (except to add a newsletter) and
+ *   `emailsPerAddressPerDay` times a day; after a failed send it may be tried again in a minute;
+ * - whether a signup is held back, and `lastSendFailed`, depend only on earlier signups and sends,
+ *   never on whether the address is subscribed, so the form does not say who is;
+ * - each confirmed newsletter keeps its proof of consent (a `Consent`).
  */
 import { PluginRouteError } from "emdash";
 import type { SignupSource } from "./subscribers.js";
-import type { Vault } from "./vault.js";
 
 export interface SignupInput {
   /** Already validated, trimmed and lower-cased. */
@@ -16,10 +31,6 @@ export interface SignupInput {
   /** Ids of configured newsletters, at least one, each once. */
   newsletters: string[];
   source: SignupSource;
-  /** The time of the request. */
-  now: number;
-  /** The site's keys, the one for new records first; never empty. */
-  vaults: Vault[];
 }
 
 /** Lets a provider shorten the wait before the next attempt. */
