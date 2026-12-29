@@ -17,7 +17,9 @@
  * - nothing unconfirmed is kept, or has a working link, more than 7 days after it was asked for,
  *   however often it is resent;
  * - an address is emailed at most once per resend gap (except to add a newsletter) and
- *   `emailsPerAddressPerDay` times a day; after a failed send it may be tried again in a minute;
+ *   `emailsPerAddressPerDay` times a day; after a failed send it may be tried again in a minute.
+ *   Both count only since the address was last reduced to its keyed hash (unsubscribing from
+ *   everything, a bounce or complaint, or a re-signup that expired), which starts them again;
  * - whether a signup is held back, and `lastSendFailed`, depend only on earlier signups and sends,
  *   never on whether the address is subscribed, so the form does not say who is;
  * - each confirmed newsletter keeps its proof of consent (a `Consent`);

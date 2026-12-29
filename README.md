@@ -210,8 +210,8 @@ Passed to `newsletter()`. They are built into the site's code: never put a key o
 | `privacyUrl` | none | Your privacy notice, an http(s) URL or a site path, linked from emails. |
 | `pagePath` | `/newsletter` | Path of the confirmation page. `newsletterPages()` (or your page file) must match it. |
 | `confirmHours` | 48 | How long a confirmation link works, at most 168. |
-| `resendMinutes` | 10 | Shortest gap between two emails to one address. A signup naming another newsletter is still emailed. |
-| `emailsPerAddressPerDay` | 3 | Most emails to one address in 24 hours. Past it a signup sends and records nothing new, though the visitor still sees "check your email". |
+| `resendMinutes` | 10 | Shortest gap between two emails to one address. A signup naming another newsletter is still emailed. [Unsubscribing starts it again](#unsubscribing-resets-the-email-limits). |
+| `emailsPerAddressPerDay` | 3 | Most emails to one address in 24 hours. Past it a signup sends and records nothing new, though the visitor still sees "check your email". [Unsubscribing starts it again](#unsubscribing-resets-the-email-limits). |
 | `signupsPerHour` | 100 | Signups from everyone together. |
 | `roundupCollection` | `posts` | Collection whose published posts can be made into a newsletter. |
 | `roundupField` | `content` | Its Portable Text field. |
@@ -298,11 +298,15 @@ No sign-in is needed. The "already subscribed" email, the only one the plugin se
 - **One newsletter** removes that consent and any waiting request for it. The person can sign up for it again.
 - **All newsletters**, or the last one left, replaces the record with the keyed hash of the address, the key's id and the word `unsubscribed`. An [admin cannot lift this](#suppressed-addresses); only the person can, by [signing up again](#signing-up-again).
 
+### Unsubscribing resets the email limits
+
+The times of earlier emails are part of the record that unsubscribing from everything deletes, so **the address starts again with no resend gap and a full `emailsPerAddressPerDay`**: it can be emailed more than that many times in 24 hours. The same happens when an admin [removes it](#subscriber-list), when a bounce or complaint is recorded (which also stops all email until it is lifted), and when a signup made after unsubscribing expires unconfirmed. This is deliberate: nothing but the keyed hash is kept.
+
 ### Signing up again
 
-Someone who unsubscribed can sign up again with the same form. They are sent a confirmation email like any new address, under the same limits, and **stay unsubscribed until they press Confirm**. Until then the address is kept encrypted again, with the waiting request, under the status `unsubscribed`; a signup never confirmed is removed by the [purge](#scheduled-purge), leaving only the keyed hash. No link from before the unsubscribe works, and unsubscribing again (an old link still counts) or a report ends the waiting link. Anyone who knows the address can have these confirmation emails sent to it, within `emailsPerAddressPerDay`.
+Someone who unsubscribed can sign up again with the same form. They are sent a confirmation email like any new address, under the same limits, [counted afresh](#unsubscribing-resets-the-email-limits), and **stay unsubscribed until they press Confirm**. Until then the address is kept encrypted again, with the waiting request, under the status `unsubscribed`; a signup never confirmed is removed by the [purge](#scheduled-purge), leaving only the keyed hash. No link from before the unsubscribe works, and unsubscribing again (an old link still counts) or a report ends the waiting link. Anyone who knows the address can have these confirmation emails sent to it, within `emailsPerAddressPerDay`, which [unsubscribing starts again](#unsubscribing-resets-the-email-limits). A confirmation email has no link that stops further ones.
 
-A **bounce or complaint** still on the address holds the signup back: nothing is sent, the form answers as usual, and an [admin has to lift it](#suppressed-addresses) first. **The email service may also suppress the address itself**, as Postmark does after someone unsubscribes there. Then nothing arrives, and nothing here can change that: remove the suppression at the service. Where the transport reports such a refusal (Postmark does), the form answers as if the email had gone, and the log has `newsletter email not sent: the email service suppresses the recipient`.
+A **bounce or complaint** still on the address holds the signup back: nothing is sent, the form answers as usual, and an [admin has to lift it](#suppressed-addresses) first. **The email service may also suppress the address itself**, for all its email or for some: then what it covers does not arrive, and nothing here can change that, so remove the suppression at the service. Postmark keeps a list [for each stream](packages/postmark/README.md#bounces-and-complaints), so after an unsubscribe made on its newsletter stream the confirmation email should still arrive, while newsletters stay refused. Where the transport reports such a refusal (Postmark does), the form answers as if the email had gone, and the log has `newsletter email not sent: the email service suppresses the recipient`.
 
 ## Bounces and complaints
 
