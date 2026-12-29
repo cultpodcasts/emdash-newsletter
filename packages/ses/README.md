@@ -43,7 +43,7 @@ All of this is in one region:
 3. Create the IAM user and policy below, and an access key for the user.
 4. Enter the settings above. Use a From address on the verified domain.
 
-To send to anyone, [request production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html). Do not do that for a real audience until the plugin has unsubscribe links.
+To send to anyone, [request production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html). Do not do that for a real audience until the plugin can send newsletters and handles bounces and complaints.
 
 ## IAM policy
 

@@ -1,10 +1,16 @@
 import { PluginRouteError, type PluginContext, type RouteContext } from "emdash";
-import { alreadySubscribedMessage, confirmationMessage, type MessageBody } from "./messages.js";
+import { alreadySubscribedMessage, confirmationMessage, type MessageBody, type MessageContext } from "./messages.js";
 import type { ResolvedOptions } from "./options.js";
 import type { EmailTransport } from "./transport.js";
 import { hit, type Counters } from "./rate-limit.js";
-import { unavailable, type Confirmation, type SubscriberProvider } from "./subscriber-provider.js";
+import {
+  unavailable,
+  type Confirmation,
+  type SubscriberProvider,
+  type Unsubscription,
+} from "./subscriber-provider.js";
 import type { SignupSource } from "./subscribers.js";
+import { readUnsubscribeToken, unsubscribeLinks, type UnsubscribeTarget } from "./unsubscribe.js";
 import { openVaults, type Vault } from "./vault.js";
 
 export interface SignupConfig {
@@ -55,15 +61,20 @@ const sendFailed = () => new PluginRouteError("SEND_FAILED", "The email could no
 /** An error's kind only: messages from transports can carry addresses and links. */
 export const errorName = (error: unknown) => (error instanceof Error ? error.name : "unknown");
 
+/** The site's keys, or none, with the reason logged. */
+async function loadVaults(ctx: PluginContext): Promise<Vault[]> {
+  try {
+    return await openVaults();
+  } catch (error) {
+    ctx.log.error("EMDASH_ENCRYPTION_KEY is invalid", { error: errorName(error) });
+    return [];
+  }
+}
+
 /** The keys, transport and sender, or an error. Nothing is stored while any is missing or refused. */
 async function createMailer(ctx: RouteContext, config: SignupConfig) {
   const { transports } = config;
-  let vaults: Vault[] = [];
-  try {
-    vaults = await openVaults();
-  } catch (error) {
-    ctx.log.error("EMDASH_ENCRYPTION_KEY is invalid", { error: errorName(error) });
-  }
+  const vaults = await loadVaults(ctx);
   const chosen = await ctx.settings.get<string>("transport");
   const transport = chosen ? transports.find(({ id }) => id === chosen) : transports.length === 1 ? transports[0] : undefined;
   const fromAddress = await ctx.settings.get<string>("fromAddress");
@@ -85,12 +96,12 @@ async function createMailer(ctx: RouteContext, config: SignupConfig) {
   }
   // Here, ahead of the rate limit and any storage, so that fixing a setting is enough to sign up.
   try {
-    transport.checkSettings?.(settings);
+    await transport.checkSettings?.(settings);
   } catch (error) {
     ctx.log.error("signup unavailable, check the email transport's settings", { error: errorName(error) });
     throw unavailable();
   }
-  const send = async (to: string, message: MessageBody) => {
+  const send = async (to: string, message: MessageBody, headers: Record<string, string> = {}) => {
     const abort = new AbortController();
     const fetch = async (url: string, init?: RequestInit) => {
       if (!ctx.http) throw new Error(`${transport.id}: list its hosts in allowedHosts`);
@@ -105,7 +116,8 @@ async function createMailer(ctx: RouteContext, config: SignupConfig) {
     });
     const from = { email: fromAddress, ...(fromName ? { name: fromName } : {}) };
     try {
-      await Promise.race([transport.send({ from, to, ...message }, { settings, fetch, signal: abort.signal }), timeout]);
+      const email = { from, to, ...message, ...(Object.keys(headers).length ? { headers } : {}) };
+      await Promise.race([transport.send(email, { settings, fetch, signal: abort.signal }), timeout]);
     } finally {
       clearTimeout(timer);
     }
@@ -168,22 +180,78 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
     if (decision.lastSendFailed) throw sendFailed();
     return;
   }
-  const message: MessageBody =
-    decision.action === "already-subscribed"
-      ? alreadySubscribedMessage({ ...context, newsletters: names(requested) })
-      : confirmationMessage(
-          { ...context, newsletters: names(decision.newsletters) },
-          ctx.url(`${options.pagePath}?token=${decision.token}`),
-          options.consent.text,
-          decision.expiresAt - now,
-        );
   try {
-    await send(email, message);
+    if (decision.action === "already-subscribed") {
+      const { message, headers } = await alreadySubscribed(
+        ctx,
+        config,
+        vaults[0]!,
+        decision.subscriber,
+        { ...context, newsletters: names(requested) },
+        requested,
+      );
+      await send(email, message, headers);
+    } else {
+      // Not yet a subscriber to these, so there is nothing to unsubscribe from: ignoring it is enough.
+      const message = confirmationMessage(
+        { ...context, newsletters: names(decision.newsletters) },
+        ctx.url(`${options.pagePath}?token=${decision.token}`),
+        options.consent.text,
+        decision.expiresAt - now,
+      );
+      await send(email, message);
+    }
   } catch (error) {
     await decision.sendFailed();
     ctx.log.error("newsletter email failed", { error: errorName(error) });
     throw sendFailed();
   }
+}
+
+/** The email to someone who already has what they asked for, with the ways to stop it. */
+async function alreadySubscribed(
+  ctx: RouteContext,
+  { options }: SignupConfig,
+  vault: Vault,
+  subscriber: string,
+  context: MessageContext,
+  requested: string[],
+) {
+  const site = { url: (path: string) => ctx.url(path), pagePath: options.pagePath };
+  const links = (newsletter: string | null) => unsubscribeLinks(vault, site, { subscriber, newsletter });
+  const each = await Promise.all(
+    options.newsletters
+      .filter(({ id }) => requested.includes(id))
+      .map(async ({ id, name }) => ({ label: name, ...(await links(id)) })),
+  );
+  const all = { label: "all newsletters", ...(await links(null)) };
+  return {
+    message: alreadySubscribedMessage(context, [...each, all]),
+    // A mail program offers one button, so only where the email is about one newsletter.
+    headers: each.length === 1 ? each[0]!.headers : {},
+  };
+}
+
+/** What a signed unsubscribe link stands for, or null if this site did not sign it. */
+export async function unsubscribeTarget(ctx: PluginContext, token: unknown): Promise<UnsubscribeTarget | null> {
+  const vaults = await loadVaults(ctx);
+  if (!vaults.length) throw unavailable();
+  return readUnsubscribeToken(vaults, token);
+}
+
+/**
+ * Ends what a signed link names, or all of the subscriber's newsletters if `all` is set. Needs only
+ * the key: no transport or other setting can stop someone unsubscribing.
+ */
+export async function unsubscribe(
+  ctx: RouteContext,
+  config: SignupConfig,
+  token: unknown,
+  all: boolean,
+): Promise<Unsubscription | "invalid-unsubscribe"> {
+  const target = await unsubscribeTarget(ctx, token);
+  if (!target) return "invalid-unsubscribe";
+  return config.subscribers(ctx).unsubscribe(target.subscriber, all ? null : target.newsletter);
 }
 
 /** True for a used link that can still be recognised. Changes nothing. */

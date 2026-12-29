@@ -56,6 +56,17 @@ export interface Subscriber {
   sendFailed: boolean;
 }
 
+/**
+ * What is left of someone who unsubscribed from everything: the document id, a keyed hash of the
+ * address, so that the address is not emailed again, and which key made it.
+ */
+export interface Suppression {
+  status: "unsubscribed";
+  keyId: string;
+}
+
+export type SubscriberDocument = Subscriber | Suppression;
+
 export const SUBSCRIBER_INDEXES = ["status", "createdAt", "tokenHash", "tokenExpiresAt", "pendingSince", "usedTokenHash", "usedTokenExpiresAt"];
 
 /**
@@ -63,12 +74,12 @@ export const SUBSCRIBER_INDEXES = ["status", "createdAt", "tokenHash", "tokenExp
  * records are kept. A null revision in `compareAndSet` means insert if absent.
  */
 export type SubscriberStore = Pick<
-  StorageCollection<Subscriber>,
+  StorageCollection<SubscriberDocument>,
   "getVersioned" | "compareAndSet" | "compareAndDelete" | "query"
 >;
 
 /** The store for this site: the plugin's own EmDash storage. */
-export const storeFor = (ctx: PluginContext): SubscriberStore => ctx.storage["subscribers"] as StorageCollection<Subscriber>;
+export const storeFor = (ctx: PluginContext): SubscriberStore => ctx.storage["subscribers"] as StorageCollection<SubscriberDocument>;
 
 export const HOUR_MS = 60 * 60 * 1000;
 export const DAY_MS = 24 * HOUR_MS;
@@ -117,7 +128,7 @@ export async function purgeExpiredSignups(
 
 async function purgeOne(subscribers: SubscriberStore, id: string, now: number): Promise<void> {
   const current = await subscribers.getVersioned(id);
-  if (!current) return;
+  if (!current || current.value.status === "unsubscribed") return;
   const record = current.value;
   const tooOld = record.pendingSince !== null && record.pendingSince <= now - MAX_PENDING_MS;
   const expired = record.tokenExpiresAt !== null && record.tokenExpiresAt <= now;

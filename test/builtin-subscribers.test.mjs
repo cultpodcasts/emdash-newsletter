@@ -26,7 +26,8 @@ subscriberProviderContract("built-in", async ({ options, now }) => {
   const vaults = await openVaults();
   return {
     provider: builtinSubscribers(store, options, { now, vaults }),
-    held: async () => (await store.query({ limit: 100 })).items.length,
+    held: async () =>
+      (await store.query({ limit: 100 })).items.filter(({ data }) => data.status !== "unsubscribed").length,
     consent: async (email) => (await store.getVersioned(await vaults[0].idFor(email)))?.value.subscriptions,
   };
 });

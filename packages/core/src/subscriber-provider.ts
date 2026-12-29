@@ -2,7 +2,7 @@
  * Who holds the list, as opposed to who sends the email (see transport.ts). The plugin validates
  * the request, limits signups overall and writes and sends the emails; a provider keeps track of
  * who is waiting and who is subscribed. It only covers what the plugin does today: there is no
- * unsubscribe, suppression, erasure, export or import yet.
+ * erasure, export or import yet.
  *
  * Providers live in this package for now: none of this is exported, and a site cannot pass one in.
  *
@@ -20,7 +20,9 @@
  *   `emailsPerAddressPerDay` times a day; after a failed send it may be tried again in a minute;
  * - whether a signup is held back, and `lastSendFailed`, depend only on earlier signups and sends,
  *   never on whether the address is subscribed, so the form does not say who is;
- * - each confirmed newsletter keeps its proof of consent (a `Consent`).
+ * - each confirmed newsletter keeps its proof of consent (a `Consent`);
+ * - unsubscribing ends the newsletter's waiting request and any used link too; once nothing is left,
+ *   nothing but a keyed hash of the address is kept, and a signup for it is answered "none".
  */
 import { PluginRouteError } from "emdash";
 import type { SignupSource } from "./subscribers.js";
@@ -49,15 +51,22 @@ export type SignupDecision =
       newsletters: string[];
       expiresAt: number;
     })
-  /** Every newsletter asked for is already subscribed. */
-  | (Sendable & { action: "already-subscribed" })
   /**
-   * Held back by the limits on emails to one address. `lastSendFailed` stops the visitor being
+   * Every newsletter asked for is already subscribed. `subscriber` is the provider's reference to
+   * them, for the unsubscribe links: 1 to 128 URL-safe characters without ".", not the address.
+   */
+  | (Sendable & { action: "already-subscribed"; subscriber: string })
+  /**
+   * Held back by the limits on emails to one address, or because the address unsubscribed from
+   * everything. `lastSendFailed` stops the visitor being
    * told to check for an email that was never sent.
    */
   | { action: "none"; lastSendFailed: boolean };
 
 export type Confirmation = "confirmed" | "already-confirmed" | "invalid-link";
+
+/** "unsubscribed-all" when the subscriber has no newsletter left. */
+export type Unsubscription = "unsubscribed" | "unsubscribed-all";
 
 export interface PurgeLimits {
   /** A run stops once this has passed, and a later one carries on. */
@@ -76,9 +85,14 @@ export interface SubscriberProvider {
   confirm(token: string): Promise<Confirmation>;
   /** True for a used link that can still be recognised. Changes nothing. */
   isUsedToken(token: string): Promise<boolean>;
+  /**
+   * Ends one newsletter, or with null all of them, for the subscriber a signed link names. Safe to
+   * repeat. Throws {@link unavailable} if it cannot record it.
+   */
+  unsubscribe(subscriber: string, newsletter: string | null): Promise<Unsubscription>;
   /** Deletes whatever was never confirmed and is too old to keep. */
   purge(limits: PurgeLimits): Promise<void>;
 }
 
-/** The answer when signup or confirmation cannot be handled just now. */
+/** The answer when signup, confirmation or unsubscribing cannot be handled just now. */
 export const unavailable = () => new PluginRouteError("UNAVAILABLE", "Signup is not available", 503);

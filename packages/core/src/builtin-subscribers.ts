@@ -11,6 +11,7 @@ import {
   purgeExpiredSignups,
   type ConsentRequest,
   type Subscriber,
+  type SubscriberDocument,
   type SubscriberStore,
 } from "./subscribers.js";
 import type { Vault } from "./vault.js";
@@ -30,8 +31,8 @@ async function findRecord(subscribers: SubscriberStore, vaults: Vault[], email: 
 }
 
 /** Whether this token has already confirmed something, and its link would not yet have expired. */
-const usedBy = (record: Subscriber, tokenHash: string, now: number) =>
-  record.usedTokenHash === tokenHash && (record.usedTokenExpiresAt ?? 0) > now;
+const usedBy = (record: SubscriberDocument, tokenHash: string, now: number) =>
+  record.status !== "unsubscribed" && record.usedTokenHash === tokenHash && (record.usedTokenExpiresAt ?? 0) > now;
 
 export interface BuiltinContext {
   now: () => number;
@@ -60,6 +61,8 @@ export function builtinSubscribers(
       const at = new Date(asOf).toISOString();
       for (let attempt = 0; attempt < 3; attempt++) {
         const { vault, id, current } = await findRecord(subscribers, vaults, email);
+        // Someone who unsubscribed from everything is not emailed again.
+        if (current?.value.status === "unsubscribed") return { action: "none", lastSendFailed: false };
         const stored: Subscriber = current?.value ?? {
           email: await vault.seal(email, id),
           keyId: vault.keyId,
@@ -91,10 +94,10 @@ export function builtinSubscribers(
           asked: cooling ? [...new Set([...stored.asked, ...requested])] : requested,
           sendFailed: false,
         };
-        let send: { action: "already-subscribed" } | { action: "confirm"; token: string; newsletters: string[]; expiresAt: number };
+        let send: { action: "already-subscribed"; subscriber: string } | { action: "confirm"; token: string; newsletters: string[]; expiresAt: number };
         const wanted = requested.filter((newsletter) => !stored.subscriptions[newsletter]);
         if (wanted.length === 0) {
-          send = { action: "already-subscribed" };
+          send = { action: "already-subscribed", subscriber: id };
         } else {
           // A request with under a minute left counts as over.
           const since =
@@ -147,7 +150,7 @@ export function builtinSubscribers(
       for (let attempt = 0; attempt < 3; attempt++) {
         const current = await subscribers.getVersioned(match.id);
         const asOf = now();
-        if (!current) return "invalid-link";
+        if (!current || current.value.status === "unsubscribed") return "invalid-link";
         // Another request may have used it since the query above.
         if (usedBy(current.value, tokenHash, asOf)) return "already-confirmed";
         if (current.value.tokenHash !== tokenHash || (current.value.tokenExpiresAt ?? 0) <= asOf) return "invalid-link";
@@ -166,6 +169,39 @@ export function builtinSubscribers(
           subscriptions,
         });
         if (written.applied) return "confirmed";
+      }
+      throw unavailable();
+    },
+
+    async unsubscribe(id, newsletter) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const current = await subscribers.getVersioned(id);
+        const done = newsletter === null ? "unsubscribed-all" : "unsubscribed";
+        // Nothing is held, so there is nothing to end.
+        if (!current) return done;
+        const record = current.value;
+        if (record.status === "unsubscribed") return "unsubscribed-all";
+        let next: SubscriberDocument = { status: "unsubscribed", keyId: record.keyId };
+        if (newsletter !== null) {
+          const { [newsletter]: confirmed, ...subscriptions } = record.subscriptions;
+          const { [newsletter]: waiting, ...pending } = record.pending;
+          if (!confirmed && !waiting) return done;
+          const stillWaiting = Object.keys(pending).length > 0;
+          const stillSubscribed = Object.keys(subscriptions).length > 0;
+          if (stillSubscribed || stillWaiting) {
+            next = {
+              ...record,
+              ...(stillWaiting ? { pending } : NO_PENDING),
+              // A used link must no longer answer "you are subscribed".
+              ...NO_USED,
+              subscriptions,
+              status: stillSubscribed ? "active" : "pending",
+              updatedAt: new Date(now()).toISOString(),
+            };
+          }
+        }
+        const written = await subscribers.compareAndSet(id, current.revision, next);
+        if (written.applied) return next.status === "unsubscribed" ? "unsubscribed-all" : "unsubscribed";
       }
       throw unavailable();
     },

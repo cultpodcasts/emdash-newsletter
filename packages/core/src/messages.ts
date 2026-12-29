@@ -15,12 +15,13 @@ const HTML_ENTITIES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": 
 
 export const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, (c) => HTML_ENTITIES[c] as string);
 
-type Part = string | { url: string; label: string };
+/** `named` puts the label in the plain text too, where links would otherwise look alike. */
+type Part = string | { url: string; label: string; named?: boolean };
 
 // Nothing a visitor typed goes into these emails, so the form cannot be used to write to others.
 function body(subject: string, parts: Part[], { privacyUrl }: MessageContext): MessageBody {
   if (privacyUrl) parts.push("How we handle your address:", { url: privacyUrl, label: "Privacy notice" });
-  const text = parts.map((part) => (typeof part === "string" ? part : part.url)).join("\n\n");
+  const text = parts.map((part) => (typeof part === "string" ? part : part.named ? `${part.label}: ${part.url}` : part.url)).join("\n\n");
   const html = parts.map((part) =>
     typeof part === "string"
       ? `<p>${escapeHtml(part)}</p>`
@@ -51,12 +52,20 @@ export function confirmationMessage(
   );
 }
 
-export function alreadySubscribedMessage(context: MessageContext): MessageBody {
+export interface UnsubscribeChoice {
+  /** What the link ends, such as a newsletter's name. */
+  label: string;
+  url: string;
+}
+
+export function alreadySubscribedMessage(context: MessageContext, choices: UnsubscribeChoice[]): MessageBody {
   const { site, newsletters } = context;
   return body(
     `You are already subscribed to ${site}`,
     [
       `Someone, hopefully you, signed this address up for ${newsletters.join(", ")} from ${site}. It is already subscribed, so there is nothing to do.`,
+      "If you no longer want these emails, unsubscribe. The link opens a page where you press a button.",
+      ...choices.map(({ label, url }) => ({ url, label: `Unsubscribe from ${label}`, named: true })),
     ],
     context,
   );

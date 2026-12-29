@@ -7,7 +7,10 @@ export interface OutgoingEmail {
   subject: string;
   text: string;
   html: string;
-  /** Extra message headers. The plugin sets none yet. */
+  /**
+   * Extra message headers, which a transport must pass on. The plugin sets the `List-Unsubscribe`
+   * headers on email to a subscriber.
+   */
   headers?: Record<string, string>;
 }
 
@@ -36,11 +39,11 @@ export interface EmailTransport {
   /** Admin settings fields. Use type "secret" for keys, which EmDash stores encrypted. */
   settings?: Record<string, SettingField>;
   /**
-   * Throws if a setting is missing or malformed, without calling the service. A signup is then
+   * Throws, or rejects, if a setting is missing or malformed, without calling the service. A signup is then
    * answered "not available", with nothing stored or counted against the rate limits. The error's
    * `name` is logged, so it must not contain a setting's value.
    */
-  checkSettings?(settings: TransportContext["settings"]): void;
+  checkSettings?(settings: TransportContext["settings"]): void | Promise<void>;
   /** Resolves once the service accepted the message; throws otherwise. */
   send(message: OutgoingEmail, context: TransportContext): Promise<SendResult>;
 }
