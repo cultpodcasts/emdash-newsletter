@@ -2,7 +2,7 @@
  * Who holds the list, as opposed to who sends the email (see transport.ts). The plugin validates
  * the request, limits signups overall and writes and sends the emails; a provider keeps track of
  * who is waiting and who is subscribed. It only covers what the plugin does today: there is no
- * erasure, export or import yet.
+ * export or import yet, and an admin removes someone with `suppress`.
  *
  * Providers live in this package for now: none of this is exported, and a site cannot pass one in.
  *
@@ -30,10 +30,13 @@
  * - a suppression or unsubscribe ends any waiting link;
  * - an unsubscribe cannot be lifted. Lifting a bounce or complaint removes that and nothing else:
  *   no one is subscribed by it. An address that had also unsubscribed stays unsubscribed, and any
- *   may then sign up.
+ *   may then sign up;
+ * - `list` gives only those who have neither unsubscribed nor been reported: an address that is not
+ *   to be emailed is never listed, even while a signup after unsubscribing waits. No method adds or
+ *   confirms anyone for an admin.
  */
 import { PluginRouteError } from "emdash";
-import type { Report, SignupSource } from "./subscribers.js";
+import type { Consent, ConsentRequest, Report, SignupSource } from "./subscribers.js";
 
 export interface SignupInput {
   /** Already validated, trimmed and lower-cased. */
@@ -86,6 +89,27 @@ export interface Standing {
   reported: Report | null;
 }
 
+/** What is held about one address, as an admin is shown it. */
+export interface Held {
+  /** null if it cannot be read, such as when the key it was stored under is no longer configured. */
+  address: string | null;
+  /** When the address was first recorded, ISO 8601. */
+  createdAt: string;
+  /** Confirmed subscriptions by newsletter id. */
+  subscriptions: Record<string, Consent>;
+  /** Asked for and not yet confirmed, by newsletter id. */
+  pending: Record<string, ConsentRequest>;
+}
+
+export interface Counts {
+  /** Confirmed to at least one newsletter. */
+  confirmed: number;
+  /** Signed up and not yet confirmed. */
+  unconfirmed: number;
+  /** Not to be emailed: unsubscribed, bounced or complained. */
+  notEmailed: number;
+}
+
 export interface PurgeLimits {
   /** A run stops once this has passed, and a later one carries on. */
   budgetMs: number;
@@ -121,6 +145,19 @@ export interface SubscriberProvider {
    * it cannot record it.
    */
   lift(address: string): Promise<Report | null>;
+  /**
+   * For an admin: one page of the confirmed and unconfirmed, newest first. `cursor` is what the page
+   * before gave; null when there are no more. Changes nothing.
+   */
+  list(page: { limit: number; cursor?: string }): Promise<{ items: Held[]; cursor: string | null }>;
+  /** For an admin. Changes nothing. */
+  counts(): Promise<Counts>;
+  /**
+   * For an admin: what is held about one address, normally one entry, or none. It includes a signup
+   * waiting after an unsubscribe. A bare record of an address not to be emailed is not an entry: ask
+   * `suppression`. Changes nothing.
+   */
+  held(address: string): Promise<Held[]>;
   /** Deletes whatever was never confirmed and is too old to keep. */
   purge(limits: PurgeLimits): Promise<void>;
 }

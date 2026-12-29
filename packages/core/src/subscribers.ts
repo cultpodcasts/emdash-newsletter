@@ -89,7 +89,7 @@ export const SUBSCRIBER_INDEXES = ["status", "createdAt", "tokenHash", "tokenExp
  */
 export type SubscriberStore = Pick<
   StorageCollection<SubscriberDocument>,
-  "getVersioned" | "compareAndSet" | "compareAndDelete" | "query"
+  "getVersioned" | "compareAndSet" | "compareAndDelete" | "query" | "count"
 >;
 
 /** The store for this site: the plugin's own EmDash storage. */

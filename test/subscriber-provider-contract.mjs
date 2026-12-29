@@ -408,4 +408,29 @@ export function subscriberProviderContract(name, create) {
     assert.equal(await s.provider.confirm(never.token), "invalid-link");
     assert.equal((await s.signup()).action, "already-subscribed");
   });
+
+  contract("an admin is given the confirmed and unconfirmed, never one not to be emailed", async (s) => {
+    await s.provider.confirm((await link(s.signup())).token);
+    await s.signup(["extra"], "waiting@example.org");
+    await s.signup(["weekly"], "gone@example.org");
+    await s.provider.suppress("gone@example.org", "unsubscribe");
+    await s.provider.suppress("bounced@example.org", "bounce");
+    await s.signup(["weekly"], "gone@example.org");
+    assert.deepEqual(await s.provider.counts(), { confirmed: 1, unconfirmed: 1, notEmailed: 2 });
+
+    const first = await s.provider.list({ limit: 1 });
+    const second = await s.provider.list({ limit: 1, cursor: first.cursor });
+    assert.equal(second.cursor, null);
+    assert.deepEqual([...first.items, ...second.items].map(({ address }) => address).toSorted(), [EMAIL, "waiting@example.org"]);
+
+    const [held] = await s.provider.held(EMAIL);
+    assert.equal(held.address, EMAIL);
+    assert.deepEqual(Object.keys(held.subscriptions), ["weekly"]);
+    // The signup waiting after an unsubscribe is held, though not listed.
+    const [waiting] = await s.provider.held("gone@example.org");
+    assert.deepEqual([Object.keys(waiting.subscriptions), Object.keys(waiting.pending)], [[], ["weekly"]]);
+    assert.deepEqual(await s.provider.held("bounced@example.org"), []);
+    assert.deepEqual(await s.provider.held("never@example.org"), []);
+  });
+
 }

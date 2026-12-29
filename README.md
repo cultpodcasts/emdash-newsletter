@@ -9,10 +9,11 @@ It can [preview a round-up, send a test and, once approved, send it to subscribe
 | Works now | Not built yet |
 |-----------|---------------|
 | Several newsletters | |
-| Signup by HTML form or JSON | Subscriber list in the admin |
-| Confirmation by email, consent records | Export and erasure of one person |
-| [Unsubscribing](#unsubscribing) by signed link | |
-| Deletion of unconfirmed signups | MCP tools |
+| Signup by HTML form or JSON | Export to a file, import and bulk actions |
+| Confirmation by email, consent records | Erasing send records and sent copies for one person |
+| [Unsubscribing](#unsubscribing) by signed link | MCP tools |
+| Deletion of unconfirmed signups | |
+| [Subscriber list in the admin](#subscriber-list): see one person's record, remove them | |
 | Interface for email transports, and a fake one for tests | |
 | [Round-up preview, test send and approved send](#round-up-preview-test-and-send) | |
 | [Bounce and complaint reports](#bounces-and-complaints) (tested only with made-up reports) | |
@@ -23,7 +24,7 @@ Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not 
 
 ## Two providers
 
-- **Subscriber provider**: who holds the list. Today there is one, built in: EmDash's plugin storage, in whatever database your site uses. The code reaches it through a `SubscriberProvider` interface (signup, confirm, used-link check, unsubscribe, purge; rules in [`test/subscriber-provider-contract.mjs`](test/subscriber-provider-contract.mjs)), but it is internal: a site cannot plug in another, and external databases and contact services are only planned. The interface will change as other providers are built.
+- **Subscriber provider**: who holds the list. Today there is one, built in: EmDash's plugin storage, in whatever database your site uses. The code reaches it through a `SubscriberProvider` interface (signup, confirm, used-link check, unsubscribe, suppressions, the admin's list, purge; rules in [`test/subscriber-provider-contract.mjs`](test/subscriber-provider-contract.mjs)), but it is internal: a site cannot plug in another, and external databases and contact services are only planned. The interface will change as other providers are built.
 - **Email transport**: who sends the email. You pass one or more into the plugin and choose in the admin.
 
 | Email transport | State |
@@ -305,9 +306,19 @@ Anyone can post to the route. A request that is refused is logged as a warning, 
 
 Only permanent bounces and complaints count; a full mailbox or a delay changes nothing. A mail provider that does not tell the service about complaints gives the plugin nothing to act on.
 
+## Subscriber list
+
+In the admin, open **Plugins**, then **Subscribers**. It shows how many are confirmed, not confirmed yet and not emailed, then the confirmed and unconfirmed addresses, newest first, 25 at a time. **View** on a row, or **Look up** with an address, shows what the list holds about one person: when they signed up and, for each newsletter, when it was asked for and confirmed, by which route and under which consent wording.
+
+- **Addresses that unsubscribed, bounced or complained are never listed**, only counted. Looking one up says it is not emailed; a signup waiting after an unsubscribe is shown then, though not listed.
+- **Remove from the list**, after asking once more, does what [unsubscribing from everything](#unsubscribing) does: what is held is deleted, except a keyed hash. **An admin cannot undo it**; only the person can, by [signing up again](#signing-up-again). Use it for a request to unsubscribe or be erased. It does not erase [send records, sent copies](#privacy-behaviour) or database backups. It is logged with the user's id, not the address.
+- **An admin cannot add or confirm anyone**, and there is no import, export to a file or bulk action.
+- The page is on the same private route as Round-up: for users who can manage plugins, with EmDash's CSRF header, and also for **an API token with the `admin` scope, which can therefore read every listed address** and remove people. Give that scope, including to agents, only to what may see your subscribers.
+- A record whose key is no longer in `EMDASH_ENCRYPTION_KEY` shows as "Cannot be read".
+
 ## Suppressed addresses
 
-In the admin, open **Plugins**, then **Suppressions**, and enter an address. It says whether the address is not emailed and why: a **bounce**, a **complaint**, **unsubscribed** (asked for on this site or at the email service), or a bounce or complaint and also unsubscribed. There is no list, as only a keyed hash of each address is kept. Of bounce and complaint, it is the one first reported; where records under different keys differ, a complaint is shown before a bounce.
+In the admin, open **Plugins**, then **Suppressions**, and enter an address. It says whether the address is not emailed and why: a **bounce**, a **complaint**, **unsubscribed** (asked for on this site or at the email service, or [removed by an admin](#subscriber-list)), or a bounce or complaint and also unsubscribed. There is no list, as only a keyed hash of each address is kept. Of bounce and complaint, it is the one first reported; where records under different keys differ, a complaint is shown before a bounce.
 
 **Lift suppression** removes a bounce or complaint, after asking once more. **An admin cannot lift an unsubscribe**: there is no button, and the server does not do it. That includes a suppression made by hand at Postmark, which it reports as an unsubscribe. The person themselves can [sign up again](#signing-up-again). Lifting keeps any unsubscribe, subscribes nobody and sends nothing: everything else about the address was deleted when it was suppressed, so they sign up and confirm again. The log records that a suppression was lifted, its reason and the user's id, not the address; nothing else keeps a note of it.
 
@@ -358,7 +369,7 @@ The `counters` collection holds one hourly total. The plugin stores no names, IP
 
 - The email transport receives each address in order to send to it. Your host's logs may record visitors' IP addresses and the tokens in confirmation and unsubscribe links; that is outside the plugin.
 - The used token's hash is kept only until its link would have expired (`confirmHours` after the email, 48 by default, never more than 7 days), then the [scheduled purge](#scheduled-purge) removes it: where that task runs, usually within about 15 minutes, and later if it has a backlog. An expired hash is never answered "already confirmed". It is part of the subscriber's record, so deleting the record removes it too. Only the latest used link is remembered: confirming another one forgets the earlier.
-- Confirmed subscribers are kept until they unsubscribe: there is no erasure on request yet. Older database backups still hold the encrypted record of someone who has unsubscribed.
+- Confirmed subscribers are kept until they unsubscribe or an admin [removes them](#subscriber-list). Older database backups still hold the encrypted record of someone who has unsubscribed.
 - New, waiting and subscribed addresses get the same answer, so the form does not say who is subscribed. A subscribed address gets an "already subscribed" email instead of a link. A request held back by the resend limits answers faster, which can show that the address was emailed recently. The same is true of an address that bounced or complained. One that unsubscribed is answered like a new one.
 - Confirming takes a button press, so a mail scanner that only opens links confirms nothing.
 - Tokens are random and work once; using one again changes nothing. A resend carries the same link; asking for more newsletters, or new consent wording, makes a new link and the old one stops working, even if the new email fails to send.
@@ -438,6 +449,7 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 - Postgres and libSQL. The plugin uses only EmDash's plugin storage and settings, so it is not tied to a database, but only SQLite has been run.
 - Any real email service, including Amazon SES, Postmark and Resend, and their bounce and complaint reports.
 - A send on a running site, its scheduled task, and how long a batch takes against a real service.
+- The Subscribers and Suppressions pages in a running admin.
 - The Round-up page in a running admin, and how the newsletter looks in real mail programs, on phones or in dark mode.
 - Installing from GitHub Packages; the publish workflow has never run.
 - EmDash versions other than 1.8.0.

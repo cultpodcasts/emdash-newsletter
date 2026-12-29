@@ -100,6 +100,7 @@ test("the admin page offers published posts only", async () => {
   const s = await site();
   assert.deepEqual(s.plugin.admin.pages, [
     { path: "/roundup", label: "Round-up" },
+    { path: "/subscribers", label: "Subscribers" },
     { path: "/suppressions", label: "Suppressions" },
   ]);
   assert.ok(s.plugin.capabilities.includes("content:read"));

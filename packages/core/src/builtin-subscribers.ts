@@ -1,7 +1,7 @@
 /** The built-in subscriber provider: the list is one document per address in a `SubscriberStore`. */
 import { createToken, sha256, TOKEN_PATTERN } from "./crypto.js";
 import type { ResolvedOptions } from "./options.js";
-import { unavailable, type SignupDecision, type SubscriberProvider, type SuppressionReason } from "./subscriber-provider.js";
+import { unavailable, type Held, type SignupDecision, type SubscriberProvider, type SuppressionReason } from "./subscriber-provider.js";
 import {
   DAY_MS,
   HOUR_MS,
@@ -57,7 +57,7 @@ const waitingOn = (record: Suppression) =>
 
 export interface BuiltinContext {
   now: () => number;
-  /** The site's keys, the one for new records first. Only what is given an address needs them. */
+  /** The site's keys, the one for new records first. Only what reads or is given an address needs them. */
   vaults?: Vault[];
 }
 
@@ -104,8 +104,57 @@ export function builtinSubscribers(
     return found;
   };
 
+  const heldIn = (record: SubscriberDocument, address: string | null): Held => ({
+    address,
+    createdAt: record.createdAt!,
+    subscriptions: record.status === "unsubscribed" ? {} : record.subscriptions,
+    pending: record.pending ?? {},
+  });
+
+  /** The address of a record, or null if none of the configured keys can read it. */
+  const addressOf = async (id: string, record: Subscriber) => {
+    try {
+      return (await vaults.find(({ keyId }) => keyId === record.keyId)?.open(record.email, id)) ?? null;
+    } catch {
+      return null;
+    }
+  };
+
   return {
     isUsedToken,
+
+    async list({ limit, cursor }) {
+      if (!vaults.length) throw unavailable();
+      // By status, so that no suppression is read, even one holding the address of a waiting signup.
+      const found = await subscribers.query({
+        where: { status: { in: ["active", "pending"] } },
+        orderBy: { createdAt: "desc" },
+        limit,
+        ...(cursor ? { cursor } : {}),
+      });
+      const items = await Promise.all(
+        found.items.map(async ({ id, data }) => heldIn(data, await addressOf(id, data as Subscriber))),
+      );
+      return { items, cursor: (found.hasMore && found.cursor) || null };
+    },
+
+    async counts() {
+      const [confirmed, unconfirmed, notEmailed] = await Promise.all(
+        ["active", "pending", "unsubscribed"].map((status) => subscribers.count({ status })),
+      );
+      return { confirmed: confirmed!, unconfirmed: unconfirmed!, notEmailed: notEmailed! };
+    },
+
+    async held(address) {
+      if (!vaults.length) throw unavailable();
+      const found: Held[] = [];
+      for (const vault of vaults) {
+        const current = await subscribers.getVersioned(await vault.idFor(address));
+        // Without an address there is only the hash of one, and nothing about them.
+        if (current?.value.email) found.push(heldIn(current.value, address));
+      }
+      return found;
+    },
 
     async suppression(address) {
       const records = (await suppressionsOf(address)).map(({ record }) => record);
