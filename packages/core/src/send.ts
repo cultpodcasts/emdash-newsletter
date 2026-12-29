@@ -7,6 +7,9 @@
  * - Before each email a delivery document is created for that subscriber, only if absent. Whoever
  *   creates it sends; nobody else ever does, whether a batch is repeated, resumed or run twice at
  *   once. An email whose outcome is unknown is therefore not tried again: at most once, never twice.
+ *   A run that stops part way and leaves such a claim pauses the send, so that it is noticed.
+ * - A claim is given back only for an email that certainly did not go. While another run may still
+ *   give one back, the batch is not moved past it.
  * - The subscriber is read again just before sending, so someone who has unsubscribed is left out.
  *
  * The lease on a send only stops two runners working it at once; nothing above depends on it.
@@ -65,6 +68,8 @@ export interface Send {
   leaseUntil: number;
   stalls: number;
   failures: number;
+  /** Someone's record could not be read in this pass of the list, so it must not end as sent. */
+  unread?: boolean;
   /** Why it is paused or not moving. Names settings and error kinds only. */
   problem: string | null;
 }
@@ -169,6 +174,7 @@ export async function changeSend(ctx: PluginContext, id: string, to: "cancelled"
       leaseUntil: 0,
       stalls: 0,
       failures: 0,
+      // `unread` stays with the cursor: whoever could not be read behind it has yet to be tried again.
       problem: null,
     });
     if (written.applied) return true;
@@ -191,6 +197,9 @@ export interface Batch {
 interface Outcome extends Batch {
   /** The whole page was dealt with. */
   complete: boolean;
+  /** Another run that may still be going has a claim on it. */
+  held: boolean;
+  unread: boolean;
   failures: number;
   pause: boolean;
   problem: string | null;
@@ -206,7 +215,16 @@ async function sendPage(
 ): Promise<Outcome> {
   const subscribers = storeFor(ctx);
   const deliveries = deliveriesOf(ctx);
-  const outcome: Outcome = { sent: 0, failed: 0, complete: false, failures: send.failures, pause: false, problem: null };
+  const outcome: Outcome = {
+    sent: 0,
+    failed: 0,
+    complete: false,
+    held: false,
+    unread: false,
+    failures: send.failures,
+    pause: false,
+    problem: null,
+  };
   const deadline = Date.now() + config.sendBudgetMs;
 
   for (const subscriber of ids) {
@@ -215,7 +233,12 @@ async function sendPage(
     const delivery: Delivery = { campaign: id, state: "sending", at: new Date(config.now()).toISOString() };
     const key = `${id}/${subscriber}`;
     const claim = await deliveries.compareAndSet(key, null, delivery);
-    if (!claim.applied) continue;
+    if (!claim.applied) {
+      // A run that has been replaced gives its claim back, so this page has to be looked at again.
+      const other = await deliveries.get(key);
+      if (!other || (other.state === "sending" && config.now() - Date.parse(other.at) < LEASE_MS)) outcome.held = true;
+      continue;
+    }
     /** For an email that certainly did not go. */
     const release = () => deliveries.compareAndDelete(key, claim.revision);
 
@@ -245,10 +268,28 @@ async function sendPage(
       await release();
       return { ...outcome, pause: true, problem: "an encryption key that subscribers were stored under is missing" };
     }
+    // Apart from the send: after an error here nothing has left, so nobody is recorded as failed.
+    let email: string;
     try {
-      const email = await vault.open(record.email, subscriber);
-      const { message, headers } = await render(send.approved, mailer.vaults[0]!, subscriber);
-      await mailer.send(email, { ...message, headers, newsletter: true });
+      email = await vault.open(record.email, subscriber);
+    } catch (error) {
+      ctx.log.error("newsletter subscriber record could not be read", { error: errorName(error) });
+      await release();
+      // Only this record may be bad, so the others still go.
+      outcome.unread = true;
+      continue;
+    }
+    let prepared: Awaited<ReturnType<typeof render>>;
+    try {
+      prepared = await render(send.approved, mailer.vaults[0]!, subscriber);
+    } catch (error) {
+      const name = errorName(error);
+      ctx.log.error("newsletter email could not be built", { error: name });
+      await release();
+      return { ...outcome, pause: true, problem: `the email could not be built (${name})` };
+    }
+    try {
+      await mailer.send(email, { ...prepared.message, headers: prepared.headers, newsletter: true });
     } catch (error) {
       const name = errorName(error);
       ctx.log.error("newsletter send failed", { error: name });
@@ -271,8 +312,18 @@ async function sendPage(
     outcome.sent++;
     outcome.failures = 0;
   }
-  outcome.complete = true;
+  outcome.complete = !outcome.held;
   return outcome;
+}
+
+/**
+ * How many claims the run whose lease was left to expire made and never settled. A run that ends,
+ * in any way it can act on, gives its lease back.
+ */
+async function abandonedClaims(ctx: PluginContext, id: string, leaseUntil: number): Promise<number> {
+  const since = new Date(leaseUntil - LEASE_MS).toISOString();
+  const { items } = await deliveriesOf(ctx).query({ where: { campaign: id, state: "sending" }, limit: 100 });
+  return items.filter(({ data }) => data.at >= since).length;
 }
 
 /** The oldest send that is waiting and not being worked. */
@@ -292,6 +343,21 @@ export async function runSend(ctx: PluginContext, config: SignupConfig, only?: s
   const sends = sendsOf(ctx);
   const current = await sends.getVersioned(id);
   if (!current || current.value.status !== "sending" || current.value.leaseUntil > now) return null;
+  // Before the lease is taken again, so that if this fails it is looked for again.
+  const lost = current.value.leaseUntil ? await abandonedClaims(ctx, id, current.value.leaseUntil) : 0;
+  if (lost) {
+    const problem =
+      `a run stopped part way, leaving ${lost} email(s) that may or may not have gone and will not be tried again. ` +
+      "If it happens again, lower sendBatchSize to fit your host's limits. Resume sends the rest";
+    ctx.log.error("newsletter send paused, a run stopped part way", { lost });
+    const paused = await sends.compareAndSet(id, current.revision, {
+      ...current.value,
+      status: "paused",
+      leaseUntil: 0,
+      problem,
+    });
+    return paused.applied ? { sent: 0, failed: 0 } : null;
+  }
   const send: Send = { ...current.value, leaseUntil: now + LEASE_MS };
   const lease = await sends.compareAndSet(id, current.revision, send);
   if (!lease.applied) return null;
@@ -328,13 +394,28 @@ export async function runSend(ctx: PluginContext, config: SignupConfig, only?: s
   const ids = page.items.filter(({ data }) => isDue(data, send)).map((item) => item.id);
   const outcome = await sendPage(ctx, config, id, send, mailer, ids);
   const progress = outcome.sent + outcome.failed > 0;
+  const unread = !!send.unread || outcome.unread;
+  const listEnd = outcome.complete && !page.hasMore;
   await finish({
     failures: outcome.failures,
     stalls: 0,
-    problem: outcome.problem,
+    unread,
+    problem: outcome.problem ?? (unread ? "a subscriber's record could not be read; the send will not finish without them" : null),
     ...(!progress && outcome.problem ? stalled(outcome.problem) : {}),
     ...(outcome.pause ? { status: "paused" } : {}),
-    ...(outcome.complete ? { cursor: page.cursor ?? null, ...(page.hasMore ? {} : { status: "sent" }) } : {}),
+    ...(outcome.complete ? { cursor: page.cursor ?? null } : {}),
+    ...(listEnd && !unread ? { status: "sent" } : {}),
+    // Not "sent": whoever could not be read has no claim, so another pass of the list tries them.
+    ...(listEnd && unread
+      ? {
+          status: "paused",
+          cursor: null,
+          unread: false,
+          problem:
+            "some subscribers' records could not be read, so they have not been sent it. " +
+            "Resume tries them again; Cancel send gives up on them",
+        }
+      : {}),
   });
   return { sent: outcome.sent, failed: outcome.failed };
 }

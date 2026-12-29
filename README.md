@@ -253,14 +253,16 @@ Approving is offered when the transport can send newsletters, the sender is set,
 - **Who gets it:** those who had confirmed that newsletter when it was approved and are still subscribed when their email is about to go.
 - **One send per post and newsletter.** Approving again is refused, unless the send was cancelled; then whoever it already reached is skipped.
 - **No subscriber is sent it twice.** Before each email a delivery record is created for that subscriber, only if absent, so repeated, resumed or simultaneous runs cannot both send. The price: an email whose outcome is unknown, or that failed, **is never tried again**. The Round-up page counts both.
-- The exception is a refusal that is certainly not about the recipient (sending too fast, quota used up, key or account refused), which SES and Postmark report: that email is tried again later.
+- The exception is a refusal that is certainly not about the recipient (sending too fast, quota used up, or the key, account, sender or set-up refused), which SES and Postmark report: that email is tried again later.
+- **An email that cannot be made** has not gone, so it is not counted as failed. If it cannot be built, the send pauses at once. If a subscriber's record cannot be read, the others are sent it, and the send then pauses instead of finishing. **Resume** tries again, and pauses again for as long as a record stays unreadable; **Cancel send** gives up on them.
+- **A run that stops part way**, leaving an email whose outcome is unknown, pauses the send at the next run, once its two-minute lease has ended. That email is still not tried again; **Resume** sends the rest.
 - A send pauses after 5 failures in a row, or 10 runs in a row that could send nothing. **Resume** carries on. **Cancel send** stops it before the next email; one already on its way cannot be taken back.
 
 Not handled: if instances run with different first keys while you [change the key](#changing-the-key), one address can get two records and so two emails.
 
 ### Batches and limits
 
-A plugin task runs every minute and sends one batch: at most `sendBatchSize` emails (5 by default, so about 300 an hour), one at a time, starting none after 20 seconds. Each recipient takes about 5 database queries or requests, so size the batch to your host: Cloudflare limits both [per Worker invocation](https://developers.cloudflare.com/workers/platform/limits/), and the free plan allows about 50. Going over the limit part way through can leave a subscriber recorded as "outcome not known" and never sent. On Cloudflare the task needs the same [`scheduled()` handler and Cron Trigger](#scheduled-purge) as the purge, at `* * * * *`; without them, use **Send next batch now**.
+A plugin task runs every minute and sends one batch: at most `sendBatchSize` emails (5 by default, so about 300 an hour), one at a time, starting none after 20 seconds. Each recipient takes about 5 database queries or requests, so size the batch to your host: Cloudflare limits both [per Worker invocation](https://developers.cloudflare.com/workers/platform/limits/), and the free plan allows about 50. Going over the limit part way through can leave a subscriber recorded as "outcome not known" and never sent; the send then [pauses](#approval-and-sending). On Cloudflare the task needs the same [`scheduled()` handler and Cron Trigger](#scheduled-purge) as the purge, at `* * * * *`; without them, use **Send next batch now**.
 
 ### Before sending to real subscribers
 

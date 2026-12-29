@@ -85,16 +85,22 @@ function requestBody(message: OutgoingEmail, stream: string): string {
 const ERRORS: Record<number, [name: string, explanation: string]> = {
   10: ["PostmarkUnauthorized", "check the server API token"],
   300: ["PostmarkSendValidation", "check that the From address is a confirmed sender signature or on a verified domain"],
+  400: ["PostmarkSenderNotFound", "the From address has no sender signature or verified domain"],
+  401: ["PostmarkSenderNotConfirmed", "the From address's sender signature is not confirmed"],
   406: [
     "PostmarkInactiveRecipient",
     "the recipient is suppressed after a hard bounce, a spam complaint or a manual suppression",
   ],
   412: ["PostmarkAccountPending", "until the account is approved, recipients must be on the From address's domain"],
   413: ["PostmarkAccountNotApproved", "the account is not approved to send"],
+  1226: ["PostmarkStreamNotFound", "check the broadcast stream ID"],
+  1235: ["PostmarkStreamNotFound", "check the broadcast stream ID"],
+  1236: ["PostmarkStreamNotForSending", "check that the broadcast stream ID is a stream that sends"],
+  1480: ["PostmarkIpNotAllowed", "the server's IP address is not allowed to send"],
 };
 
-/** Refusals of the token or the account: unauthorised, out of credits, not approved. */
-const ACCOUNT_CODES = [10, 405, 413];
+/** Refusals of the token, the account, the sender or the stream, which say nothing about the recipient. */
+const SET_UP_CODES = [10, 400, 401, 405, 412, 413, 1226, 1235, 1236, 1480];
 
 function failure(status: number, code: number | undefined): PostmarkError {
   const [name, explanation] =
@@ -106,7 +112,7 @@ function failure(status: number, code: number | undefined): PostmarkError {
           "see the API error codes in Postmark's documentation",
         ]);
   const answered = code === undefined ? `${status}` : `${status} with error code ${code}`;
-  const retryable = status === 401 || status === 429 || (code !== undefined && ACCOUNT_CODES.includes(code));
+  const retryable = status === 401 || status === 429 || (code !== undefined && SET_UP_CODES.includes(code));
   return new PostmarkError(name, `Postmark answered ${answered}: ${explanation}`, status, code, retryable);
 }
 
