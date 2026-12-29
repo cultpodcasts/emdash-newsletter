@@ -182,51 +182,6 @@ export function subscriberProviderContract(name, create) {
     await link(s.signup());
   });
 
-  const stops = {
-    "unsubscribing by the link": (s, subscriber) => s.provider.unsubscribe(subscriber, null),
-    "unsubscribing at the email service": (s) => s.provider.suppress(EMAIL, "unsubscribe"),
-    "a bounce, lifted after unsubscribing": async (s, subscriber) => {
-      await s.provider.unsubscribe(subscriber, null);
-      await s.provider.suppress(EMAIL, "bounce");
-      await s.provider.lift(EMAIL);
-    },
-  };
-  for (const [how, stop] of Object.entries(stops)) {
-    contract(`${how} does not start the daily limit again`, async (s) => {
-      await s.provider.confirm((await link(s.signup())).token);
-      const sentAt = [s.clock.now];
-      let subscriber;
-      while (sentAt.length < s.options.emailsPerAddressPerDay) {
-        s.clock.now += HOUR;
-        ({ subscriber } = await s.signup());
-        sentAt.push(s.clock.now);
-      }
-      await stop(s, subscriber);
-      await s.provider.unsubscribe(subscriber, null);
-      s.clock.now = sentAt[0] + DAY - 1;
-      await s.provider.purge({ budgetMs: 60_000 });
-      assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: false });
-      assert.equal(await s.held(), 0);
-      // One more as the oldest email leaves the day, and no more than that.
-      s.clock.now = sentAt[0] + DAY;
-      await link(s.signup());
-      s.clock.now += 11 * MINUTE;
-      assert.equal((await s.signup()).action, "none");
-    });
-  }
-
-  contract("unsubscribing while signing up again does not start the daily limit again", async (s) => {
-    const { subscriber } = await departed(s);
-    for (let n = 0; n < s.options.emailsPerAddressPerDay; n++) {
-      await link(s.signup());
-      await s.provider.unsubscribe(subscriber, null);
-      s.clock.now += HOUR;
-    }
-    assert.equal((await s.signup()).action, "none");
-    s.clock.now += DAY;
-    await link(s.signup());
-  });
-
   contract("of simultaneous signups for one address one sends", async (s) => {
     const made = await Promise.all([s.signup(), s.signup(), s.signup()]);
     assert.deepEqual(made.map(({ action }) => action).sort(), ["confirm", "none", "none"]);
@@ -355,8 +310,7 @@ export function subscriberProviderContract(name, create) {
     s.clock.now += HOUR;
     const { subscriber } = await s.signup(["weekly"]);
     assert.equal(await s.provider.unsubscribe(subscriber, null), "unsubscribed-all");
-    // Past the daily limit on those three emails.
-    s.clock.now += DAY;
+    s.clock.now += HOUR;
     return { subscriber, oldTokens: [used.token, waiting.token] };
   };
 

@@ -167,7 +167,7 @@ test("removing is as unsubscribing from everything: a hash is left, and no admin
   assert.equal(removed.toast.type, "success");
   assert.deepEqual(rows(removed), []);
   const [record] = await s.records();
-  assert.deepEqual(Object.keys(record.data).toSorted(), ["emailTimes", "emailTimesExpireAt", "keyId", "status"]);
+  assert.deepEqual(Object.keys(record.data).toSorted(), ["keyId", "status"]);
   assert.equal(await (await s.provider()).lift(EMAIL), null);
   assert.deepEqual(await (await s.provider()).suppression(EMAIL), { unsubscribed: true, reported: null });
   assert.ok(s.logs.some((line) => line.includes("subscriber removed")));

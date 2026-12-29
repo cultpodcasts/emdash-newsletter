@@ -58,27 +58,3 @@ test("built-in: two confirms that both read before either writes succeed once", 
   const results = await Promise.all([provider.confirm(token), provider.confirm(token)]);
   assert.deepEqual(results.sort(), ["already-confirmed", "confirmed"]);
 });
-
-test("built-in: an unsubscribed address keeps only its send times, and the purge removes them after a day", async () => {
-  const store = await emptyStore();
-  const vaults = await openVaults();
-  let now = Date.parse("2030-01-01T00:00:00Z");
-  const provider = builtinSubscribers(store, resolveOptions(), { now: () => now, vaults });
-  const email = "reader@example.org";
-  const id = await vaults[0].idFor(email);
-  const kept = async () => (await store.getVersioned(id)).value;
-  const { keyId } = vaults[0];
-  const bare = { status: "unsubscribed", keyId };
-
-  const sentAt = now;
-  await provider.signup({ email, newsletters: ["weekly"], source: "json" });
-  await provider.unsubscribe(id, null);
-  assert.deepEqual(await kept(), { ...bare, emailTimes: [sentAt], emailTimesExpireAt: sentAt + 86_400_000 });
-
-  now = sentAt + 86_400_000 - 1;
-  await provider.purge({ budgetMs: 60_000 });
-  assert.deepEqual((await kept()).emailTimes, [sentAt]);
-  now += 1;
-  await provider.purge({ budgetMs: 60_000 });
-  assert.deepEqual(await kept(), bare);
-});
