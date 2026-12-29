@@ -240,7 +240,7 @@ In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest p
 - Only text is carried over: paragraphs, headings, lists, quotes, links, code and dividers. Images, embeds and other blocks stay on the website, with a note in the email; the preview names them.
 - Both versions carry links to unsubscribe from that newsletter and from all, and the [one-click headers](#unsubscribing) on https sites. In a send each subscriber gets their own; in a test the links open the real page, but the buttons change nothing.
 - The preview shows the plain text. To see the HTML, send a test: the admin cannot show it.
-- The page is for users who can manage plugins (admins). EmDash requires its CSRF header on it. **An API token with the `admin` scope can also call it, including to approve a real send**, so give that scope only to what you would let email your subscribers.
+- The page is for users who can manage plugins (admins). EmDash requires its CSRF header on it. **An API token with the `admin` scope can also call it, including to approve a real send**, so give that scope only to what you would let email your subscribers. It shows counts, never subscribers.
 - Only transports that say they can send newsletters are used: [Amazon SES](packages/ses/README.md) and [Postmark](packages/postmark/README.md#transactional-and-broadcast), not [Resend](packages/resend/README.md).
 
 ### Approval and sending
@@ -315,7 +315,7 @@ In the admin, open **Plugins**, then **Subscribers**. It shows how many are conf
 - **Addresses that unsubscribed, bounced or complained are never listed**, only counted. Looking one up says it is not emailed; a signup waiting after an unsubscribe is shown then, though not listed.
 - **Remove from the list**, after asking once more, does what [unsubscribing from everything](#unsubscribing) does: what is held is deleted, except a keyed hash. **An admin cannot undo it**; only the person can, by [signing up again](#signing-up-again). Use it for a request to unsubscribe or be erased. It does not erase [send records, sent copies](#privacy-behaviour) or database backups. It is logged with the user's id, not the address.
 - **An admin cannot add or confirm anyone**, and there is no import, export to a file or bulk action.
-- The page is on the same private route as Round-up: for users who can manage plugins, with EmDash's CSRF header, and also for **an API token with the `admin` scope, which can therefore read every listed address** and remove people. Give that scope, including to agents, only to what may see your subscribers.
+- The page is on the same private route as Round-up: for users who can manage plugins, with EmDash's CSRF header. An API token gets [the counts only](#what-an-api-token-can-see).
 - A record whose key is no longer in `EMDASH_ENCRYPTION_KEY` shows as "Cannot be read".
 
 ## Suppressed addresses
@@ -326,7 +326,20 @@ In the admin, open **Plugins**, then **Suppressions**, and enter an address. It 
 
 - Lift a complaint only if they ask you to.
 - The email service may suppress the address too (SES's account list, Postmark's or Resend's suppressions). Remove it there as well, or the next email to it fails and a report may suppress it here again. So does a report that is delivered again or replayed.
-- The page is on the same private route as Round-up: for users who can manage plugins, with EmDash's CSRF header, and also for **an API token with the `admin` scope**.
+- The page is on the same private route as Round-up: for users who can manage plugins, with EmDash's CSRF header. An API token [cannot look up or lift anything](#what-an-api-token-can-see).
+
+## What an API token can see
+
+A token with the `admin` scope (an API token or an OAuth token) gets counts, never an address or anything about one person. **Subscribers** shows it the three totals, **Suppressions** nothing, and it cannot look up, remove or lift. It keeps the Round-up page, approval included.
+
+The plugin decides this itself, as EmDash does not tell a route that a token was used: a request counts as a signed-in person's only with EmDash's `X-EmDash-Request: 1` header and no `Authorization` header of any kind. So a site that puts HTTP Basic authentication in front of its admin shows signed-in admins counts only too, as does running the plugin sandboxed.
+
+This stops a token reading the list through the plugin. It does **not** contain someone who holds an `admin` token and sets out to get the list, because EmDash lets that token:
+
+- invite a new admin, or add a passkey to its own user, and then sign in as a person;
+- change the email transport's settings, such as its API key, to an account of their own, then approve a send, which hands that account every recipient.
+
+Plugin storage, where the list is, is left out of EmDash's backups, exports and MCP tools as of 1.8.0, and addresses in it are encrypted. Treat an `admin` token as able to do anything an admin can.
 
 ## Scheduled purge
 

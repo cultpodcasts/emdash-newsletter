@@ -188,7 +188,7 @@ export function createNewsletterPlugin(
       },
     },
     routes: {
-      // The admin pages (Block Kit). Private: EmDash asks for a signed-in admin and its CSRF header.
+      // The admin pages (Block Kit). Private: EmDash asks for a signed-in admin and its CSRF header, or an admin token, which gets counts only (caller.ts).
       admin: {
         permission: "plugins:manage",
         methods: ["POST"],
