@@ -1,13 +1,15 @@
 /**
  * The admin's Suppressions page (EmDash Block Kit): look up an address to see whether, and why, it
- * is not emailed, and lift a bounce or complaint, never someone's own unsubscribe. Only keyed hashes of suppressed addresses are kept, so there is no
+ * is not emailed, and lift a bounce or complaint, never someone's own unsubscribe. Only keyed hashes
+ * of suppressed addresses are kept, so there is no
  * list to show: the admin enters the address. It is served by the plugin's private `admin` route,
  * like the Round-up page.
  */
 import type { RouteContext } from "emdash";
 import { banner, record, type Block } from "./blocks.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
-import type { SubscriberProvider, SuppressionReason } from "./subscriber-provider.js";
+import type { Standing, SubscriberProvider } from "./subscriber-provider.js";
+import type { Report } from "./subscribers.js";
 import { openVaults } from "./vault.js";
 
 export const SUPPRESSIONS_PAGE = { path: "/suppressions", label: "Suppressions" };
@@ -15,10 +17,10 @@ export const SUPPRESSIONS_PAGE = { path: "/suppressions", label: "Suppressions" 
 type Response = { blocks: Block[]; toast?: { type: "success" | "error"; message: string } };
 
 const UNSUBSCRIBED = "Unsubscribed: asked for on this site or at the email service";
-const NOT_LIFTED = "Someone who unsubscribed stays unsubscribed: this cannot be lifted.";
+const NOT_LIFTED = "An admin cannot lift an unsubscribe. They can subscribe again themselves, by signing up and confirming.";
 
 /** The reasons that can be lifted. */
-const LIFTABLE: Record<Exclude<SuppressionReason, "unsubscribe">, { label: string; warning: string }> = {
+const LIFTABLE: Record<Report, { label: string; warning: string }> = {
   bounce: {
     label: "Bounce: the email service reported that it cannot take email",
     warning: "Lift it if the address works, or what caused the bounce is fixed.",
@@ -42,8 +44,8 @@ const HEADER: Block[] = [
   },
 ];
 
-function found(address: string, reason: SuppressionReason | null): Block[] {
-  if (!reason) return [banner("Not suppressed", `Nothing stops ${address} being signed up and emailed.`, "default")];
+function found(address: string, { unsubscribed, reported }: Standing): Block[] {
+  if (!reported && !unsubscribed) return [banner("Not suppressed", `Nothing stops ${address} being signed up and emailed.`, "default")];
   const why = (label: string): Block => ({
     type: "fields",
     fields: [
@@ -51,13 +53,16 @@ function found(address: string, reason: SuppressionReason | null): Block[] {
       { label: "Why it is not emailed", value: label },
     ],
   });
-  if (reason === "unsubscribe") return [why(UNSUBSCRIBED), { type: "context", text: NOT_LIFTED }];
-  const { label, warning } = LIFTABLE[reason];
+  if (!reported) return [why(UNSUBSCRIBED), { type: "context", text: NOT_LIFTED }];
+  const { label, warning } = LIFTABLE[reported];
+  const effect = unsubscribed
+    ? "Lifting leaves their unsubscribe in place and sends nothing: they can then sign up and confirm again."
+    : "Lifting subscribes nobody and sends nothing: they have to sign up and confirm again.";
   return [
-    why(label),
+    why(unsubscribed ? `${label}. Also unsubscribed` : label),
     {
       type: "context",
-      text: `${warning} Lifting subscribes nobody and sends nothing: they have to sign up and confirm again. If the email service suppresses it too, remove it there as well.`,
+      text: `${warning} ${effect} If the email service suppresses it too, remove it there as well.`,
     },
     {
       type: "actions",
@@ -70,7 +75,7 @@ function found(address: string, reason: SuppressionReason | null): Block[] {
           style: "danger",
           confirm: {
             title: "Lift this suppression?",
-            text: `${address} will be able to sign up and be emailed again. ${warning}`,
+            text: `${address} will be able to sign up again. ${warning}`,
             confirm: "Lift",
             deny: "Keep it",
             style: "danger",
@@ -104,16 +109,14 @@ export async function suppressionsAdmin(ctx: RouteContext, config: SignupConfig)
     const subscribers = config.subscribers(ctx, { vaults });
     if (action === "lookup") return await show(subscribers, address);
     const reason = await subscribers.lift(address);
-    if (reason === "unsubscribe") {
-      return { ...(await show(subscribers, address)), toast: { type: "error", message: NOT_LIFTED } };
-    }
     // Never the address, or its hash.
     if (reason) ctx.log.info("newsletter suppression lifted", { reason, user: ctx.user?.id ?? null });
+    const standing = await subscribers.suppression(address);
     return {
-      ...(await show(subscribers, address)),
+      ...page(...found(address, standing)),
       toast: reason
         ? { type: "success", message: "Suppression lifted." }
-        : { type: "error", message: "There was no suppression to lift." },
+        : { type: "error", message: standing.unsubscribed ? NOT_LIFTED : "There was no suppression to lift." },
     };
   } catch (error) {
     ctx.log.error("newsletter suppressions page failed", { error: errorName(error) });

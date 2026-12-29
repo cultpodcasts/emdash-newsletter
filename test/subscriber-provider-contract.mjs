@@ -1,6 +1,9 @@
 // What every subscriber provider must do, through the SubscriberProvider interface alone. To test a
 // new provider, call this from a *.test.mjs file, as builtin-subscribers.test.mjs does.
 //
+const CLEAR = { unsubscribed: false, reported: null };
+const UNSUBSCRIBED = { unsubscribed: true, reported: null };
+
 // `create({ options, now })` returns, for an empty list:
 //   provider        the SubscriberProvider, reading the time from `now`
 //   held()          how many addresses the provider holds anywhere, confirmed or not; what is kept only
@@ -199,12 +202,12 @@ export function subscriberProviderContract(name, create) {
   contract("lifting a suppression forgets it, says why it was there, and subscribes nobody", async (s) => {
     for (const reason of ["bounce", "complaint"]) {
       const email = `${reason}@example.org`;
-      assert.equal(await s.provider.suppression(email), null);
+      assert.deepEqual(await s.provider.suppression(email), CLEAR);
       assert.equal(await s.provider.lift(email), null);
       await s.provider.suppress(email, reason);
-      assert.equal(await s.provider.suppression(email), reason);
+      assert.deepEqual(await s.provider.suppression(email), { unsubscribed: false, reported: reason });
       assert.equal(await s.provider.lift(email), reason);
-      assert.equal(await s.provider.suppression(email), null);
+      assert.deepEqual(await s.provider.suppression(email), CLEAR);
       assert.equal(await s.provider.lift(email), null);
       assert.equal(await s.held(), 0);
     }
@@ -214,9 +217,8 @@ export function subscriberProviderContract(name, create) {
 
   contract("an unsubscribe cannot be lifted", async (s) => {
     await s.provider.suppress(EMAIL, "unsubscribe");
-    for (let n = 0; n < 2; n++) assert.equal(await s.provider.lift(EMAIL), "unsubscribe");
-    assert.equal(await s.provider.suppression(EMAIL), "unsubscribe");
-    assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: false });
+    for (let n = 0; n < 2; n++) assert.equal(await s.provider.lift(EMAIL), null);
+    assert.deepEqual(await s.provider.suppression(EMAIL), UNSUBSCRIBED);
   });
 
   for (const reported of ["bounce", "complaint"]) {
@@ -235,10 +237,15 @@ export function subscriberProviderContract(name, create) {
           const steps = [() => s.provider.suppress(EMAIL, reported), () => unsubscribe(s, subscriber)];
           if (first === "unsubscribe") steps.reverse();
           for (const step of steps) await step();
-          assert.equal(await s.provider.suppression(EMAIL), "unsubscribe");
-          assert.equal(await s.provider.lift(EMAIL), "unsubscribe");
+          assert.deepEqual(await s.provider.suppression(EMAIL), { unsubscribed: true, reported });
           s.clock.now += DAY;
           assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: false });
+          // An admin may lift the report, which leaves the unsubscribe for the person to undo.
+          assert.equal(await s.provider.lift(EMAIL), reported);
+          assert.equal(await s.provider.lift(EMAIL), null);
+          assert.deepEqual(await s.provider.suppression(EMAIL), UNSUBSCRIBED);
+          await s.provider.confirm((await link(s.signup())).token);
+          assert.deepEqual(await s.provider.suppression(EMAIL), CLEAR);
         });
       }
     }
@@ -272,7 +279,7 @@ export function subscriberProviderContract(name, create) {
     assert.deepEqual((await link(s.signup())).newsletters, ["weekly"], "can be asked for again");
   });
 
-  contract("unsubscribing from everything keeps no subscriber, and the address is not emailed again", async (s) => {
+  contract("unsubscribing from everything keeps no subscriber, until they sign up again", async (s) => {
     const subscriber = await subscribed(s);
     for (let n = 0; n < 2; n++) assert.equal(await s.provider.unsubscribe(subscriber, null), "unsubscribed-all");
     assert.equal(await s.provider.unsubscribe(subscriber, "weekly"), "unsubscribed-all");
@@ -281,7 +288,7 @@ export function subscriberProviderContract(name, create) {
     for (const later of [HOUR, 30 * DAY]) {
       s.clock.now += later;
       await s.provider.purge({ budgetMs: 60_000 });
-      assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: false });
+      assert.deepEqual(await s.provider.suppression(EMAIL), UNSUBSCRIBED);
       assert.equal(await s.held(), 0);
     }
   });
@@ -291,9 +298,85 @@ export function subscriberProviderContract(name, create) {
     assert.equal(await s.provider.unsubscribe(subscriber, "weekly"), "unsubscribed");
     assert.equal(await s.provider.unsubscribe(subscriber, "extra"), "unsubscribed-all");
     assert.equal(await s.held(), 0);
-    s.clock.now += HOUR;
-    assert.equal((await s.signup()).action, "none");
+    assert.deepEqual(await s.provider.suppression(EMAIL), UNSUBSCRIBED);
   });
+
+  /** Someone who confirmed, asked for more, then unsubscribed from everything; with their old links. */
+  const departed = async (s) => {
+    const used = await link(s.signup());
+    await s.provider.confirm(used.token);
+    s.clock.now += HOUR;
+    const waiting = await link(s.signup(["extra"]));
+    s.clock.now += HOUR;
+    const { subscriber } = await s.signup(["weekly"]);
+    assert.equal(await s.provider.unsubscribe(subscriber, null), "unsubscribed-all");
+    s.clock.now += HOUR;
+    return { subscriber, oldTokens: [used.token, waiting.token] };
+  };
+
+  contract("someone who unsubscribed may sign up again, and is subscribed only once they confirm", async (s) => {
+    const { oldTokens } = await departed(s);
+    const again = await link(s.signup(["extra"]));
+    assert.deepEqual(again.newsletters, ["extra"]);
+    assert.ok(!oldTokens.includes(again.token));
+    assert.deepEqual(await s.provider.suppression(EMAIL), UNSUBSCRIBED, "not before the click");
+    for (const token of oldTokens) {
+      assert.equal(await s.provider.confirm(token), "invalid-link");
+      assert.equal(await s.provider.isUsedToken(token), false);
+    }
+    assert.equal(await s.provider.confirm(again.token), "confirmed");
+    assert.equal(await s.provider.confirm(again.token), "already-confirmed");
+    assert.deepEqual(await s.provider.suppression(EMAIL), CLEAR);
+    assert.deepEqual(Object.keys(await s.consent(EMAIL)), ["extra"], "nothing from before");
+    s.clock.now += HOUR;
+    assert.equal((await s.signup(["extra"])).action, "already-subscribed");
+  });
+
+  contract("signing up again is held to the same limits", async (s) => {
+    await departed(s);
+    const first = await link(s.signup());
+    assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: false });
+    await first.sendFailed();
+    assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: true });
+    const actions = [];
+    for (let n = 1; n <= s.options.emailsPerAddressPerDay; n++) {
+      s.clock.now += HOUR;
+      const made = await s.signup();
+      actions.push(made.action);
+      if (made.action === "confirm") assert.equal(made.token, first.token);
+    }
+    assert.deepEqual(actions, [...Array(s.options.emailsPerAddressPerDay - 1).fill("confirm"), "none"]);
+    assert.equal((await Promise.all([s.signup(), s.signup()])).filter(({ action }) => action !== "none").length, 0);
+  });
+
+  contract("a signup again that is never confirmed leaves them unsubscribed", async (s) => {
+    await departed(s);
+    const again = await link(s.signup());
+    s.clock.now += 7 * DAY;
+    assert.equal(await s.provider.confirm(again.token), "invalid-link");
+    await s.provider.purge({ budgetMs: 60_000 });
+    assert.equal(await s.held(), 0);
+    assert.deepEqual(await s.provider.suppression(EMAIL), UNSUBSCRIBED);
+    await link(s.signup());
+  });
+
+  const ends = {
+    "unsubscribing by an old link for all": (s, subscriber) => s.provider.unsubscribe(subscriber, null),
+    "unsubscribing by an old link for one newsletter": (s, subscriber) => s.provider.unsubscribe(subscriber, "weekly"),
+    "unsubscribing at the email service": (s) => s.provider.suppress(EMAIL, "unsubscribe"),
+    "a bounce": (s) => s.provider.suppress(EMAIL, "bounce"),
+    "a complaint": (s) => s.provider.suppress(EMAIL, "complaint"),
+  };
+  for (const [what, end] of Object.entries(ends)) {
+    contract(`${what} ends the link of a signup after unsubscribing`, async (s) => {
+      const { subscriber } = await departed(s);
+      const again = await link(s.signup());
+      await end(s, subscriber);
+      assert.equal(await s.provider.confirm(again.token), "invalid-link");
+      assert.equal(await s.held(), 0);
+      assert.equal((await s.provider.suppression(EMAIL)).unsubscribed, true);
+    });
+  }
 
   contract("unsubscribing ends a waiting request and a used link", async (s) => {
     const first = await link(s.signup());

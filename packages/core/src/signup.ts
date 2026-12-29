@@ -220,6 +220,12 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
       await send(email, message);
     }
   } catch (error) {
+    // The service holds this address back itself. Answered as a sent email would be, or the form
+    // would show which addresses are suppressed, such as one that unsubscribed there.
+    if ((error as { suppressedRecipient?: unknown } | null)?.suppressedRecipient === true) {
+      ctx.log.warn("newsletter email not sent: the email service suppresses the recipient", { error: errorName(error) });
+      return;
+    }
     await decision.sendFailed();
     ctx.log.error("newsletter email failed", { error: errorName(error) });
     throw sendFailed();

@@ -113,6 +113,7 @@ for (const [title, name, status, body, code] of [
       assert.equal(error.name, name);
       assert.equal(error.status, status);
       assert.equal(error.errorCode, code);
+      assert.equal(error.suppressedRecipient, code === 406);
       const shown = `${error.name} ${error.message} ${error.stack} ${JSON.stringify(error)}`.toLowerCase();
       for (const private_ of [TO, FROM, TOKEN]) assert.ok(!shown.includes(private_), private_);
       return true;

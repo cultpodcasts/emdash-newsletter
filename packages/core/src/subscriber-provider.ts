@@ -22,15 +22,18 @@
  *   never on whether the address is subscribed, so the form does not say who is;
  * - each confirmed newsletter keeps its proof of consent (a `Consent`);
  * - unsubscribing ends the newsletter's waiting request and any used link too; once nothing is left,
- *   nothing but a keyed hash of the address is kept, and a signup for it is answered "none";
- * - a suppressed address is left like one that unsubscribed from everything, whether or not it was
- *   held before;
- * - an unsubscribe is remembered as one, also when the address had already bounced or complained;
- * - an unsubscribe cannot be lifted. Lifting a bounce or complaint deletes what was kept and nothing
- *   else: no one is subscribed by it, and the address may then sign up as a new one.
+ *   nothing but a keyed hash of the address is kept;
+ * - someone who unsubscribed from everything may sign up again: they stay unsubscribed until they
+ *   confirm, no link from before works, and a signup never confirmed leaves only the keyed hash;
+ * - a bounce or complaint is remembered for an address whether or not it was held or had
+ *   unsubscribed, and while it is, a signup is answered "none";
+ * - a suppression or unsubscribe ends any waiting link;
+ * - an unsubscribe cannot be lifted. Lifting a bounce or complaint removes that and nothing else:
+ *   no one is subscribed by it. An address that had also unsubscribed stays unsubscribed, and any
+ *   may then sign up.
  */
 import { PluginRouteError } from "emdash";
-import type { SignupSource } from "./subscribers.js";
+import type { Report, SignupSource } from "./subscribers.js";
 
 export interface SignupInput {
   /** Already validated, trimmed and lower-cased. */
@@ -62,9 +65,8 @@ export type SignupDecision =
    */
   | (Sendable & { action: "already-subscribed"; subscriber: string })
   /**
-   * Held back by the limits on emails to one address, or because the address unsubscribed from
-   * everything. `lastSendFailed` stops the visitor being
-   * told to check for an email that was never sent.
+   * Held back by the limits on emails to one address, or because the address bounced or complained.
+   * `lastSendFailed` stops the visitor being told to check for an email that was never sent.
    */
   | { action: "none"; lastSendFailed: boolean };
 
@@ -73,11 +75,16 @@ export type Confirmation = "confirmed" | "already-confirmed" | "invalid-link";
 /** "unsubscribed-all" when the subscriber has no newsletter left. */
 export type Unsubscription = "unsubscribed" | "unsubscribed-all";
 
-/**
- * Why an address is not emailed. "unsubscribe" is the person's own, here or at the email service, and
- * stands whatever else was reported.
- */
-export type SuppressionReason = "bounce" | "complaint" | "unsubscribe";
+/** Why to stop emailing an address. "unsubscribe" is the person's own, here or at the email service. */
+export type SuppressionReason = Report | "unsubscribe";
+
+/** What stops an address being emailed. Either, both or neither. */
+export interface Standing {
+  /** The person unsubscribed. They can undo this by signing up and confirming; nobody else can. */
+  unsubscribed: boolean;
+  /** A bounce or complaint, which stops signups until an admin lifts it. */
+  reported: Report | null;
+}
 
 export interface PurgeLimits {
   /** A run stops once this has passed, and a later one carries on. */
@@ -106,14 +113,14 @@ export interface SubscriberProvider {
    * not to email it. Safe to repeat. Throws {@link unavailable} if it cannot record it.
    */
   suppress(address: string, reason: SuppressionReason): Promise<void>;
-  /** Why the address is not emailed, or null if nothing stops it being. Changes nothing. */
-  suppression(address: string): Promise<SuppressionReason | null>;
+  /** What stops the address being emailed. Changes nothing. */
+  suppression(address: string): Promise<Standing>;
   /**
-   * For an admin: forgets that a bounced or complaining address is not to be emailed, and returns
-   * that reason, or null if there was nothing to forget. An unsubscribe is refused: it returns
-   * "unsubscribe" and keeps it. Safe to repeat. Throws {@link unavailable} if it cannot record it.
+   * For an admin: forgets that an address bounced or complained, and returns which, or null if it
+   * had done neither. An unsubscribe is never removed. Safe to repeat. Throws {@link unavailable} if
+   * it cannot record it.
    */
-  lift(address: string): Promise<SuppressionReason | null>;
+  lift(address: string): Promise<Report | null>;
   /** Deletes whatever was never confirmed and is too old to keep. */
   purge(limits: PurgeLimits): Promise<void>;
 }
