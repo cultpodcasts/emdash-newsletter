@@ -13,6 +13,7 @@ import { EMAIL_EVENTS_MAX_BYTES, emailEvents } from "./email-events.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
 import { roundupAdmin, ROUNDUP_PAGE } from "./roundup.js";
 import { suppressionsAdmin, SUPPRESSIONS_PAGE } from "./suppressions.js";
+import { subscribersAdmin, SUBSCRIBERS_PAGE } from "./subscribers-page.js";
 import { DELIVERY_INDEXES, runSend, SEND_INDEXES, SEND_TASK } from "./send.js";
 import {
   confirm,
@@ -175,7 +176,7 @@ export function createNewsletterPlugin(
       sends: { indexes: SEND_INDEXES },
       deliveries: { indexes: DELIVERY_INDEXES },
     },
-    admin: { settingsSchema: settingsSchema(transports), pages: [ROUNDUP_PAGE, SUPPRESSIONS_PAGE] },
+    admin: { settingsSchema: settingsSchema(transports), pages: [ROUNDUP_PAGE, SUBSCRIBERS_PAGE, SUPPRESSIONS_PAGE] },
     hooks: {
       cron: {
         // EmDash's default is 5 seconds. A run stops itself well before this.
@@ -193,10 +194,11 @@ export function createNewsletterPlugin(
         methods: ["POST"],
         request: { body: "json", maxBytes: 4096 },
         // Every interaction names the page it is on.
-        handler: (ctx: RouteContext) =>
-          (ctx.input as { page?: unknown } | null)?.page === SUPPRESSIONS_PAGE.path
-            ? suppressionsAdmin(ctx, config)
-            : roundupAdmin(ctx, config),
+        handler: (ctx: RouteContext) => {
+          const page = (ctx.input as { page?: unknown } | null)?.page;
+          if (page === SUBSCRIBERS_PAGE.path) return subscribersAdmin(ctx, config);
+          return page === SUPPRESSIONS_PAGE.path ? suppressionsAdmin(ctx, config) : roundupAdmin(ctx, config);
+        },
       },
       signup: {
         public: true,

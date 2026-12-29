@@ -16,7 +16,7 @@ export const SUPPRESSIONS_PAGE = { path: "/suppressions", label: "Suppressions" 
 
 type Response = { blocks: Block[]; toast?: { type: "success" | "error"; message: string } };
 
-const UNSUBSCRIBED = "Unsubscribed: asked for on this site or at the email service";
+const UNSUBSCRIBED = "Unsubscribed: asked for on this site or at the email service, or removed by an admin";
 const NOT_LIFTED = "An admin cannot lift an unsubscribe. They can subscribe again themselves, by signing up and confirming.";
 
 /** The reasons that can be lifted. */
