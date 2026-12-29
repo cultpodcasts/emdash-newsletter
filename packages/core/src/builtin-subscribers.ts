@@ -1,7 +1,7 @@
 /** The built-in subscriber provider: the list is one document per address in a `SubscriberStore`. */
 import { createToken, sha256, TOKEN_PATTERN } from "./crypto.js";
 import type { ResolvedOptions } from "./options.js";
-import { unavailable, type Held, type SignupDecision, type SubscriberProvider, type SuppressionReason } from "./subscriber-provider.js";
+import { unavailable, type Held, type SignupDecision, type Stored, type SubscriberProvider, type SuppressionReason } from "./subscriber-provider.js";
 import {
   DAY_MS,
   HOUR_MS,
@@ -152,6 +152,23 @@ export function builtinSubscribers(
         const current = await subscribers.getVersioned(await vault.idFor(address));
         // Without an address there is only the hash of one, and nothing about them.
         if (current?.value.email) found.push(heldIn(current.value, address));
+      }
+      return found;
+    },
+
+    async stored(address) {
+      if (!vaults.length) throw unavailable();
+      const found: Stored[] = [];
+      for (const vault of vaults) {
+        const id = await vault.idFor(address);
+        const current = await subscribers.getVersioned(id);
+        let record: Stored["record"] = null;
+        if (current) {
+          // The address is the one asked for; the token and its hashes would work as the link.
+          const { email, token, tokenHash, usedTokenHash, ...rest } = current.value as Partial<Subscriber>;
+          record = rest;
+        }
+        found.push({ subscriber: id, record });
       }
       return found;
     },

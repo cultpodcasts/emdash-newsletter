@@ -119,7 +119,7 @@ const ASKS = ["/subscribers", "/suppressions"].flatMap((page) => [
   { page, type: "block_action", action_id: "back" },
   ...[EMAIL, SUPPRESSED].flatMap((address) => [
     { page, type: "form_submit", action_id: "lookup", values: { address } },
-    ...["view", "remove", "lift"].map((action_id) => ({ page, type: "block_action", action_id, value: { address } })),
+    ...["view", "download", "erase", "remove", "lift"].map((action_id) => ({ page, type: "block_action", action_id, value: { address } })),
   ]),
 ]);
 

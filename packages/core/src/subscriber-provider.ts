@@ -2,7 +2,7 @@
  * Who holds the list, as opposed to who sends the email (see transport.ts). The plugin validates
  * the request, limits signups overall and writes and sends the emails; a provider keeps track of
  * who is waiting and who is subscribed. It only covers what the plugin does today: there is no
- * export or import yet, and an admin removes someone with `suppress`.
+ * import yet, and an admin removes someone with `suppress`.
  *
  * Providers live in this package for now: none of this is exported, and a site cannot pass one in.
  *
@@ -103,6 +103,14 @@ export interface Held {
   pending: Record<string, ConsentRequest>;
 }
 
+/** What the list holds under one of the references an address can have. */
+export interface Stored {
+  /** The reference, as used for unsubscribe links and delivery records. */
+  subscriber: string;
+  /** The record, without the sealed address or anything a link could be made from. */
+  record: Record<string, unknown> | null;
+}
+
 export interface Counts {
   /** Confirmed to at least one newsletter. */
   confirmed: number;
@@ -160,6 +168,11 @@ export interface SubscriberProvider {
    * `suppression`. Changes nothing.
    */
   held(address: string): Promise<Held[]>;
+  /**
+   * For an admin, to download or erase one person's data: every reference the address can have,
+   * with what the list holds under each. Changes nothing.
+   */
+  stored(address: string): Promise<Stored[]>;
   /** Deletes whatever was never confirmed and is too old to keep. */
   purge(limits: PurgeLimits): Promise<void>;
 }

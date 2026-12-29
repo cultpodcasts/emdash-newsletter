@@ -3,13 +3,16 @@
  * address, and removing it. Removal is the same as the person unsubscribing from everything, so no
  * admin can undo it. Nothing here adds or confirms anyone, and no address that unsubscribed, bounced
  * or complained is listed. It is served by the plugin's private `admin` route, like the Round-up
- * page. Addresses travel in request and response bodies only, and are never logged.
+ * page. Addresses travel in request and response bodies only, and are never logged. An admin can
+ * also show one person's data to copy (access and export requests), and erase it: removal plus
+ * their delivery records (person.ts).
  * Anyone but a signed-in person (see caller.ts) is shown the counts and can do nothing else.
  */
 import type { RouteContext } from "emdash";
 import { banner, record, type Block } from "./blocks.js";
 import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
 import type { ResolvedOptions } from "./options.js";
+import { eraseDeliveries, roundupsSentTo, type Erased } from "./person.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
 import type { Counts, Held, SubscriberProvider } from "./subscriber-provider.js";
 import { openVaults } from "./vault.js";
@@ -26,7 +29,10 @@ const LOOKUP: Block = {
   fields: [{ type: "text_input", action_id: "address", label: "Email address" }],
   submit: { label: "Look up", action_id: "lookup" },
 };
-const BACK: Block = { type: "actions", elements: [{ type: "button", action_id: "back", label: "Back to the list" }] };
+const BACK_BUTTON = { type: "button", action_id: "back", label: "Back to the list" };
+const BACK: Block = { type: "actions", elements: [BACK_BUTTON] };
+/** Block Kit takes at most 64 KiB in one string; this leaves room for characters of up to 4 bytes. */
+const PART_LENGTH = 16_000;
 
 const day = (time: string) => time.slice(0, 10);
 
@@ -113,6 +119,90 @@ function consents({ subscriptions, pending }: Held, options: ResolvedOptions): B
   ];
 }
 
+/** The buttons about one person, whether or not the list still holds them. */
+function personButtons(address: string): Block[] {
+  return [
+    { type: "button", action_id: "download", label: "Show their data", value: { address } },
+    {
+      type: "button",
+      action_id: "erase",
+      label: "Erase their data",
+      value: { address },
+      style: "danger",
+      confirm: {
+        title: "Erase this person's data?",
+        text: `${address} is removed from the list as if they had unsubscribed from everything, keeping a keyed hash so they are not emailed. Delivery records of round-ups that finished sending are deleted. For one still sending, paused or cancelled, which round-up and how it ended stay, so it is not sent twice. Database backups and the email service's own records are not touched. You cannot undo this.`,
+        confirm: "Erase",
+        deny: "Keep",
+        style: "danger",
+      },
+    },
+  ];
+}
+
+/** Everything held about one person, as JSON to copy: EmDash's admin offers a plugin no file download. */
+async function download(
+  ctx: RouteContext,
+  subscribers: SubscriberProvider,
+  address: string,
+  now: number,
+): Promise<Response> {
+  const [stored, notEmailed] = await Promise.all([subscribers.stored(address), subscribers.suppression(address)]);
+  const data = JSON.stringify(
+    {
+      address,
+      exportedAt: new Date(now).toISOString(),
+      notEmailed,
+      list: stored.flatMap(({ record }) => (record ? [record] : [])),
+      roundups: await roundupsSentTo(ctx, stored.map(({ subscriber }) => subscriber)),
+    },
+    null,
+    2,
+  );
+  const parts: string[] = [];
+  for (let at = 0; at < data.length; at += PART_LENGTH) parts.push(data.slice(at, at + PART_LENGTH));
+  return {
+    blocks: [
+      HEADER,
+      {
+        type: "context",
+        text:
+          "Everything this site's list and delivery records hold about them. Copy it into a file to send to them, having checked the request is theirs. Database backups and the email service's records are not included." +
+          (parts.length > 1 ? ` It is in ${parts.length} parts: join them in order.` : ""),
+      },
+      ...parts.map((code): Block => ({ type: "code", code, language: "jsonc" })),
+      { type: "actions", elements: [BACK_BUTTON] },
+    ],
+  };
+}
+
+async function erase(
+  ctx: RouteContext,
+  subscribers: SubscriberProvider,
+  options: ResolvedOptions,
+  address: string,
+  now: number,
+): Promise<Response> {
+  // Off the list first, so that no batch takes them up afterwards. An address the list does not
+  // hold is not recorded.
+  const held = (await subscribers.held(address)).length > 0;
+  if (held) await subscribers.suppress(address, "unsubscribe");
+  const references = (await subscribers.stored(address)).map(({ subscriber }) => subscriber);
+  const erased: Erased = await eraseDeliveries(ctx, references, now);
+  const { deleted, kept, busy } = erased;
+  // Never the address, or its hash.
+  if (held || deleted || kept) ctx.log.info("newsletter subscriber data erased", { user: ctx.user?.id ?? null });
+  const page = await detail(subscribers, options, address);
+  if (busy) {
+    return {
+      ...page,
+      toast: { type: "error", message: "Partly erased: an email may still be on its way. Erase again in a few minutes." },
+    };
+  }
+  const message = held || deleted || kept ? "Erased." : "There was nothing to erase.";
+  return { ...page, toast: { type: held || deleted || kept ? "success" : "error", message } };
+}
+
 async function detail(subscribers: SubscriberProvider, options: ResolvedOptions, address: string): Promise<Response> {
   const [found, standing] = await Promise.all([subscribers.held(address), subscribers.suppression(address)]);
   const suppressed = standing.unsubscribed || standing.reported !== null;
@@ -126,7 +216,7 @@ async function detail(subscribers: SubscriberProvider, options: ResolvedOptions,
         HEADER,
         banner("Not on the list", `Nothing is held on the list about ${address}.`, "default"),
         ...(suppressed ? [notEmailed] : []),
-        BACK,
+        { type: "actions", elements: [...personButtons(address), BACK_BUTTON] },
       ],
     };
   }
@@ -161,7 +251,8 @@ async function detail(subscribers: SubscriberProvider, options: ResolvedOptions,
               style: "danger",
             },
           },
-          { type: "button", action_id: "back", label: "Back to the list" },
+          ...personButtons(address),
+          BACK_BUTTON,
         ],
       },
     ],
@@ -182,13 +273,19 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
     if (!isSignedInPerson(ctx)) {
       return { blocks: [HEADER, stats(await subscribers.counts()), banner("Counts only", COUNTS_ONLY, "default")] };
     }
-    if (action === "lookup" || action === "view" || action === "remove") {
+    if (["lookup", "view", "remove", "download", "erase"].includes(action as string)) {
       let address: string;
       try {
         address = normaliseEmail(record(action === "lookup" ? input["values"] : input["value"])["address"]);
       } catch {
         return { blocks: [HEADER, banner("Subscribers", "Enter a valid email address.", "error"), BACK] };
       }
+      if (action === "download") {
+        const page = await download(ctx, subscribers, address, config.now());
+        ctx.log.info("newsletter subscriber data shown", { user: ctx.user?.id ?? null });
+        return page;
+      }
+      if (action === "erase") return await erase(ctx, subscribers, config.options, address, config.now());
       if (action !== "remove") return await detail(subscribers, config.options, address);
       // Only what is held is removed: this must not record an address nobody signed up with.
       const held = (await subscribers.held(address)).length > 0;

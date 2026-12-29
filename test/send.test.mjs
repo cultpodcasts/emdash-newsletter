@@ -92,6 +92,24 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
     return result.data;
   };
   const press = (action_id, value) => admin({ type: "block_action", action_id, value });
+  /** A signed-in admin on the Subscribers page. */
+  const person = async (action_id, address) => {
+    const result = await manager.invokeRoute(PLUGIN_ID, "admin", {
+      request: new Request(`${SITE}/_emdash/api/plugins/${PLUGIN_ID}/admin`, {
+        method: "POST",
+        headers: { "x-emdash-request": "1" },
+      }),
+      user: { id: "admin-1", email: "admin@example.com", name: "Admin", role: 50, createdAt: new Date().toISOString() },
+      body: { page: "/subscribers", type: "block_action", action_id, value: { address } },
+    });
+    assert.ok(result.success, JSON.stringify(result.error));
+    const checked = validateBlocks(result.data.blocks);
+    assert.ok(checked.valid, JSON.stringify(checked.errors));
+    return result.data;
+  };
+  /** What the download shows for an address. */
+  const download = async (address) =>
+    JSON.parse((await person("download", address)).blocks.filter(({ type }) => type === "code").map(({ code }) => code).join(""));
   const choice = { post: post.id, newsletter: "weekly" };
   const preview = (values = choice) => admin({ type: "form_submit", action_id: "preview", values });
   const buttons = (response) => response.blocks.flatMap((b) => (b.type === "actions" ? b.elements : []));
@@ -138,6 +156,8 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
     access,
     admin,
     press,
+    person,
+    download,
     preview,
     buttons,
     approveValue,
@@ -604,4 +624,136 @@ test("cancelling and approving again during a batch misses nobody", async () => 
 
 test("the batch size is bounded", () => {
   for (const sendBatchSize of [0, 101, 1.5]) assert.throws(() => createNewsletterPlugin({ sendBatchSize }), /sendBatchSize/);
+});
+
+/* One person's data: download and erasure (cultpodcasts/freedomtimes#298). */
+
+const ONE = "one@example.org";
+const deliveryFor = async (s, id) => (await s.deliveries.query({ limit: 100 })).items.filter((d) => d.id.endsWith(`/${id}`));
+/** Signs the person up again and confirms them, as they would themselves. */
+async function subscribeAgain(s, email) {
+  const provider = builtinSubscribers(s.subscribers, resolveOptions({ newsletters: [{ id: "weekly", name: "Weekly" }] }), {
+    now: () => s.clock.now,
+    vaults: await openVaults(),
+  });
+  const { token } = await provider.signup({ email, newsletters: ["weekly"], source: "form" });
+  assert.equal(await provider.confirm(token), "confirmed");
+}
+
+test("the download holds the record and the round-ups sent, and nothing a link could be made from", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE, undefined, { tokenHash: "secret-hash", usedTokenHash: "used-hash", token: { iv: "a", data: "b" } });
+  await s.subscribe("two@example.org");
+  await s.approve();
+  await s.drain();
+  const shown = await s.person("download", ONE);
+  const data = JSON.parse(shown.blocks.find(({ type }) => type === "code").code);
+  assert.equal(data.address, ONE);
+  assert.deepEqual(data.notEmailed, { unsubscribed: false, reported: null });
+  assert.equal(data.list.length, 1);
+  assert.equal(data.list[0].subscriptions.weekly.confirmedAt, WEEKLY.confirmedAt);
+  assert.deepEqual(data.roundups.map(({ title, outcome }) => [title, outcome]), [["Weekly summary", "sent"]]);
+  const text = JSON.stringify(data);
+  for (const secret of ["secret-hash", "used-hash", "two@example.org", id]) assert.ok(!text.includes(secret), secret);
+  assert.ok(s.logs.every((line) => !line.includes(ONE) && !line.includes(id)));
+});
+
+test("a long download is split into parts that join up", async () => {
+  const s = await site();
+  const many = Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`n${i}`, WEEKLY]));
+  await s.subscribe(ONE, many);
+  const shown = await s.person("download", ONE);
+  assert.ok(shown.blocks.filter(({ type }) => type === "code").length > 1);
+  assert.equal(Object.keys((await s.download(ONE)).list[0].subscriptions).length, 300);
+});
+
+test("erasing removes them and deletes the records of finished sends, keeping only the keyed hash", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE);
+  await s.subscribe("two@example.org");
+  await s.approve();
+  await s.drain();
+  assert.equal((await s.person("erase", ONE)).toast.message, "Erased.");
+  assert.deepEqual(await deliveryFor(s, id), []);
+  const stored = await s.subscribers.get(id);
+  assert.deepEqual(Object.keys(stored).sort(), ["keyId", "status"]);
+  assert.equal((await s.deliveries.query({ limit: 100 })).items.length, 1, "only theirs");
+  const data = await s.download(ONE);
+  assert.deepEqual(data.roundups, []);
+  assert.deepEqual(data.list, [{ status: "unsubscribed", keyId: stored.keyId }]);
+  assert.equal((await s.person("erase", ONE)).toast.message, "There was nothing to erase.");
+});
+
+test("erasing never lets a round-up be sent to them twice", async () => {
+  const s = await site({ options: { sendBatchSize: 1 } });
+  const id = await s.subscribe(ONE);
+  await s.subscribe("two@example.org");
+  await s.approve();
+  await s.run();
+  await s.run();
+  assert.equal(s.fake.sent.length, 2);
+  // Paused with everyone sent to, then cancelled: it can be approved again.
+  const { id: campaign, data } = await s.send();
+  await s.sends.put(campaign, { ...data, status: "cancelled", cursor: null });
+  assert.equal((await s.person("erase", ONE)).toast.message, "Erased.");
+  const [kept] = await deliveryFor(s, id);
+  assert.deepEqual(kept.data, { campaign, state: "sent" });
+  s.clock.now += 60_000;
+  await subscribeAgain(s, ONE);
+  s.clock.now += 60_000;
+  await s.approve();
+  await s.drain();
+  assert.equal((await s.send()).data.status, "sent");
+  assert.deepEqual(s.recipients(), ["one@example.org", "two@example.org"]);
+});
+
+test("erasing during a send leaves the email on its way, and can be run again", async () => {
+  let s;
+  let during;
+  const transport = createFakeTransport({
+    async send(message) {
+      during ??= await s.person("erase", ONE);
+      transport.sent.push({ message });
+      return {};
+    },
+  });
+  s = await site({ transport });
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  assert.match(during.toast.message, /Partly erased/);
+  assert.equal(transport.sent.length, 1);
+  assert.equal((await s.send()).data.status, "sent");
+  assert.equal((await s.person("erase", ONE)).toast.message, "Erased.");
+  assert.deepEqual(await deliveryFor(s, id), []);
+});
+
+test("someone erased before a batch is not sent it", async () => {
+  const s = await site();
+  await s.subscribe(ONE);
+  await s.subscribe("two@example.org");
+  await s.approve();
+  await s.person("erase", ONE);
+  await s.drain();
+  assert.deepEqual(s.recipients(), ["two@example.org"]);
+});
+
+test("a claim a dead run left is not cut down before the send has noticed it", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await dieHolding(s, id);
+  s.clock.now += 2 * 60_000;
+  assert.match((await s.person("erase", ONE)).toast.message, /Partly erased/);
+  await s.run();
+  assert.equal((await s.send()).data.status, "paused");
+  assert.equal((await s.person("erase", ONE)).toast.message, "Erased.");
+  const [kept] = await deliveryFor(s, id);
+  assert.deepEqual(Object.keys(kept.data).sort(), ["campaign", "state"]);
+});
+
+test("erasing an address never held records nothing about it", async () => {
+  const s = await site();
+  assert.equal((await s.person("erase", "never@example.org")).toast.message, "There was nothing to erase.");
+  assert.deepEqual((await s.subscribers.query({ limit: 10 })).items, []);
 });
