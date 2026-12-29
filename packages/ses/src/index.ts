@@ -174,6 +174,7 @@ export function sesTransport(): EmailTransport {
   return {
     id: "ses",
     name: "Amazon SES",
+    newsletters: true,
     allowedHosts: SES_REGIONS.map(host),
     settings: {
       region: {

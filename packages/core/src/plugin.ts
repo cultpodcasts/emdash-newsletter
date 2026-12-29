@@ -10,6 +10,7 @@ import {
 import { resolveOptions, type NewsletterOptions } from "./options.js";
 import type { EmailTransport } from "./transport.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
+import { roundupAdmin, ROUNDUP_PAGE } from "./roundup.js";
 import {
   confirm,
   errorName,
@@ -79,6 +80,16 @@ function settingsSchema(transports: EmailTransport[]): Record<string, SettingFie
   }
   schema["fromAddress"] = { type: "email", label: "From address", description: "An address your email service lets you send from." };
   schema["fromName"] = { type: "string", label: "From name" };
+  schema["testAddress"] = {
+    type: "email",
+    label: "Test address",
+    description: "Test sends of a newsletter go to this address and nowhere else.",
+  };
+  schema["postalAddress"] = {
+    type: "string",
+    label: "Postal address",
+    description: "Printed at the foot of newsletters. Anti-spam laws require one in bulk email.",
+  };
   for (const transport of transports) {
     for (const [key, field] of Object.entries(transport.settings ?? {})) {
       schema[`${transport.id}_${key}`] = { ...field, label: `${transport.name}: ${field.label}` };
@@ -149,13 +160,14 @@ export function createNewsletterPlugin(
   return definePlugin({
     id: PLUGIN_ID,
     version: VERSION,
-    capabilities: allowedHosts.length ? ["network:request"] : [],
+    // Content is only read, to build a newsletter from a published post.
+    capabilities: allowedHosts.length ? ["content:read", "network:request"] : ["content:read"],
     allowedHosts,
     storage: {
       subscribers: { indexes: SUBSCRIBER_INDEXES },
       counters: { indexes: COUNTER_INDEXES },
     },
-    admin: { settingsSchema: settingsSchema(transports) },
+    admin: { settingsSchema: settingsSchema(transports), pages: [ROUNDUP_PAGE] },
     hooks: {
       cron: {
         // EmDash's default is 5 seconds. A run stops itself well before this.
@@ -167,6 +179,13 @@ export function createNewsletterPlugin(
       },
     },
     routes: {
+      // The admin pages (Block Kit). Private: EmDash asks for a signed-in admin and its CSRF header.
+      admin: {
+        permission: "plugins:manage",
+        methods: ["POST"],
+        request: { body: "json", maxBytes: 4096 },
+        handler: (ctx: RouteContext) => roundupAdmin(ctx, config),
+      },
       signup: {
         public: true,
         methods: ["POST"],

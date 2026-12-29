@@ -29,6 +29,10 @@ export interface NewsletterOptions {
   emailsPerAddressPerDay?: number;
   /** Signups accepted from everyone together in an hour. */
   signupsPerHour?: number;
+  /** Collection whose published posts can be made into a newsletter. */
+  roundupCollection?: string;
+  /** Its Portable Text field. */
+  roundupField?: string;
 }
 
 export type ResolvedOptions = Required<NewsletterOptions>;
@@ -52,6 +56,8 @@ export function resolveOptions(options: NewsletterOptions = {}): ResolvedOptions
     resendMinutes: 10,
     emailsPerAddressPerDay: 3,
     signupsPerHour: 100,
+    roundupCollection: "posts",
+    roundupField: "content",
     ...given,
   };
   const { newsletters, consent, pagePath, privacyUrl } = resolved;
@@ -68,6 +74,9 @@ export function resolveOptions(options: NewsletterOptions = {}): ResolvedOptions
   }
   if (privacyUrl && !/^(https?:\/\/|\/(?!\/))\S+$/.test(privacyUrl)) {
     throw new Error("newsletter: privacyUrl must be an http(s) URL or a site path");
+  }
+  if (!resolved.roundupCollection || !resolved.roundupField) {
+    throw new Error("newsletter: roundupCollection and roundupField cannot be empty");
   }
   for (const key of ["confirmHours", "resendMinutes", "emailsPerAddressPerDay", "signupsPerHour"] as const) {
     if (!Number.isSafeInteger(resolved[key]) || resolved[key] < 1) {

@@ -2,7 +2,7 @@
 
 Resend email transport for the [EmDash newsletter plugin](https://github.com/cultpodcasts/emdash-newsletter#readme). It sends the plugin's signup emails, one [`POST /emails`](https://resend.com/docs/api-reference/emails/send-email) request each.
 
-**In development. It has never been run against Resend** ([what that leaves untested](#what-is-untested)). It does not send newsletters or handle bounces and complaints.
+**In development. It has never been run against Resend** ([what that leaves untested](#what-is-untested)). It does not send newsletters, not even [test sends](../../README.md#round-up-preview-and-test-send), or handle bounces and complaints.
 
 ## Use
 
@@ -41,7 +41,7 @@ As read in December 2026. Read the current terms yourself.
 - The [acceptable use policy](https://resend.com/legal/acceptable-use) allows mail only to people who explicitly opted in (no bought or rented lists). For bulk mail it requires an easy way to unsubscribe, honoured within 7 days, a valid postal address and company name, and a statement of why the person is being written to. **The plugin's emails do not add a postal address or company name.**
 - A bounce rate under 4% and a complaint rate under 0.08%, or the account may be paused or closed.
 - Some content is banned, including gambling, pharmaceuticals and supplements, and multi-level marketing, which matters if a newsletter carries sponsored content.
-- The plugin's signup emails are transactional. Newsletters are not sent yet: Resend's [guidance](https://resend.com/docs/knowledge-base/what-sending-feature-to-use) calls a newsletter marketing mail and points it at Broadcasts, which send to contacts held by Resend. This transport does not use Broadcasts, so settle that before sending newsletters through Resend.
+- The plugin's signup emails are transactional. So this transport does not offer to send newsletters: Resend's [guidance](https://resend.com/docs/knowledge-base/what-sending-feature-to-use) calls a newsletter marketing mail and points it at Broadcasts, which send to contacts held by Resend. This transport does not use Broadcasts, so that has to be settled first.
 - Free accounts send at most 100 emails a day and 3,000 a month, and every account starts limited to 10 requests a second.
 - Resend keeps email content and logs, which include recipients and confirmation links, for [30 days](https://resend.com/docs/knowledge-base/account-quotas-and-limits), and says its [primary processing is in the United States](https://resend.com/legal/dpa). Allow for that in your privacy notice.
 

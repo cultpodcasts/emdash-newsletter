@@ -147,3 +147,13 @@ test("gives the plugin its host and an encrypted setting for the token", () => {
   assert.deepEqual(plugin.allowedHosts, ["api.postmarkapp.com"]);
   assert.equal(plugin.admin.settingsSchema.postmark_serverToken.type, "secret");
 });
+
+test("newsletters go on a broadcast stream, never the transactional one", async () => {
+  const stream = async (settings) => (await send({ message: { newsletter: true }, settings })).body.MessageStream;
+  assert.equal(await stream({}), "broadcast");
+  assert.equal(await stream({ broadcastStream: " weekly-news " }), "weekly-news");
+  for (const broadcastStream of ["outbound", "two words"]) {
+    await assert.rejects(stream({ broadcastStream }), { name: "PostmarkSettingsInvalid (broadcast stream)" });
+  }
+  assert.equal(postmarkTransport().newsletters, true);
+});
