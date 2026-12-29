@@ -191,7 +191,10 @@ test("accepts a 200 without a readable body", async () => {
 test("declares one SES host per region and a secret setting for the key", () => {
   const transport = sesTransport();
   assert.equal(transport.id, "ses");
-  assert.deepEqual(transport.allowedHosts, SES_REGIONS.map((region) => `email.${region}.amazonaws.com`));
+  assert.deepEqual(transport.allowedHosts, [
+    ...SES_REGIONS.map((region) => `email.${region}.amazonaws.com`),
+    ...SES_REGIONS.map((region) => `sns.${region}.amazonaws.com`),
+  ]);
   assert.equal(new Set(SES_REGIONS).size, SES_REGIONS.length);
   assert.equal(transport.settings.secretAccessKey.type, "secret");
   assert.deepEqual(

@@ -2,7 +2,7 @@
 
 Postmark email transport for the [EmDash newsletter plugin](https://github.com/cultpodcasts/emdash-newsletter#readme). It sends the plugin's signup emails, one [`POST /email`](https://postmarkapp.com/developer/api/email-api) request each.
 
-**In development. It has never been run against Postmark** ([what that leaves untested](#what-is-untested)). Neither it nor the plugin handles bounces and complaints.
+**In development. It has never been run against Postmark** ([what that leaves untested](#what-is-untested)). It [handles bounces and complaints](#bounces-and-complaints).
 
 ## Use
 
@@ -26,6 +26,7 @@ In the admin, open **Plugins**, then the newsletter plugin's settings. The From 
 | Setting | Needed | |
 |---------|--------|-|
 | Postmark: Server API token | Yes | On the **API Tokens** tab of a Postmark server. A `secret` setting: EmDash stores it encrypted. Enter it only here. |
+| Postmark: Webhook password | For bounce reports | Shared with its [webhooks](#bounces-and-complaints). A `secret` setting. |
 
 ## Set up Postmark
 
@@ -33,7 +34,16 @@ In the admin, open **Plugins**, then the newsletter plugin's settings. The From 
 2. Verify your sending domain (DKIM and Return-Path), or confirm a single sender signature. Use a From address it covers.
 3. Copy the server's API token into the setting above.
 
-**A new account is restricted until Postmark approves it**: recipients must be on the same domain as the From address. That is enough for testing signup. Do not ask for approval to reach a real audience until the plugin can send newsletters to subscribers and handles bounces and complaints.
+**A new account is restricted until Postmark approves it**: recipients must be on the same domain as the From address. That is enough for testing signup. Do not ask for approval to reach a real audience until [bounce and complaint reports](#bounces-and-complaints) are set up and tried.
+
+## Bounces and complaints
+
+Postmark does not sign webhooks, so they carry a password:
+
+1. Put a long random password (at least 20 characters, without `@`, `:` or `/`) in the **Webhook password** setting.
+2. For **each** stream used (the transactional one and the broadcast one), add a webhook with the URL `https://newsletter:PASSWORD@your-site/_emdash/api/plugins/emdash-newsletter/email-events?transport=postmark` (or enter the user name and password as its Basic auth), for **Bounce**, **Spam complaint** and **Subscription change**.
+
+Hard bounces, bad addresses, spam complaints and suppressions (including an unsubscribe made at Postmark) suppress the address. Postmark does not retry a `403`, so a wrong password loses the report: check the webhook's activity after setting it up. The password is sent with every report, so the site must be on https. Not tried with Postmark.
 
 ## Streams and terms
 

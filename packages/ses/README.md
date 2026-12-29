@@ -2,7 +2,7 @@
 
 Amazon SES email transport for the [EmDash newsletter plugin](https://github.com/cultpodcasts/emdash-newsletter#readme). It sends the plugin's signup emails, one [SES API v2 `SendEmail`](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendEmail.html) request each.
 
-**In development. It has never been run against AWS** ([what that leaves untested](#what-is-untested)). Neither it nor the plugin handles bounces and complaints, so read [before sending to real subscribers](../../README.md#before-sending-to-real-subscribers).
+**In development. It has never been run against AWS** ([what that leaves untested](#what-is-untested)). It [handles bounces and complaints](#bounces-and-complaints). Read [before sending to real subscribers](../../README.md#before-sending-to-real-subscribers).
 
 ## Use
 
@@ -29,6 +29,7 @@ In the admin, open **Plugins**, then the newsletter plugin's settings. The From 
 | Amazon SES: Access key id | Yes | Of the IAM user below. |
 | Amazon SES: Secret access key | Yes | A `secret` setting: EmDash stores it encrypted. Enter it only here. |
 | Amazon SES: Configuration set | No | The name of a configuration set in the same region. |
+| Amazon SES: SNS topic ARN | For bounce reports | The topic SES publishes [bounces and complaints](#bounces-and-complaints) to. |
 
 Keys are long-term IAM access keys. Temporary credentials, which need a session token, are not supported.
 
@@ -43,7 +44,34 @@ All of this is in one region:
 3. Create the IAM user and policy below, and an access key for the user.
 4. Enter the settings above. Use a From address on the verified domain.
 
-To send to anyone, [request production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html). Do not do that for a real audience until the plugin can send newsletters to subscribers and handles bounces and complaints.
+To send to anyone, [request production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html). Do not do that for a real audience until [bounce and complaint reports](#bounces-and-complaints) are set up and tried.
+
+## Bounces and complaints
+
+SES publishes them to an SNS topic, and SNS posts them to the site. In the same region as the identity:
+
+1. In the SNS console, create a **Standard** topic. Put its ARN in the **SNS topic ARN** setting first: the site refuses everything else, the subscription request included.
+2. Subscribe `https://your-site/_emdash/api/plugins/emdash-newsletter/email-events?transport=ses` to the topic with the **HTTPS** protocol. Leave **raw message delivery off**: it removes the signature. The site confirms the subscription itself; check that it shows as confirmed.
+3. On the SES identity, under **Notifications**, set the topic for **Bounce** and **Complaint** feedback. (A configuration set's event destination for those two events works too. Use one of the two.)
+4. Try it by [sending to the mailbox simulator](https://docs.aws.amazon.com/ses/latest/dg/send-an-email-from-console.html) addresses `bounce@simulator.amazonses.com` and `complaint@simulator.amazonses.com`, as the test address, and check the site's log for `newsletter address suppressed`.
+
+If the topic is encrypted with a KMS key, SES needs permission to use it. No IAM permission is needed for the site: it only receives, fetches SNS's public certificate and confirms the subscription with the token SNS sent.
+
+A message is accepted only if its signature (`SignatureVersion` 1 or 2) checks against a certificate fetched over HTTPS from `sns.<the topic's region>.amazonaws.com`, and its `TopicArn` is the one in the settings. The certificate's chain is not checked separately. Only `Permanent` bounces and complaints (other than `not-spam`) suppress an address. Anyone who can publish to the topic can suppress addresses, so let only SES publish to it.
+
+SES also has its own [account-level suppression list](https://docs.aws.amazon.com/ses/latest/dg/sending-email-suppression-list.html), which is separate: the plugin neither reads nor changes it.
+
+### How long SES keeps records
+
+Read in AWS's documentation in December 2026, not confirmed with AWS:
+
+| What | How long |
+|------|----------|
+| Addresses on the account-level suppression list | Until you remove them; deleted after 90 days if the account's sending is paused. |
+| Global suppression list (AWS's own) | Up to 14 days. |
+| Virtual Deliverability Manager recommendation history | About 365 days (identity evidence about 30). |
+| Account data after closing the AWS account | 90 days. |
+| Sending records, message content, message insights | **No period found.** Ask AWS before stating one in a privacy policy. |
 
 ## IAM policy
 

@@ -184,6 +184,18 @@ export function subscriberProviderContract(name, create) {
     assert.deepEqual(made.map(({ action }) => action).sort(), ["confirm", "none", "none"]);
   });
 
+  contract("a suppressed address is forgotten and not emailed again, held or not", async (s) => {
+    await s.provider.confirm((await link(s.signup())).token);
+    const waiting = await link(s.signup(["weekly"], "waiting@example.org"));
+    for (const email of [EMAIL, "waiting@example.org", "never@example.org"]) {
+      for (let n = 0; n < 2; n++) await s.provider.suppress(email, "bounce");
+      s.clock.now += DAY;
+      assert.deepEqual(await s.signup(["weekly"], email), { action: "none", lastSendFailed: false });
+    }
+    assert.equal(await s.provider.confirm(waiting.token), "invalid-link");
+    assert.equal(await s.held(), 0);
+  });
+
   /** A subscriber to both newsletters, and the provider's reference to them. */
   const subscribed = async (s) => {
     await s.provider.confirm((await link(s.signup(["weekly", "extra"]))).token);

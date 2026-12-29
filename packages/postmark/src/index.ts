@@ -2,6 +2,7 @@
 // The plugin logs an error by its `name` alone, so the name says what went wrong. Neither names nor
 // messages copy text from Postmark, which can include email addresses.
 import type { EmailTransport, OutgoingEmail, TransportContext } from "@cultpodcasts/emdash-newsletter";
+import { postmarkWebhook } from "./events.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter-postmark";
 
@@ -123,10 +124,16 @@ export function postmarkTransport(): EmailTransport {
         label: "Broadcast stream ID",
         description: `For newsletters. Empty means "${BROADCAST_STREAM}".`,
       },
+      webhookSecret: {
+        type: "secret",
+        label: "Webhook password",
+        description: "For bounce and complaint reports: a long random password you also give Postmark's webhooks.",
+      },
     },
     checkSettings(settings) {
       readSettings(settings);
     },
+    webhook: postmarkWebhook,
     async send(message, { settings, fetch, signal }) {
       const { serverToken } = readSettings(settings);
       const body = requestBody(message, message.newsletter ? broadcastStream(settings) : TRANSACTIONAL_STREAM);

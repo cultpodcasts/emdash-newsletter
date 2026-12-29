@@ -658,9 +658,9 @@ test("an unexpected error still sends a form user to the page", async () => {
   assert.equal(await s.signupForm([["email", EMAIL], ["newsletter", "weekly"]]), "/newsletter?result=unavailable");
 });
 
-test("the only public routes are signup, confirm, token and unsubscribe; all but the last POST only", async () => {
+test("the only public routes are for signup, confirming, unsubscribing and email reports; only unsubscribe takes a GET", async () => {
   const { plugin } = await site();
-  assert.deepEqual(Object.keys(plugin.routes).sort(), ["admin", "confirm", "signup", "signup-form", "token-status", "unsubscribe", "unsubscribe-info"]);
+  assert.deepEqual(Object.keys(plugin.routes).sort(), ["admin", "confirm", "email-events", "signup", "signup-form", "token-status", "unsubscribe", "unsubscribe-info"]);
   const { admin, ...open } = plugin.routes;
   // The admin pages' route: a signed-in user with plugins:manage, and EmDash's CSRF header.
   assert.notEqual(admin.public, true);

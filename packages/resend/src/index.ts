@@ -2,6 +2,7 @@
 // The plugin logs an error by its `name` alone, so the name says what went wrong. Neither names nor
 // messages copy text from Resend, which can include email addresses and domains.
 import type { EmailTransport, OutgoingEmail, TransportContext } from "@cultpodcasts/emdash-newsletter";
+import { resendWebhook } from "./events.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter-resend";
 
@@ -97,10 +98,16 @@ export function resendTransport(): EmailTransport {
         label: "API key",
         description: "From the API Keys page of Resend. Sending access is enough.",
       },
+      webhookSecret: {
+        type: "secret",
+        label: "Webhook signing secret",
+        description: "For bounce and complaint reports: the webhook's signing secret, starting whsec_.",
+      },
     },
     checkSettings(settings) {
       readSettings(settings);
     },
+    webhook: resendWebhook,
     async send(message, { settings, fetch, signal }) {
       const { apiKey } = readSettings(settings);
       const body = requestBody(message);

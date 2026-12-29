@@ -10,6 +10,8 @@ import { runMigrations } from "emdash/db";
 import { createDialect } from "emdash/db/sqlite";
 import { createSettingsAccess, OptionsRepository, PluginStorageRepository } from "emdash/internal/plugins/host";
 import { Kysely } from "kysely";
+import { builtinSubscribers } from "../packages/core/dist/builtin-subscribers.js";
+import { resolveOptions } from "../packages/core/dist/options.js";
 import { openVaults } from "../packages/core/dist/vault.js";
 
 const SITE = "https://news.example.com";
@@ -187,6 +189,22 @@ test("each confirmed subscriber is sent HTML and text, with their own unsubscrib
   }
   assert.ok(message.headers["List-Unsubscribe"].includes(`u1.${id}.weekly.`));
   assert.equal(message.headers["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click");
+  assert.equal((await s.send()).data.status, "sent");
+});
+
+test("an address reported as bouncing during a send is left out of the later batches", async () => {
+  const s = await site({ options: { sendBatchSize: 1 } });
+  await s.subscribeMany(3);
+  await s.approve();
+  await s.run();
+  const [vault] = await openVaults();
+  const waiting = readers(3).filter((email) => !s.recipients().includes(email));
+  const id = await vault.idFor(waiting[0]);
+  // What a report leaves; see email-events.test.mjs.
+  await builtinSubscribers(s.subscribers, resolveOptions(), { now: () => APPROVED_AT, vaults: [vault] }).suppress(waiting[0], "bounce");
+  assert.equal((await s.subscribers.get(id)).reason, "bounce");
+  await s.drain();
+  assert.deepEqual(s.recipients(), readers(3).filter((email) => email !== waiting[0]));
   assert.equal((await s.send()).data.status, "sent");
 });
 

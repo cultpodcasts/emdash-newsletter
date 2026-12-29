@@ -22,7 +22,9 @@
  *   never on whether the address is subscribed, so the form does not say who is;
  * - each confirmed newsletter keeps its proof of consent (a `Consent`);
  * - unsubscribing ends the newsletter's waiting request and any used link too; once nothing is left,
- *   nothing but a keyed hash of the address is kept, and a signup for it is answered "none".
+ *   nothing but a keyed hash of the address is kept, and a signup for it is answered "none";
+ * - a suppressed address is left like one that unsubscribed from everything, whether or not it was
+ *   held before.
  */
 import { PluginRouteError } from "emdash";
 import type { SignupSource } from "./subscribers.js";
@@ -90,6 +92,11 @@ export interface SubscriberProvider {
    * repeat. Throws {@link unavailable} if it cannot record it.
    */
   unsubscribe(subscriber: string, newsletter: string | null): Promise<Unsubscription>;
+  /**
+   * Stops all email to an address the email service reported: deletes what is held and remembers
+   * not to email it. Safe to repeat. Throws {@link unavailable} if it cannot record it.
+   */
+  suppress(address: string, reason: "bounce" | "complaint" | "unsubscribe"): Promise<void>;
   /** Deletes whatever was never confirmed and is too old to keep. */
   purge(limits: PurgeLimits): Promise<void>;
 }
