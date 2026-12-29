@@ -530,6 +530,34 @@ test("a record that cannot be read is not marked failed, and the send does not f
   assert.ok(!s.logs.join().includes("@example.org"), "no address is logged");
 });
 
+test("a pause part way through the list does not forget a record that could not be read", async () => {
+  const s = await site({ options: { sendBatchSize: 1 } });
+  await s.subscribeMany(3);
+  await s.approve();
+  // The first one listed, so that it is behind the cursor when the send pauses.
+  const [first] = (await s.subscribers.query({ where: { status: "active" }, limit: 1 })).items;
+  await s.subscribers.put(first.id, { ...first.data, email: { ...first.data.email, data: "AAAA" } });
+  await s.run();
+  const real = s.fake.send;
+  s.fake.send = async () => {
+    throw Object.assign(new Error("slow down"), { name: "TooFast", retryable: true });
+  };
+  for (let i = 0; i < 10; i++) await s.run();
+  assert.equal((await s.send()).data.status, "paused");
+  assert.ok((await s.send()).data.cursor, "paused part way through");
+  s.fake.send = real;
+  await s.press("resume", { id: (await s.send()).id });
+  await s.drain();
+  assert.equal(s.fake.sent.length, 2);
+  assert.equal((await s.send()).data.status, "paused", "not sent while someone is missing");
+  assert.match((await s.send()).data.problem, /could not be read/);
+  await s.subscribers.put(first.id, first.data);
+  await s.press("resume", { id: (await s.send()).id });
+  await s.drain();
+  assert.deepEqual(s.recipients(), readers(3));
+  assert.equal((await s.send()).data.status, "sent");
+});
+
 test("an email that cannot be built pauses the send, with nobody claimed", async () => {
   const s = await site();
   await s.subscribeMany(2);

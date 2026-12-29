@@ -174,7 +174,7 @@ export async function changeSend(ctx: PluginContext, id: string, to: "cancelled"
       leaseUntil: 0,
       stalls: 0,
       failures: 0,
-      unread: false,
+      // `unread` stays with the cursor: whoever could not be read behind it has yet to be tried again.
       problem: null,
     });
     if (written.applied) return true;
