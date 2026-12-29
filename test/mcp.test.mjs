@@ -215,6 +215,20 @@ test("a refusal says why, and nothing is sent", async () => {
   assert.equal(fake.sent.length, before);
 });
 
+test("the test tool stops at ten sends an hour, counting failed ones", async () => {
+  // One test sent and one failed above; refusals before the email was ready do not count.
+  const before = fake.sent.length;
+  for (let i = 0; i < 8; i++) assert.ok(!(await tool(toolsToken, "roundup_test_send", choice)).error, `send ${i}`);
+  for (const raw of [toolsToken, adminToken]) {
+    const refused = await tool(raw, "roundup_test_send", choice);
+    assert.ok(refused.error);
+    assert.match(refused.text, /at most 10 tests an hour/);
+  }
+  assert.equal(fake.sent.length, before + 8);
+  // The other tools are not held back.
+  assert.ok(!(await tool(toolsToken, "roundup_preview", choice)).error);
+});
+
 test("a token without this plugin's MCP scope cannot use the tools", async () => {
   for (const name of ["roundup_prepare", "roundup_test_send"]) {
     const refused = await tool(otherToken, name, name === "roundup_prepare" ? {} : choice);

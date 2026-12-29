@@ -318,8 +318,16 @@ async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<s
   };
 }
 
-/** To the "Test address" setting and nowhere else; `choice` can name no recipient. */
-export async function sendTest(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Toast> {
+/**
+ * To the "Test address" setting and nowhere else; `choice` can name no recipient. `allow` is asked
+ * once everything is ready, just before the email goes, and refuses by throwing.
+ */
+export async function sendTest(
+  ctx: RouteContext,
+  config: SignupConfig,
+  choice: Record<string, unknown>,
+  allow?: () => Promise<void>,
+): Promise<Toast> {
   const { message, headers } = await compose(ctx, config, choice);
   const mailer = await loadMailer(ctx, config);
   if (!mailer.ok) throw new Refused(`Cannot send, ${mailer.problem}${mailer.error ? ` (${mailer.error})` : ""}.`);
@@ -332,6 +340,7 @@ export async function sendTest(ctx: RouteContext, config: SignupConfig, choice: 
   } catch {
     throw new Refused("Set a valid test address in the plugin's settings.");
   }
+  await allow?.();
   try {
     await mailer.send(testAddress, { ...message, subject: `[Test] ${message.subject}`, headers, newsletter: true });
   } catch (error) {

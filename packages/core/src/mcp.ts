@@ -9,10 +9,13 @@
 import { PluginRouteError, type PluginDefinition, type PluginRoute, type RouteContext } from "emdash";
 import { z } from "astro/zod";
 import { record } from "./blocks.js";
+import { hit, type Counters } from "./rate-limit.js";
 import { listPosts, previewRoundup, Refused, sendTest } from "./roundup.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
 
 const PERMISSION = "plugins:manage";
+/** An agent may loop or retry, and every test is a real email through the sending service. */
+const TEST_SENDS_PER_HOUR = 10;
 
 const choice = {
   post: z.string().describe("A post id from roundup_prepare."),
@@ -92,7 +95,12 @@ export function mcpRoutes(config: SignupConfig): Record<string, PluginRoute> {
       };
     }),
     "mcp-test-send": route(async (ctx, input) => {
-      await sendTest(ctx, config, input);
+      await sendTest(ctx, config, input, async () => {
+        const counters = ctx.storage["counters"] as Counters;
+        if ((await hit(counters, "mcp-test-send", TEST_SENDS_PER_HOUR, config.now())) === "refused") {
+          throw new Refused(`This tool sends at most ${TEST_SENDS_PER_HOUR} tests an hour. Try again later.`);
+        }
+      });
       return { sent: true, to: "the Test address setting" };
     }),
   };

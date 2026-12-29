@@ -281,9 +281,9 @@ An agent can prepare, preview and test-send a round-up through EmDash's MCP serv
 |------|-----------|--------------|
 | `emdash-newsletter__roundup_prepare` | none | Lists the 20 latest published posts and the newsletters, and whether a test address is set. |
 | `emdash-newsletter__roundup_preview` | `post`, `newsletter` | The subject, sender and plain text, the blocks left out, the number of confirmed subscribers, the status of any send already approved, and why it cannot be sent yet. |
-| `emdash-newsletter__roundup_test_send` | `post`, `newsletter` | Sends a test to the **Test address** setting and nowhere else. |
+| `emdash-newsletter__roundup_test_send` | `post`, `newsletter` | Sends a test to the **Test address** setting and nowhere else. At most 10 an hour, counting failed attempts, for all tokens together. |
 
-1. An admin switches them on: **Plugins**, then the newsletter plugin, then **Enable plugin MCP tools**. EmDash asks again if an upgrade changes the tools.
+1. An admin switches them on: **Plugins**, then the newsletter plugin, then **Enable plugin MCP tools**. If an upgrade changes the tools, they stop being offered until you switch them off and on again.
 2. Give the agent an API token with only the scope `mcp:tools:emdash-newsletter`, made by an admin. Such a token gets these tools and cannot call the plugin's admin pages, so it cannot approve a send. **A token with the `admin` scope can** (see [what an API token can see](#what-an-api-token-can-see)).
 
 The answers hold no subscriber address and nothing about one person, not even the test address or who approved a send. The preview has no HTML: send a test to see it.
