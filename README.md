@@ -16,6 +16,7 @@ It can [preview a round-up, send a test and, once approved, send it to subscribe
 | Interface for email transports, and a fake one for tests | |
 | [Round-up preview, test send and approved send](#round-up-preview-test-and-send) | |
 | [Bounce and complaint reports](#bounces-and-complaints) (tested only with made-up reports) | |
+| [Looking up an address, and lifting a bounce or complaint](#suppressed-addresses) in the admin | |
 | Amazon SES, Postmark and Resend transports (tested only against a fake `fetch`) | |
 
 Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not been tried](#what-has-not-been-tried).
@@ -276,11 +277,11 @@ No sign-in is needed. The "already subscribed" email, the only one the plugin se
 - **Opening a link changes nothing**, so a mail scanner cannot unsubscribe anyone. It takes a button press, or a mail program's one-click POST.
 - **One-click headers.** An email about one newsletter to a subscriber carries `List-Unsubscribe` and `List-Unsubscribe-Post` ([RFC 8058](https://www.rfc-editor.org/rfc/rfc8058)), if the site is on https. An email naming several has none, as the one button could not say which. A transport must pass `headers` on; the SES, Postmark and Resend transports do. Not tried: how mail providers treat them, and whether the sending service's DKIM signature covers them, which they require for the button to appear. A per-visitor rule in front of the plugin's routes must not block these POSTs, which come from the mail provider's servers.
 - **One newsletter** removes that consent and any waiting request for it. The person can sign up for it again.
-- **All newsletters**, or the last one left, replaces the record with the keyed hash of the address, the key's id and the word `unsubscribed`. **Signing up that address again sends and records nothing**, though the form answers as usual. There is no way yet to lift this.
+- **All newsletters**, or the last one left, replaces the record with the keyed hash of the address, the key's id and the word `unsubscribed`. **Signing up that address again sends and records nothing**, though the form answers as usual. This cannot be lifted, also [by an admin](#suppressed-addresses).
 
 ## Bounces and complaints
 
-When the email service reports that an address cannot take email, or that its owner marked a message as spam, the plugin deletes what it holds about the address and keeps only its keyed hash, as for [unsubscribing from everything](#unsubscribing), with `reason` `bounce` or `complaint`. **That address is not emailed again**: not a confirmation either, and there is no way yet to lift it, even for a bounce caused by a fault since fixed. An address with no record is remembered the same way.
+When the email service reports that an address cannot take email, or that its owner marked a message as spam, the plugin deletes what it holds about the address and keeps only its keyed hash, as for [unsubscribing from everything](#unsubscribing), with `reason` `bounce` or `complaint`. **That address is not emailed again**, not a confirmation either, until an [admin lifts it](#suppressed-addresses). An address with no record is remembered the same way. If they also unsubscribe from everything, before or after, it is kept as an unsubscribe, without a `reason`, and cannot be lifted.
 
 The service posts reports to
 
@@ -290,9 +291,23 @@ https://your-site/_emdash/api/plugins/emdash-newsletter/email-events?transport=s
 
 (`postmark`, `resend`), which has to be set up at the service: see [Amazon SES](packages/ses/README.md#bounces-and-complaints), [Postmark](packages/postmark/README.md#bounces-and-complaints) or [Resend](packages/resend/README.md#bounces-and-complaints). **Until then nothing is suppressed**, and the plugin does not check or warn that it is set up.
 
-The route is public, so each transport accepts only what it can authenticate, with a setting entered in the admin. It answers `200` once done, `403` if the request is not authentic, `503` if it could not be handled and should be sent again (including a missing setting), and `404` for a transport without reports. Keep the setting of a transport you have stopped using until its reports have stopped. A per-visitor or bot rule in front of the plugin's routes must not block these requests.
+The route is public, so each transport accepts only what it can authenticate, with a setting entered in the admin. It answers `200` once done, `403` if the request is not authentic, `503` if it could not be handled (including a missing setting), and `404` for a transport without reports. Keep the setting of a transport you have stopped using until its reports have stopped.
+
+**A report answered `503` is not kept for you.** The service decides whether to send it again, and gives up: with its default settings Amazon SNS does so after about a minute, so [set up retries or a dead-letter queue](packages/ses/README.md#bounces-and-complaints); [Postmark](packages/postmark/README.md#bounces-and-complaints) gives up within an hour or so, and [Resend](packages/resend/README.md#bounces-and-complaints) after about a day. A report that is lost suppresses nothing here, so turn on the service's own suppression list as well. A `403` is not sent again by SNS or Postmark.
+
+Anyone can post to the route. A request that is refused is logged as a warning, and costs the reading of one setting. Someone who knows the SES topic ARN, which is not a secret, can also make the site fetch from SNS: a certificate once read is kept, but each URL naming none is tried again. The plugin does not limit these requests itself, as it cannot tell the service from anyone else before checking one, and a limit they all shared would let others shut the reports out. Limit them in front of the site, as for [signup](#limiting-abuse): per visitor, generously enough for the burst of reports that follows a send, and with no bot challenge, which the services cannot answer.
 
 Only permanent bounces and complaints count; a full mailbox or a delay changes nothing. A mail provider that does not tell the service about complaints gives the plugin nothing to act on.
+
+## Suppressed addresses
+
+In the admin, open **Plugins**, then **Suppressions**, and enter an address. It says whether the address is not emailed and why: a **bounce**, a **complaint**, or **unsubscribed** (asked for on this site or at the email service). There is no list, as only a keyed hash of each address is kept. **Unsubscribed** stands over the others, whichever came first. Of bounce and complaint, it is the one first reported; where records under different keys differ, a complaint is shown before a bounce.
+
+**Lift suppression** removes a bounce or complaint, after asking once more. **An unsubscribe cannot be lifted**: there is no button, and the server refuses it. That includes a suppression made by hand at Postmark, which it reports as an unsubscribe. It subscribes nobody and sends nothing: everything else about the address was deleted when it was suppressed, so they sign up and confirm again. The log records that a suppression was lifted, its reason and the user's id, not the address; nothing else keeps a note of it.
+
+- Lift a complaint only if they ask you to.
+- The email service may suppress the address too (SES's account list, Postmark's or Resend's suppressions). Remove it there as well, or the next email to it fails and a report may suppress it here again. So does a report that is delivered again or replayed.
+- The page is on the same private route as Round-up: for users who can manage plugins, with EmDash's CSRF header, and also for **an API token with the `admin` scope**.
 
 ## Scheduled purge
 
@@ -329,7 +344,7 @@ The `subscribers` collection holds one document per address:
 - after a confirmation, a hash of the used token and the expiry its link had, so that opening it again says "already confirmed";
 - what the resend limits need: times of recent emails, newsletters just asked for, and whether the last send failed.
 
-After [unsubscribing from everything](#unsubscribing) the document holds only `status: "unsubscribed"` and which key was used, plus `reason` after a [bounce or complaint](#bounces-and-complaints).
+After [unsubscribing from everything](#unsubscribing) the document holds only `status: "unsubscribed"` and which key was used, plus `reason` after a [bounce or complaint](#bounces-and-complaints), unless they also unsubscribed.
 
 For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. **Delivery records are not deleted**, including after unsubscribing.
 
@@ -381,7 +396,7 @@ Set `newsletters: true` only if the service allows newsletters and `send` handle
 
 A transport may also have `checkSettings(settings)`, which throws when a setting is missing or malformed (it may be `async`, and reject). Signup is then answered `UNAVAILABLE` before anything is stored or counted, and the log has the error's `name`, which must not contain a setting's value.
 
-A transport may also have `webhook(request, context)`, for [bounce and complaint reports](#bounces-and-complaints). It gets the request's headers and body and returns `{ address, type }` for each address to stop emailing, `type` being `bounce` (permanent ones only), `complaint` or `unsubscribe`. **It must authenticate the request first**, and throw an error with `rejected: true` if it cannot.
+A transport may also have `webhook(request, context)`, for [bounce and complaint reports](#bounces-and-complaints). It gets the request's headers and body and returns `{ address, type }` for each address to stop emailing, `type` being `bounce` (permanent ones only), `complaint` or `unsubscribe`. **It must authenticate the request first**, and throw an error with `rejected: true` if it cannot. Name the settings it needs in `webhookSettings`, so that no others are read for a request.
 
 ## Testing
 

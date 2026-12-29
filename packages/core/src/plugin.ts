@@ -12,6 +12,7 @@ import type { EmailTransport } from "./transport.js";
 import { EMAIL_EVENTS_MAX_BYTES, emailEvents } from "./email-events.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
 import { roundupAdmin, ROUNDUP_PAGE } from "./roundup.js";
+import { suppressionsAdmin, SUPPRESSIONS_PAGE } from "./suppressions.js";
 import { DELIVERY_INDEXES, runSend, SEND_INDEXES, SEND_TASK } from "./send.js";
 import {
   confirm,
@@ -174,7 +175,7 @@ export function createNewsletterPlugin(
       sends: { indexes: SEND_INDEXES },
       deliveries: { indexes: DELIVERY_INDEXES },
     },
-    admin: { settingsSchema: settingsSchema(transports), pages: [ROUNDUP_PAGE] },
+    admin: { settingsSchema: settingsSchema(transports), pages: [ROUNDUP_PAGE, SUPPRESSIONS_PAGE] },
     hooks: {
       cron: {
         // EmDash's default is 5 seconds. A run stops itself well before this.
@@ -191,7 +192,11 @@ export function createNewsletterPlugin(
         permission: "plugins:manage",
         methods: ["POST"],
         request: { body: "json", maxBytes: 4096 },
-        handler: (ctx: RouteContext) => roundupAdmin(ctx, config),
+        // Every interaction names the page it is on.
+        handler: (ctx: RouteContext) =>
+          (ctx.input as { page?: unknown } | null)?.page === SUPPRESSIONS_PAGE.path
+            ? suppressionsAdmin(ctx, config)
+            : roundupAdmin(ctx, config),
       },
       signup: {
         public: true,

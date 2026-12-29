@@ -92,6 +92,7 @@ const complaint = (address = EMAIL, extra = {}) => ({
   complaint: { complainedRecipients: [{ emailAddress: address }], ...extra },
 });
 const report = (body, options) => sns({ Message: JSON.stringify(body) }, options);
+const forwarded = (destination, address = "forwarded@example.net") => ({ ...bounce(address), mail: { destination } });
 
 async function site({ settings = {}, respond = () => new Response(CERT) } = {}) {
   const fake = createFakeTransport();
@@ -202,6 +203,56 @@ for (const version of ["1", "2"]) {
     assert.ok(!s.logs.join("\n").toLowerCase().includes(EMAIL));
   });
 }
+
+test("SES: a forwarded subscriber's bounce suppresses who the email was sent to as well", async () => {
+  const s = await subscribed();
+  assert.equal(await s.events("ses", report(forwarded([EMAIL]))), 200);
+  assert.equal((await s.get(EMAIL)).reason, "bounce");
+  assert.equal((await s.get("forwarded@example.net")).reason, "bounce");
+
+  // The usual bounce names one address twice, which is one suppression.
+  const usual = await subscribed();
+  assert.equal(await usual.events("ses", report(forwarded([`Reader <${EMAIL.toUpperCase()}>`], EMAIL))), 200);
+  assert.equal((await usual.records()).length, 1);
+  assert.equal(usual.logs.filter((line) => line.includes("newsletter address suppressed")).length, 1);
+});
+
+test("SES: with several destinations, or no permanent bounce, the destination is left alone", async () => {
+  const s = await subscribed();
+  assert.equal(await s.events("ses", report(forwarded([EMAIL, "another@example.org"]))), 200);
+  assert.equal(await s.events("ses", report({ ...forwarded([EMAIL]), bounce: { bounceType: "Transient" } })), 200);
+  assert.equal((await s.get(EMAIL)).status, "active");
+});
+
+test("SES: the certificate is fetched once for its URL, and a failed fetch is not remembered", async () => {
+  let status = 500;
+  const s = await site({ respond: () => new Response(CERT, { status }) });
+  assert.equal(await s.events("ses", report(bounce())), 503);
+  status = 200;
+  assert.equal(await s.events("ses", report(bounce())), 200);
+  assert.equal(await s.events("ses", report(complaint("other@example.org"))), 200);
+  assert.equal(await s.events("ses", sns({ Message: "x" }, { after: { Message: "y" } })), 403);
+  assert.equal(s.fetched.length, 2);
+});
+
+test("a refused report is logged as a warning, one that could not be handled as an error", async () => {
+  const s = await site({ settings: { resend_webhookSecret: undefined } });
+  assert.equal(await s.events("postmark", "{}", basic("wrong")), 403);
+  assert.equal(await s.events("resend", "{}"), 503);
+  assert.ok(s.logs.some((line) => line.startsWith("warn newsletter report refused")));
+  assert.ok(s.logs.some((line) => line.startsWith("error newsletter report failed")));
+});
+
+test("only the settings a report needs are read", async () => {
+  for (const [transport, keys] of [
+    [sesTransport(), ["topicArn"]],
+    [postmarkTransport(), ["webhookSecret"]],
+    [resendTransport(), ["webhookSecret"]],
+  ]) {
+    assert.deepEqual(transport.webhookSettings, keys);
+    for (const key of keys) assert.ok(Object.hasOwn(transport.settings, key));
+  }
+});
 
 test("SES: a complaint suppresses, also an address with no record and one not yet confirmed", async () => {
   const unknown = await site();

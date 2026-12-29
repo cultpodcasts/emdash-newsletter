@@ -3,7 +3,7 @@
 // messages copy text from AWS, which can include email addresses.
 import type { EmailTransport, OutgoingEmail, TransportContext } from "@cultpodcasts/emdash-newsletter";
 import { AwsV4Signer } from "aws4fetch";
-import { snsWebhook } from "./events.js";
+import { snsWebhook, type Certificates } from "./events.js";
 
 export { publicKeyOf, SnsError } from "./events.js";
 
@@ -181,6 +181,7 @@ async function failure(response: Response, message: OutgoingEmail): Promise<SesE
 
 /** An Amazon SES transport for `createNewsletterPlugin(options, { transports: [sesTransport()] })`. */
 export function sesTransport(): EmailTransport {
+  const certificates: Certificates = new Map();
   return {
     id: "ses",
     name: "Amazon SES",
@@ -206,7 +207,8 @@ export function sesTransport(): EmailTransport {
     checkSettings(settings) {
       readSettings(settings);
     },
-    webhook: (request, context) => snsWebhook(request, context, SES_REGIONS),
+    webhook: (request, context) => snsWebhook(request, context, SES_REGIONS, certificates),
+    webhookSettings: ["topicArn"],
     async send(message, { settings, fetch, signal }) {
       const { region, accessKeyId, secretAccessKey, configurationSet } = readSettings(settings);
       const signed = await new AwsV4Signer({

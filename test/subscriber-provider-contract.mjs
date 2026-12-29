@@ -196,6 +196,62 @@ export function subscriberProviderContract(name, create) {
     assert.equal(await s.held(), 0);
   });
 
+  contract("lifting a suppression forgets it, says why it was there, and subscribes nobody", async (s) => {
+    for (const reason of ["bounce", "complaint"]) {
+      const email = `${reason}@example.org`;
+      assert.equal(await s.provider.suppression(email), null);
+      assert.equal(await s.provider.lift(email), null);
+      await s.provider.suppress(email, reason);
+      assert.equal(await s.provider.suppression(email), reason);
+      assert.equal(await s.provider.lift(email), reason);
+      assert.equal(await s.provider.suppression(email), null);
+      assert.equal(await s.provider.lift(email), null);
+      assert.equal(await s.held(), 0);
+    }
+    // As a new address: a link to confirm, not "already subscribed".
+    await link(s.signup(["weekly"], "bounce@example.org"));
+  });
+
+  contract("an unsubscribe cannot be lifted", async (s) => {
+    await s.provider.suppress(EMAIL, "unsubscribe");
+    for (let n = 0; n < 2; n++) assert.equal(await s.provider.lift(EMAIL), "unsubscribe");
+    assert.equal(await s.provider.suppression(EMAIL), "unsubscribe");
+    assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: false });
+  });
+
+  for (const reported of ["bounce", "complaint"]) {
+    /** Ways to unsubscribe from everything, given the subscriber's reference. */
+    const unsubscribes = {
+      "by the link for all": (s, subscriber) => s.provider.unsubscribe(subscriber, null),
+      "by one newsletter's link": (s, subscriber) => s.provider.unsubscribe(subscriber, "weekly"),
+      "at the email service": (s) => s.provider.suppress(EMAIL, "unsubscribe"),
+    };
+    for (const [how, unsubscribe] of Object.entries(unsubscribes)) {
+      // One newsletter's link ends everything only once the report has: before it, the other remains.
+      for (const first of how === "by one newsletter's link" ? [reported] : [reported, "unsubscribe"]) {
+        const order = first === reported ? `${reported}, then unsubscribed` : `unsubscribed, then ${reported},`;
+        contract(`${order} ${how}: it stays unsubscribed`, async (s) => {
+          const subscriber = await subscribed(s);
+          const steps = [() => s.provider.suppress(EMAIL, reported), () => unsubscribe(s, subscriber)];
+          if (first === "unsubscribe") steps.reverse();
+          for (const step of steps) await step();
+          assert.equal(await s.provider.suppression(EMAIL), "unsubscribe");
+          assert.equal(await s.provider.lift(EMAIL), "unsubscribe");
+          s.clock.now += DAY;
+          assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: false });
+        });
+      }
+    }
+  }
+
+  contract("lifting what is not suppressed leaves a subscriber as they are", async (s) => {
+    await s.provider.confirm((await link(s.signup())).token);
+    const before = await s.consent(EMAIL);
+    assert.equal(await s.provider.lift(EMAIL), null);
+    assert.deepEqual(await s.consent(EMAIL), before);
+    assert.equal(await s.held(), 1);
+  });
+
   /** A subscriber to both newsletters, and the provider's reference to them. */
   const subscribed = async (s) => {
     await s.provider.confirm((await link(s.signup(["weekly", "extra"]))).token);
