@@ -10,7 +10,7 @@ import {
 import { resolveOptions, type NewsletterOptions } from "./options.js";
 import type { EmailTransport } from "./transport.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
-import { confirm, errorName, PURGE_TASK, signup, type SignupConfig } from "./signup.js";
+import { confirm, errorName, isUsedToken, PURGE_TASK, signup, type SignupConfig } from "./signup.js";
 import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter";
@@ -163,9 +163,16 @@ export function createNewsletterPlugin(
         request: { body: "form-data", maxBytes: 1024 },
         response: "raw",
         handler: (ctx: RouteContext) =>
-          redirecting(ctx, async () =>
-            (await confirm(ctx, config, formValues(ctx.input, "token")[0])) ? "confirmed" : "invalid-link",
-          ),
+          redirecting(ctx, () => confirm(ctx, config, formValues(ctx.input, "token")[0])),
+      },
+      // For the confirmation page. POST, so that the token stays out of URLs and request logs.
+      "token-status": {
+        public: true,
+        methods: ["POST"],
+        request: { body: "json", maxBytes: 1024 },
+        handler: async (ctx: RouteContext) => ({
+          used: await isUsedToken(ctx, config, ((ctx.input ?? {}) as Record<string, unknown>)["token"]),
+        }),
       },
     },
   });

@@ -134,6 +134,7 @@ function location(result) {
 
 const CONFIRMED = "/newsletter?result=confirmed";
 const INVALID = "/newsletter?result=invalid-link";
+const ALREADY = "/newsletter?result=already-confirmed";
 const EMAIL = "reader@example.org";
 
 test("signup stores a pending subscriber and emails a link; confirming records consent", async () => {
@@ -164,7 +165,7 @@ test("signup stores a pending subscriber and emails a link; confirming records c
     weekly: { requestedAt, textVersion: "1", source: "json", confirmedAt: new Date(s.clock.now).toISOString() },
   });
   assert.deepEqual([subscriber.tokenHash, subscriber.token, subscriber.pending], [null, null, {}]);
-  assert.equal(await s.confirm(token), INVALID, "a token works once");
+  assert.equal(await s.confirm(token), ALREADY, "a token works once");
 });
 
 test("the database holds no address, plain address hash, IP address or token", async () => {
@@ -225,7 +226,109 @@ test("simultaneous confirms succeed once", async () => {
   const s = await site();
   await s.signup({ email: EMAIL });
   const results = await Promise.all([s.confirm(s.token()), s.confirm(s.token())]);
-  assert.deepEqual(results.sort(), [CONFIRMED, INVALID]);
+  assert.deepEqual(results.sort(), [ALREADY, CONFIRMED]);
+});
+
+/** Stands in for the locals EmDash gives a page: the public plugin routes, called in-process. */
+const localsFor = (s) => ({
+  emdash: {
+    handlePublicPluginApiRoute: async (id, method, path, request) =>
+      id === PLUGIN_ID && method === "POST" && s.plugin.routes[path.slice(1)]?.public
+        ? s.invoke(path.slice(1), await request.json())
+        : { success: false },
+  },
+});
+const open = async (s, token) => {
+  const response = await GET({ url: new URL(`${SITE}/newsletter?token=${token}`), locals: localsFor(s) });
+  return { status: response.status, html: await response.text() };
+};
+
+test("opening a used link says so, and only until the link would have expired", async () => {
+  const s = await site();
+  await s.signup({ email: EMAIL });
+  const token = s.token();
+  assert.match((await open(s, token)).html, /<button type="submit">Confirm</, "not used yet");
+  s.clock.now += MINUTE;
+  await s.confirm(token);
+  const hash = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token))).toString("hex");
+  const issued = s.clock.now - MINUTE;
+  let subscriber = await s.find(EMAIL);
+  assert.deepEqual([subscriber.usedTokenHash, subscriber.usedTokenExpiresAt], [hash, issued + 48 * HOUR]);
+  assert.ok(!(await s.dump()).includes(token), "only the hash is kept");
+
+  s.clock.now = issued + 48 * HOUR - 1;
+  const used = await open(s, token);
+  assert.equal(used.status, 200);
+  assert.match(used.html, /<h1>Already confirmed<\/h1>/);
+  assert.doesNotMatch(used.html, /<form|token/);
+  assert.equal(await s.confirm(token), ALREADY);
+
+  s.clock.now += 1;
+  assert.equal(await s.confirm(token), INVALID, "expired, even before the purge");
+  assert.doesNotMatch((await open(s, token)).html, /Already confirmed/);
+  await s.purge();
+  subscriber = await s.find(EMAIL);
+  assert.equal(subscriber.status, "active");
+  assert.deepEqual([subscriber.usedTokenHash, subscriber.usedTokenExpiresAt], [null, null]);
+  assert.deepEqual(Object.keys(subscriber.subscriptions), ["weekly"]);
+  assert.ok(!(await s.dump()).includes(hash));
+});
+
+test("a used link stays recognised while another newsletter is waiting, and goes with the record", async () => {
+  const s = await site();
+  await s.signup({ email: EMAIL });
+  const first = s.token();
+  await s.confirm(first);
+  s.clock.now += HOUR;
+  await s.signup({ email: EMAIL, newsletters: ["extra"] });
+  assert.equal(await s.confirm(first), ALREADY);
+  // The purge drops the used hash on time and leaves the newer request alone.
+  s.clock.now += 47 * HOUR;
+  await s.purge();
+  let subscriber = await s.find(EMAIL);
+  assert.equal(subscriber.usedTokenHash, null);
+  assert.ok(subscriber.pending.extra);
+  const second = s.token();
+  await s.confirm(second);
+  assert.equal(await s.confirm(second), ALREADY);
+  // There is no unsubscribe or erasure yet; deleting the record is what they will do.
+  const [{ id }] = (await s.subscribers.query({ limit: 1 })).items;
+  await s.subscribers.delete(id);
+  assert.equal(await s.confirm(second), INVALID);
+});
+
+test("replaced and unknown links are not called used", async () => {
+  const s = await site();
+  await s.signup({ email: EMAIL });
+  s.clock.now += MINUTE;
+  await s.signup({ email: EMAIL, newsletters: ["extra"] });
+  await s.confirm(s.token(1));
+  for (const token of [s.token(0), "A".repeat(43)]) {
+    assert.equal(await s.confirm(token), INVALID);
+    assert.match((await open(s, token)).html, /<button type="submit">Confirm</);
+    assert.deepEqual((await s.invoke("token-status", { token })).data, { used: false });
+  }
+  for (const body of [{}, { token: 1 }, null]) {
+    assert.deepEqual((await s.invoke("token-status", body)).data, { used: false });
+  }
+});
+
+test("the page still offers Confirm when the check cannot be made, and logs why without the token", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const url = new URL(`${SITE}/newsletter?token=${"a".repeat(43)}`);
+  for (const handlePublicPluginApiRoute of [
+    async () => ({ success: false, error: { code: "STORAGE_INDEXES_NOT_READY", message: "not ready" } }),
+    async () => Promise.reject(new TypeError(`failed for ${url}`)),
+    undefined,
+  ]) {
+    const response = await GET({ url, locals: { emdash: { handlePublicPluginApiRoute } } });
+    assert.match(await response.text(), /<button type="submit">Confirm</);
+  }
+  // A missing handler is not a failure, so only the first two warn.
+  assert.deepEqual(
+    warn.mock.calls.map((call) => call.arguments),
+    ["STORAGE_INDEXES_NOT_READY", "TypeError"].map((why) => [`newsletter: used-link check failed: ${why}`]),
+  );
 });
 
 test("the answer does not reveal whether an address is known", async () => {
@@ -527,9 +630,9 @@ test("an unexpected error still sends a form user to the page", async () => {
   assert.equal(await s.signupForm([["email", EMAIL], ["newsletter", "weekly"]]), "/newsletter?result=unavailable");
 });
 
-test("only the public signup and confirm routes exist, all POST only", async () => {
+test("only the public signup, confirm and token routes exist, all POST only", async () => {
   const { plugin } = await site();
-  assert.deepEqual(Object.keys(plugin.routes).sort(), ["confirm", "signup", "signup-form"]);
+  assert.deepEqual(Object.keys(plugin.routes).sort(), ["confirm", "signup", "signup-form", "token-status"]);
   for (const route of Object.values(plugin.routes)) {
     assert.equal(route.public, true);
     assert.deepEqual(route.methods, ["POST"]);
@@ -539,16 +642,17 @@ test("only the public signup and confirm routes exist, all POST only", async () 
 test("the confirmation page asks for a button press and never reflects its input", async () => {
   const page = (query) => GET({ url: new URL(`${SITE}/newsletter${query}`) });
   const token = "a".repeat(43);
-  const response = page(`?token=${token}`);
+  const response = await page(`?token=${token}`);
   const html = await response.text();
   assert.ok(html.includes(`method="post" action="/_emdash/api/plugins/${PLUGIN_ID}/confirm"`));
   assert.ok(html.includes(`value="${token}"`));
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.equal(response.headers.get("referrer-policy"), "same-origin");
   assert.match(response.headers.get("content-security-policy"), /frame-ancestors 'none'/);
-  assert.equal(page("?result=confirmed").status, 200);
+  assert.equal((await page("?result=confirmed")).status, 200);
+  assert.equal((await page("?result=already-confirmed")).status, 200);
   for (const query of ["?token=<script>", "?result=<script>", "?result=toString", ""]) {
-    const bad = page(query);
+    const bad = await page(query);
     assert.equal(bad.status, 404, query);
     assert.doesNotMatch(await bad.text(), /script|toString/);
   }
