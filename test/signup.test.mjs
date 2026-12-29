@@ -662,12 +662,14 @@ test("an unexpected error still sends a form user to the page", async () => {
 
 test("the only public routes are for signup, confirming, unsubscribing and email reports; only unsubscribe takes a GET", async () => {
   const { plugin } = await site();
-  assert.deepEqual(Object.keys(plugin.routes).sort(), ["admin", "confirm", "email-events", "signup", "signup-form", "token-status", "unsubscribe", "unsubscribe-info"]);
-  const { admin, ...open } = plugin.routes;
-  // The admin pages' route: a signed-in user with plugins:manage, and EmDash's CSRF header.
-  assert.notEqual(admin.public, true);
-  assert.equal(admin.permission, "plugins:manage");
-  assert.deepEqual(admin.methods, ["POST"]);
+  assert.deepEqual(Object.keys(plugin.routes).sort(), ["admin", "confirm", "email-events", "mcp-prepare", "mcp-preview", "mcp-test-send", "signup", "signup-form", "token-status", "unsubscribe", "unsubscribe-info"]);
+  const { admin, "mcp-prepare": prepare, "mcp-preview": preview, "mcp-test-send": testSend, ...open } = plugin.routes;
+  // The admin pages' route and those behind the MCP tools: plugins:manage, never public.
+  for (const route of [admin, prepare, preview, testSend]) {
+    assert.notEqual(route.public, true);
+    assert.equal(route.permission, "plugins:manage");
+    assert.deepEqual(route.methods, ["POST"]);
+  }
   for (const [name, route] of Object.entries(open)) {
     assert.equal(route.public, true);
     // Opening an unsubscribe address only redirects to the page.
