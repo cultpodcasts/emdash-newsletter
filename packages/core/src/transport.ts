@@ -7,7 +7,10 @@ export interface OutgoingEmail {
   subject: string;
   text: string;
   html: string;
-  /** Extra message headers. The plugin sets none yet. */
+  /**
+   * Extra message headers, which a transport must pass on. The plugin sets the `List-Unsubscribe`
+   * headers on email to a subscriber.
+   */
   headers?: Record<string, string>;
 }
 

@@ -105,7 +105,16 @@ async function site({
   const find = async (email) => (await all())[(await addresses()).indexOf(email)];
   const form = (fields) => ({ entries: fields.map(([name, value]) => ({ name, kind: "text", value })) });
   const signup = ({ newsletters = ["weekly"], ...body }, ip) => invoke("signup", { newsletters, ...body }, ip);
+  /** The unsubscribe route, which reads only the method and the query. */
+  const unsubscribeRoute = async (query, method = "POST") => {
+    const result = await manager.invokeRoute(PLUGIN_ID, "unsubscribe", {
+      request: new Request(`${siteUrl}/_emdash/api/plugins/${PLUGIN_ID}/unsubscribe?${query}`, { method }),
+    });
+    return { status: result.data.status, location: new Headers(result.data.headers).get("location") };
+  };
   return {
+    unsubscribeRoute,
+    access,
     fake,
     clock,
     db,
@@ -649,12 +658,13 @@ test("an unexpected error still sends a form user to the page", async () => {
   assert.equal(await s.signupForm([["email", EMAIL], ["newsletter", "weekly"]]), "/newsletter?result=unavailable");
 });
 
-test("only the public signup, confirm and token routes exist, all POST only", async () => {
+test("only the public signup, confirm, token and unsubscribe routes exist; all but the last POST only", async () => {
   const { plugin } = await site();
-  assert.deepEqual(Object.keys(plugin.routes).sort(), ["confirm", "signup", "signup-form", "token-status"]);
-  for (const route of Object.values(plugin.routes)) {
+  assert.deepEqual(Object.keys(plugin.routes).sort(), ["confirm", "signup", "signup-form", "token-status", "unsubscribe", "unsubscribe-info"]);
+  for (const [name, route] of Object.entries(plugin.routes)) {
     assert.equal(route.public, true);
-    assert.deepEqual(route.methods, ["POST"]);
+    // Opening an unsubscribe address only redirects to the page.
+    assert.deepEqual(route.methods, name === "unsubscribe" ? ["GET", "POST"] : ["POST"]);
   }
 });
 
@@ -770,4 +780,136 @@ test("SES settings that are missing or malformed store and count nothing; fixing
   await access.set("ses_secretAccessKey", "not-a-real-secret-key");
   assert.deepEqual((await s.signup({ email: EMAIL })).data, { ok: true });
   assert.equal(calls.length, 1);
+});
+
+/** Confirms a subscription and has the "already subscribed" email sent, which carries the links. */
+async function subscriberWithLinks(s, newsletters = ["weekly"]) {
+  await s.signup({ email: EMAIL, newsletters: ["weekly", "extra"] });
+  await s.confirm(s.token());
+  s.clock.now += HOUR;
+  await s.signup({ email: EMAIL, newsletters });
+  const { message } = s.fake.sent.at(-1);
+  const tokens = [...message.text.matchAll(/\?unsubscribe=([A-Za-z0-9_.-]+)/g)].map((match) => match[1]);
+  return { message, tokens };
+}
+
+const unsubscribePage = async (s, token) => {
+  const response = await GET({ url: new URL(`${SITE}/newsletter?unsubscribe=${token}`), locals: localsFor(s) });
+  return { status: response.status, html: await response.text() };
+};
+
+test("email to a subscriber carries unsubscribe links and one-click headers", async () => {
+  const s = await site();
+  const { message, tokens } = await subscriberWithLinks(s);
+  assert.equal(tokens.length, 2, "one newsletter and all");
+  assert.match(message.text, /Unsubscribe from Weekly round-up: https:/);
+  assert.match(message.text, /Unsubscribe from all newsletters: https:/);
+  assert.ok(message.html.includes(`href="${SITE}/newsletter?unsubscribe=${tokens[0]}"`));
+  assert.deepEqual(message.headers, {
+    "List-Unsubscribe": `<${SITE}/_emdash/api/plugins/${PLUGIN_ID}/unsubscribe?token=${tokens[0]}>`,
+    "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+  });
+  assert.ok(!tokens.join().includes("reader"));
+  assert.equal(s.fake.sent[0].message.headers, undefined, "nothing to unsubscribe from before confirming");
+
+  s.clock.now += HOUR;
+  await s.signup({ email: EMAIL, newsletters: ["weekly", "extra"] });
+  const both = s.fake.sent.at(-1).message;
+  assert.equal(both.headers, undefined, "one button cannot say which");
+  assert.equal(both.text.match(/\?unsubscribe=/g).length, 3);
+});
+
+test("a site without https sends no one-click headers", async () => {
+  const s = await site({ siteUrl: "http://localhost:4321" });
+  const { message, tokens } = await subscriberWithLinks(s);
+  assert.equal(tokens.length, 2);
+  assert.equal(message.headers, undefined);
+});
+
+test("the unsubscribe page changes nothing until a button is pressed", async () => {
+  const s = await site();
+  const { tokens } = await subscriberWithLinks(s);
+  const before = await s.dump();
+  const page = await unsubscribePage(s, tokens[0]);
+  assert.equal(page.status, 200);
+  assert.ok(page.html.includes(`unsubscribe?token=${tokens[0]}&amp;from=page"><button type="submit">Unsubscribe from Weekly round-up<`));
+  assert.ok(page.html.includes(`&amp;from=page&amp;all=1"><button type="submit">Unsubscribe from all newsletters<`));
+  const all = await unsubscribePage(s, tokens[1]);
+  assert.equal(all.html.match(/<button/g).length, 1);
+  // A mail scanner opening the List-Unsubscribe address is sent to the same page.
+  assert.deepEqual(await s.unsubscribeRoute(`token=${tokens[0]}`, "GET"), {
+    status: 303,
+    location: `/newsletter?unsubscribe=${tokens[0]}`,
+  });
+  assert.equal(await s.dump(), before);
+});
+
+test("the buttons unsubscribe from one newsletter, then all", async () => {
+  const s = await site();
+  const { tokens } = await subscriberWithLinks(s);
+  assert.deepEqual(await s.unsubscribeRoute(`token=${tokens[0]}&from=page`), {
+    status: 303,
+    location: "/newsletter?result=unsubscribed",
+  });
+  assert.deepEqual(Object.keys((await s.find(EMAIL)).subscriptions), ["extra"]);
+
+  const [{ id }] = (await s.subscribers.query({ limit: 1 })).items;
+  assert.deepEqual(await s.unsubscribeRoute(`token=${tokens[0]}&from=page&all=1`), {
+    status: 303,
+    location: "/newsletter?result=unsubscribed-all",
+  });
+  const kept = (await s.subscribers.query({ limit: 10 })).items;
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].id, id, "the keyed hash of the address");
+  assert.deepEqual(Object.keys(kept[0].data).sort(), ["keyId", "status"]);
+
+  const sent = s.fake.sent.length;
+  s.clock.now += DAY;
+  assert.deepEqual((await s.signup({ email: EMAIL })).data, { ok: true }, "answered like any other signup");
+  assert.equal(s.fake.sent.length, sent);
+});
+
+test("one-click unsubscribes without a redirect, and needs no transport or sender", async () => {
+  const s = await site();
+  const { tokens } = await subscriberWithLinks(s);
+  await s.access.set("fromAddress", "");
+  for (let n = 0; n < 2; n++) {
+    assert.deepEqual(await s.unsubscribeRoute(`token=${tokens[0]}`), { status: 200, location: null });
+  }
+  assert.deepEqual(Object.keys((await s.find(EMAIL)).subscriptions), ["extra"]);
+});
+
+test("an altered or unsigned link does nothing", async () => {
+  const s = await site();
+  const { tokens } = await subscriberWithLinks(s);
+  const [version, id, scope, signature] = tokens[0].split(".");
+  const before = await s.dump();
+  for (const token of [
+    "",
+    "nonsense",
+    `${version}.${id}.${scope}.${"A".repeat(43)}`,
+    `${version}.${id}.extra.${signature}`,
+    `${version}.${id}._all.${signature}`,
+    `${version}.${"0".repeat(64)}.${scope}.${signature}`,
+  ]) {
+    assert.equal((await s.unsubscribeRoute(`token=${token}`)).status, 400, token);
+    assert.equal((await s.unsubscribeRoute(`token=${token}&from=page&all=1`)).location, "/newsletter?result=invalid-unsubscribe");
+    const page = await unsubscribePage(s, token);
+    assert.equal(page.status, 404, token);
+    assert.doesNotMatch(page.html, /<form/);
+  }
+  assert.equal(await s.dump(), before);
+});
+
+test("links survive an added key, and without the key nothing is claimed to be done", async (t) => {
+  restoreKeyAfter(t);
+  const s = await site();
+  const { tokens } = await subscriberWithLinks(s);
+  const oldKey = process.env.EMDASH_ENCRYPTION_KEY;
+  delete process.env.EMDASH_ENCRYPTION_KEY;
+  assert.equal((await s.unsubscribeRoute(`token=${tokens[0]}`)).status, 503);
+  assert.equal((await s.unsubscribeRoute(`token=${tokens[0]}&from=page`)).location, "/newsletter?result=unsubscribe-failed");
+  process.env.EMDASH_ENCRYPTION_KEY = `${newKey()},${oldKey}`;
+  assert.equal((await s.unsubscribeRoute(`token=${tokens[1]}`)).status, 200);
+  assert.equal((await s.all())[0].status, "unsubscribed");
 });

@@ -1,7 +1,7 @@
 /**
- * Keeps addresses unreadable, without the key, in the database and its backups. Two keys are derived from
+ * Keeps addresses unreadable, without the key, in the database and its backups. Three keys are derived from
  * `EMDASH_ENCRYPTION_KEY`, which lives in the site's secrets and never in the database: one
- * encrypts, the other turns an address into its document id.
+ * encrypts, one turns an address into its document id, and one signs unsubscribe links.
  */
 import { resolvePluginEncryptionKeys } from "emdash";
 
@@ -19,6 +19,10 @@ export interface Vault {
   idFor(email: string): Promise<string>;
   seal(value: string, context: string): Promise<Sealed>;
   open(sealed: Sealed, context: string): Promise<string>;
+  /** A signature for a link, 43 URL-safe characters. */
+  sign(value: string): Promise<string>;
+  /** Whether `signature` is this key's signature of `value`, compared in constant time. */
+  verify(value: string, signature: string): Promise<boolean>;
 }
 
 const PREFIX = "@cultpodcasts/emdash-newsletter/v1/";
@@ -45,6 +49,13 @@ async function createVault(keyId: string, key: Uint8Array): Promise<Vault> {
     false,
     ["sign"],
   );
+  const signer = await crypto.subtle.deriveKey(
+    derive("unsubscribe"),
+    base,
+    { name: "HMAC", hash: "SHA-256", length: 256 },
+    false,
+    ["sign", "verify"],
+  );
   const gcm = (iv: Uint8Array<ArrayBuffer>, context: string) => ({ name: "AES-GCM", iv, additionalData: utf8.encode(context) });
   return {
     keyId,
@@ -60,6 +71,19 @@ async function createVault(keyId: string, key: Uint8Array): Promise<Vault> {
     async open({ iv, data }, context) {
       const plain = await crypto.subtle.decrypt(gcm(fromBase64(iv), context), cipher, fromBase64(data));
       return new TextDecoder().decode(plain);
+    },
+    async sign(value) {
+      const signature = await crypto.subtle.sign("HMAC", signer, utf8.encode(value));
+      return toBase64(new Uint8Array(signature)).replaceAll("+", "-").replaceAll("/", "_").replace("=", "");
+    },
+    async verify(value, signature) {
+      let bytes;
+      try {
+        bytes = fromBase64(signature.replaceAll("-", "+").replaceAll("_", "/"));
+      } catch {
+        return false;
+      }
+      return crypto.subtle.verify("HMAC", signer, bytes, utf8.encode(value));
     },
   };
 }

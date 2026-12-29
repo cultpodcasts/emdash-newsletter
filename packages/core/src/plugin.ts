@@ -10,7 +10,16 @@ import {
 import { resolveOptions, type NewsletterOptions } from "./options.js";
 import type { EmailTransport } from "./transport.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
-import { confirm, errorName, isUsedToken, PURGE_TASK, signup, type SignupConfig } from "./signup.js";
+import {
+  confirm,
+  errorName,
+  isUsedToken,
+  PURGE_TASK,
+  signup,
+  unsubscribe,
+  unsubscribeTarget,
+  type SignupConfig,
+} from "./signup.js";
 import { builtinSubscribers } from "./builtin-subscribers.js";
 import { storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
 
@@ -113,6 +122,30 @@ export function createNewsletterPlugin(
     }
   };
 
+  /**
+   * The address in an unsubscribe link and in `List-Unsubscribe`. Everything is in the query, so the
+   * body is ignored: a mail program's one-click POST (RFC 8058) is answered without a redirect, the
+   * page's buttons (`from=page`) are sent back to the page, and opening it changes nothing.
+   */
+  const unsubscribeRoute = async (ctx: RouteContext) => {
+    const query = new URL(ctx.request.url).searchParams;
+    const token = query.get("token") ?? "";
+    if (ctx.request.method === "GET") {
+      const location = `${config.options.pagePath}?unsubscribe=${encodeURIComponent(token)}`;
+      return pluginResponse({ status: 303, headers: { location } });
+    }
+    let result: string;
+    try {
+      result = await unsubscribe(ctx, config, token, query.get("all") === "1");
+    } catch (error) {
+      ctx.log.error("newsletter unsubscribe failed", { error: errorName(error) });
+      result = "unsubscribe-failed";
+    }
+    if (query.get("from") === "page") return redirect(result);
+    const status = result === "unsubscribe-failed" ? 503 : result === "invalid-unsubscribe" ? 400 : 200;
+    return pluginResponse({ status, headers: { "content-type": "text/plain; charset=utf-8" } });
+  };
+
   return definePlugin({
     id: PLUGIN_ID,
     version: VERSION,
@@ -173,6 +206,25 @@ export function createNewsletterPlugin(
         response: "raw",
         handler: (ctx: RouteContext) =>
           redirecting(ctx, () => confirm(ctx, config, formValues(ctx.input, "token")[0])),
+      },
+      unsubscribe: {
+        public: true,
+        methods: ["GET", "POST"],
+        // Declared only to bound it; "bytes" accepts any content type, and none at all.
+        request: { body: "bytes", maxBytes: 4096 },
+        response: "raw",
+        handler: unsubscribeRoute,
+      },
+      // For the unsubscribe page: whether a link is this site's, and the newsletter's name. Changes nothing.
+      "unsubscribe-info": {
+        public: true,
+        methods: ["POST"],
+        request: { body: "json", maxBytes: 1024 },
+        handler: async (ctx: RouteContext) => {
+          const target = await unsubscribeTarget(ctx, ((ctx.input ?? {}) as Record<string, unknown>)["token"]);
+          const name = resolved.newsletters.find(({ id }) => id === target?.newsletter)?.name;
+          return { valid: target !== null, newsletter: name ?? null };
+        },
       },
       // For the confirmation page. POST, so that the token stays out of URLs and request logs.
       "token-status": {
