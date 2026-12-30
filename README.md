@@ -627,6 +627,8 @@ npm run pack:check
 | `packages/postmark` | `@cultpodcasts/emdash-newsletter-postmark`, the Postmark transport |
 | `packages/resend` | `@cultpodcasts/emdash-newsletter-resend`, the Resend transport |
 
+`npm test` includes journeys through a running site with stand-ins for the three email services (`test/e2e.test.mjs`) and the privacy and email rules as tests (`test/privacy-rules.test.mjs`). [`docs/compliance-matrix.md`](docs/compliance-matrix.md) lists which rule each checks and what no test can.
+
 ## Publishing
 
 1. Raise `version` in each package you want to release, and merge to `main`. For core, also raise `VERSION` in `packages/core/src/plugin.ts`; a test checks they match.
