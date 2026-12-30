@@ -1,0 +1,212 @@
+/**
+ * The newsletter's part of a site's privacy policy, written from the current options and settings.
+ *
+ * Every sentence has to be true of this code. What the code cannot know, such as where a database
+ * is, how long backups are kept or what an email service does with its own records, is said only if
+ * the site supplies it (the `privacy` option) or the part concerned declares it, and is otherwise
+ * left out.
+ *
+ * The result is plain headings, paragraphs and lists, so that a site can set it in its own policy.
+ * Each distinct text is a version, kept so that the one recorded with a consent can be read again.
+ */
+import type { PluginContext, StorageCollection } from "emdash";
+import { sha256 } from "./crypto.js";
+import type { ResolvedOptions } from "./options.js";
+import { chosenTransport, type SignupConfig } from "./signup.js";
+import { MAX_PENDING_MS, DAY_MS } from "./subscribers.js";
+import type { SubscriberFacts } from "./subscriber-provider.js";
+import type { EmailTransport, TransportPrivacyFacts } from "./transport.js";
+
+export type PolicyBlock = { type: "paragraph"; text: string } | { type: "list"; items: string[] };
+
+export interface PolicySection {
+  /** Stable, for anchors and for a site that places sections one by one. */
+  id: string;
+  heading: string;
+  blocks: PolicyBlock[];
+}
+
+export interface PrivacyPolicy {
+  /** Changes whenever any of the text does. Saved with each consent confirmed while it applied. */
+  version: string;
+  /** When this text became the current one, ISO 8601. */
+  updatedAt: string;
+  sections: PolicySection[];
+}
+
+/** One stored version, or under {@link CURRENT} which one applies now. */
+export type PolicyDocument = { sections: PolicySection[]; createdAt: string } | { version: string; updatedAt: string };
+
+export const POLICY_INDEXES: string[] = [];
+const CURRENT = "current";
+export const VERSION_PATTERN = /^[a-f0-9]{16}$/;
+
+const paragraph = (...sentences: (string | false | undefined)[]): PolicyBlock => ({
+  type: "paragraph",
+  text: sentences.filter(Boolean).join(" "),
+});
+const list = (...items: (string | false | undefined)[]): PolicyBlock => ({
+  type: "list",
+  items: items.filter((item): item is string => !!item),
+});
+const names = (all: string[]) => (all.length < 2 ? all.join("") : `${all.slice(0, -1).join(", ")} and ${all.at(-1)}`);
+
+export interface PolicyFacts {
+  options: ResolvedOptions;
+  subscribers: SubscriberFacts;
+  /** The transport that sends, or none while none is chosen. */
+  email?: { id: string; name: string; facts: TransportPrivacyFacts; reports: boolean };
+}
+
+export function policySections({ options, subscribers, email }: PolicyFacts): PolicySection[] {
+  const { privacy, newsletters, confirmHours } = options;
+  const supplied = email ? privacy.emailServices?.[email.id] : undefined;
+  const service = email?.name;
+  const trackingOff = email?.facts.tracking === "off" || supplied?.trackingOff === true;
+  const days = Math.ceil(MAX_PENDING_MS / DAY_MS);
+
+  return [
+    {
+      id: "newsletter-information",
+      heading: "Email newsletters",
+      blocks: [
+        paragraph(
+          `If you sign up to ${names(newsletters.map(({ name }) => name))}, we email you a link, and you are subscribed only after you press the confirmation button on the page it opens.`,
+          "We keep:",
+        ),
+        list(
+          "your email address, stored encrypted;",
+          "a code calculated from your address with a secret key, used to find your record;",
+          "which newsletters you chose, when you asked for and confirmed each, whether you used our signup form or sent the request another way, and which versions of the signup wording and of this privacy information applied;",
+          "what is needed to make your confirmation link work and to limit repeat emails, including when we recently emailed you;",
+          "for each newsletter we send, whether it was sent to you, when, and if it failed, the type of error.",
+        ),
+        paragraph(
+          "Our mailing list holds no names or IP addresses.",
+          "The servers that run this website may record your IP address and the links you open in their own logs.",
+          !!email &&
+            (trackingOff
+              ? "We do not track whether you open our emails or which links you click."
+              : `We add no tracking of our own to our emails. Whether ${service} records that you opened an email or clicked a link depends on how our account there is set up.`),
+        ),
+      ],
+    },
+    {
+      id: "newsletter-providers",
+      heading: "Who holds the mailing list and sends the emails",
+      blocks: [
+        paragraph(
+          subscribers.heldIn,
+          privacy.dataLocation && `That database is held in ${privacy.dataLocation}.`,
+        ),
+        ...(email
+          ? [
+              paragraph(
+                `Our emails are sent through ${service}, which receives your email address and the contents of each email we send you, including any unsubscribe links in them.`,
+                email.facts.region && `We send through its ${email.facts.region} region.`,
+                supplied?.location && `${service} processes this information in ${supplied.location}.`,
+                supplied?.retention
+                  ? `${service} keeps its own records of those emails for ${supplied.retention}.`
+                  : `What ${service} records about those emails, and for how long, is governed by its own terms.`,
+                email.reports &&
+                  `If ${service} tells us that your address cannot receive email, that you marked a message as spam or that you unsubscribed there, we stop emailing you.`,
+              ),
+            ]
+          : []),
+      ],
+    },
+    {
+      id: "newsletter-retention",
+      heading: "How long we keep newsletter information",
+      blocks: [
+        list(
+          `A request to subscribe that you do not confirm is deleted within ${days} days. The confirmation link works for ${confirmHours} ${confirmHours === 1 ? "hour" : "hours"}.`,
+          "While you are subscribed, we keep your details until you unsubscribe or we remove you.",
+          "If you unsubscribe from all newsletters, or we remove you, we delete your address and the rest of your mailing list entry, and keep the code calculated from your address, a label for the secret key used and a note not to email you. We keep these without a set time limit, and email you again only if someone signs your address up again: then we send a confirmation email, and you stay unsubscribed unless you confirm.",
+          "When you unsubscribe, we also delete our records of which finished newsletters were sent to you, for the newsletters you left; this may not happen at once. For a newsletter still being sent, paused or cancelled, we keep which one it was and whether it reached you, without the time, so that you are not sent it twice. That record is deleted if the sending later finishes, and can otherwise be kept without a set time limit.",
+          "If your address is reported as unable to receive email, or a message as spam, we delete your address and keep the code, with the reason. Our records of which newsletters were sent to you remain until you ask us to erase them.",
+          "We keep a copy of each newsletter we send. These copies contain no subscriber's address.",
+          privacy.backupRetention
+            ? `Backups of our database may still hold your details after they are deleted from the mailing list. Backups are kept for ${privacy.backupRetention}.`
+            : "Backups of our database may still hold your details after they are deleted from the mailing list.",
+        ),
+      ],
+    },
+    {
+      id: "newsletter-choices",
+      heading: "Unsubscribing, access and erasure",
+      blocks: [
+        paragraph(
+          "Each newsletter we send has links to unsubscribe from it or from all of our newsletters. You do not need to sign in.",
+          "You can also ask us for a copy of the information we hold about your address, or ask us to erase it.",
+          privacy.contact && `To ask, contact ${privacy.contact}.`,
+        ),
+        paragraph("Erasing your information does not remove:"),
+        list(
+          "the code calculated from your address, with any note that it could not receive email or reported spam;",
+          "the limited record of a newsletter that has not finished sending, described above;",
+          "database backups;",
+          `what ${service ?? "our email service"} holds, the servers' own logs, or emails already in your mailbox.`,
+        ),
+      ],
+    },
+  ];
+}
+
+async function factsFor(ctx: PluginContext, config: SignupConfig): Promise<PolicyFacts> {
+  const facts: PolicyFacts = { options: config.options, subscribers: config.subscribers(ctx).privacyFacts };
+  const transport = await chosenTransport(ctx, config);
+  if (!transport) return facts;
+  const { id, name } = transport;
+  return {
+    ...facts,
+    email: { id, name, reports: await actsOnReports(ctx, transport), facts: await transportFacts(ctx, transport) },
+  };
+}
+
+/** Reports are refused until the settings that authenticate them are filled in. */
+async function actsOnReports(ctx: PluginContext, transport: EmailTransport): Promise<boolean> {
+  if (!transport.webhook) return false;
+  for (const key of transport.webhookSettings ?? []) {
+    if (!(await ctx.settings.get(`${transport.id}_${key}`))) return false;
+  }
+  return true;
+}
+
+/** The transport is given its settings except the secrets, which have no place in a public text. */
+async function transportFacts(ctx: PluginContext, transport: EmailTransport): Promise<TransportPrivacyFacts> {
+  if (!transport.privacyFacts) return {};
+  const settings: Record<string, unknown> = {};
+  for (const [key, field] of Object.entries(transport.settings ?? {})) {
+    if (field.type !== "secret") settings[key] = await ctx.settings.get(`${transport.id}_${key}`);
+  }
+  return transport.privacyFacts(settings);
+}
+
+const policiesOf = (ctx: PluginContext) => ctx.storage["policies"] as StorageCollection<PolicyDocument>;
+
+/** The text that applies now. Stored when it is new, with the time, which is its last-updated date. */
+export async function currentPolicy(ctx: PluginContext, config: SignupConfig): Promise<PrivacyPolicy> {
+  const sections = policySections(await factsFor(ctx, config));
+  const version = (await sha256(JSON.stringify(sections))).slice(0, 16);
+  const policies = policiesOf(ctx);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const current = await policies.getVersioned(CURRENT);
+    const held = current?.value as { version: string; updatedAt: string } | undefined;
+    if (held?.version === version) return { version, updatedAt: held.updatedAt, sections };
+    const updatedAt = new Date(config.now()).toISOString();
+    // The text first, so that the current version can always be read. One seen before is left as it is.
+    await policies.compareAndSet(version, null, { sections, createdAt: updatedAt });
+    if ((await policies.compareAndSet(CURRENT, current?.revision ?? null, { version, updatedAt })).applied) {
+      return { version, updatedAt, sections };
+    }
+  }
+  throw new Error("newsletter: the privacy text could not be recorded");
+}
+
+/** An earlier text, such as the one a consent record names, or null. `createdAt` is when it first applied. */
+export async function policyVersion(ctx: PluginContext, version: string) {
+  if (!VERSION_PATTERN.test(version)) return null;
+  const found = (await policiesOf(ctx).get(version)) as { sections: PolicySection[]; createdAt: string } | null;
+  return found ? { version, createdAt: found.createdAt, sections: found.sections } : null;
+}

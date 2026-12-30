@@ -213,6 +213,14 @@ export function sesTransport(): EmailTransport {
     checkSettings(settings) {
       readSettings(settings);
     },
+    // Tracking is switched off in each request (requestBody).
+    privacyFacts({ region }) {
+      const chosen = typeof region === "string" ? region.trim() : "";
+      return {
+        tracking: "off",
+        ...((SES_REGIONS as readonly string[]).includes(chosen) ? { region: chosen } : {}),
+      };
+    },
     webhook: (request, context) => snsWebhook(request, context, SES_REGIONS, certificates),
     webhookSettings: ["topicArn"],
     async send(message, { settings, fetch, signal }) {

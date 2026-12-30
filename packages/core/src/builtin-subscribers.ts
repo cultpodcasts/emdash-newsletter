@@ -59,12 +59,14 @@ export interface BuiltinContext {
   now: () => number;
   /** The site's keys, the one for new records first. Only what reads or is given an address needs them. */
   vaults?: Vault[];
+  /** The privacy text that applies, recorded with what is confirmed. */
+  policyVersion?: string;
 }
 
 export function builtinSubscribers(
   subscribers: SubscriberStore,
   options: ResolvedOptions,
-  { now, vaults = [] }: BuiltinContext,
+  { now, vaults = [], policyVersion }: BuiltinContext,
 ): SubscriberProvider {
   const isUsedToken = async (token: string) => {
     if (!TOKEN_PATTERN.test(token)) return false;
@@ -121,6 +123,8 @@ export function builtinSubscribers(
   };
 
   return {
+    privacyFacts: { heldIn: "We keep the mailing list ourselves, in this website's own database." },
+
     isUsedToken,
 
     async list({ limit, cursor }) {
@@ -322,7 +326,7 @@ export function builtinSubscribers(
         const confirmedAt = new Date(asOf).toISOString();
         const subscriptions = { ...record.subscriptions };
         for (const [newsletter, request] of Object.entries(record.pending)) {
-          subscriptions[newsletter] = { ...request, confirmedAt };
+          subscriptions[newsletter] = { ...request, confirmedAt, ...(policyVersion ? { policyVersion } : {}) };
         }
         const written = await subscribers.compareAndSet(match.id, current.revision, {
           ...record,

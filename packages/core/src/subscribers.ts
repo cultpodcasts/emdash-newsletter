@@ -17,6 +17,8 @@ export interface ConsentRequest {
 /** Proof that the person agreed to one newsletter. */
 export interface Consent extends ConsentRequest {
   confirmedAt: string;
+  /** Version of the privacy text that applied when it was confirmed (privacy-policy.ts). */
+  policyVersion?: string;
 }
 
 /**

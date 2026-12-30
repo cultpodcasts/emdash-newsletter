@@ -24,6 +24,14 @@ export interface SendResult {
   messageId?: string;
 }
 
+/** What a transport knows about itself that a privacy policy can state. Only checked facts. */
+export interface TransportPrivacyFacts {
+  /** The service's region that email is sent through, if the settings choose one. */
+  region?: string;
+  /** "off" if `send` switches open and click tracking off for every message. */
+  tracking?: "off";
+}
+
 export interface TransportContext {
   /** This transport's values from the plugin's admin settings, keyed as in `settings`; secrets are decrypted. */
   settings: Record<string, unknown>;
@@ -73,6 +81,11 @@ export interface EmailTransport {
    * `name` is logged, so it must not contain a setting's value.
    */
   checkSettings?(settings: TransportContext["settings"]): void | Promise<void>;
+  /**
+   * What the privacy text may say about this service (privacy-policy.ts). It is given the settings
+   * that are not secrets. Without it the text names the service and claims nothing about it.
+   */
+  privacyFacts?(settings: TransportContext["settings"]): TransportPrivacyFacts;
   /**
    * Resolves once the service accepted the message; throws otherwise. Set `retryable: true` on the
    * error only if the service certainly did not accept it and the reason is not this recipient, such

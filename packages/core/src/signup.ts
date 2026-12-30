@@ -2,6 +2,7 @@ import { PluginRouteError, type PluginContext, type RouteContext } from "emdash"
 import { alreadySubscribedMessage, confirmationMessage, type MessageBody, type MessageContext } from "./messages.js";
 import type { ResolvedOptions } from "./options.js";
 import { forgetDeliveries } from "./person.js";
+import { currentPolicy } from "./privacy-policy.js";
 import type { EmailTransport, OutgoingEmail } from "./transport.js";
 import { hit, type Counters } from "./rate-limit.js";
 import {
@@ -18,7 +19,10 @@ export interface SignupConfig {
   options: ResolvedOptions;
   transports: EmailTransport[];
   /** Who holds the list. `request` replaces the clock and gives the keys that signup needs. */
-  subscribers: (ctx: PluginContext, request?: { now?: () => number; vaults?: Vault[] }) => SubscriberProvider;
+  subscribers: (
+    ctx: PluginContext,
+    request?: { now?: () => number; vaults?: Vault[]; policyVersion?: string },
+  ) => SubscriberProvider;
   now: () => number;
   sendTimeoutMs: number;
   purgeBudgetMs: number;
@@ -291,5 +295,13 @@ export async function isUsedToken(ctx: RouteContext, config: SignupConfig, token
 
 /** Confirms the signup a token belongs to. A token works once. */
 export async function confirm(ctx: RouteContext, config: SignupConfig, token: unknown): Promise<Confirmation> {
-  return typeof token === "string" ? config.subscribers(ctx).confirm(token) : "invalid-link";
+  if (typeof token !== "string") return "invalid-link";
+  let policyVersion: string | undefined;
+  try {
+    policyVersion = (await currentPolicy(ctx, config)).version;
+  } catch (error) {
+    // Consent is still recorded: losing the confirmation would be worse than losing the version.
+    ctx.log.error("newsletter privacy text could not be recorded", { error: errorName(error) });
+  }
+  return config.subscribers(ctx, policyVersion ? { policyVersion } : {}).confirm(token);
 }

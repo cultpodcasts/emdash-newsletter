@@ -388,20 +388,25 @@ test("an email whose outcome is not known is not sent again", async () => {
 
 test("only those subscribed both at approval and at send time are sent it", async () => {
   const s = await site({ options: { sendBatchSize: 1 } });
-  await s.subscribe("yes@example.org");
-  const leaving = await s.subscribe("left@example.org");
-  const gone = await s.subscribe("gone@example.org");
+  const ids = new Map();
+  for (const name of ["a", "b", "c", "d"]) {
+    const email = `${name}@example.org`;
+    ids.set(email, await s.subscribe(email));
+  }
   await s.subscribe("other@example.org", { extra: WEEKLY });
   await s.subscribe("waiting@example.org", {}, { status: "pending" });
   await s.subscribe("late@example.org", { weekly: { confirmedAt: "2030-01-03T00:00:00.000Z" } });
   await s.approve();
   await s.run();
-  // After approval and part way through: one leaves this newsletter, one unsubscribes from all.
+  // After approval and part way through: one leaves this newsletter, one unsubscribes from all. Both
+  // are picked from those not sent it yet, as the order of the list is not fixed.
+  const unsent = [...ids.keys()].filter((email) => !s.recipients().includes(email));
+  const [leaving, gone] = unsent.map((email) => ids.get(email));
   const record = await s.subscribers.get(leaving);
   await s.subscribers.put(leaving, { ...record, subscriptions: { extra: WEEKLY } });
   await s.subscribers.put(gone, { status: "unsubscribed", keyId: record.keyId });
   await s.drain();
-  assert.deepEqual(s.recipients(), ["yes@example.org"]);
+  assert.deepEqual(s.recipients().sort(), [...ids.keys()].filter((email) => !unsent.slice(0, 2).includes(email)));
   assert.equal((await s.send()).data.status, "sent");
 });
 

@@ -143,6 +143,8 @@ export function postmarkTransport(): EmailTransport {
     checkSettings(settings) {
       readSettings(settings);
     },
+    // TrackOpens and TrackLinks are off in each request (requestBody).
+    privacyFacts: () => ({ tracking: "off" }),
     webhook: postmarkWebhook,
     webhookSettings: ["webhookSecret"],
     async send(message, { settings, fetch, signal }) {

@@ -13,6 +13,10 @@
       "types": "./dist/astro.d.ts",
       "default": "./dist/astro.js"
     },
+    "./privacy": {
+      "types": "./dist/privacy.d.ts",
+      "default": "./dist/privacy.js"
+    },
     "./page": {
       "types": "./dist/page.d.ts",
       "default": "./dist/page.js"
