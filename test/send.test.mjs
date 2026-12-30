@@ -1003,33 +1003,49 @@ test("a send that finishes while a record is being cut down leaves no record", a
   assert.deepEqual(await s.queued(), []);
 });
 
-test("an unsubscribe request reads a bounded number of sends, and the task takes the rest a page at a time", async () => {
-  const s = await site();
-  const id = await s.subscribe(ONE);
-  await s.approve();
-  await s.drain();
+/** 190 finished sends after the real one, with this subscriber's records in the ones numbered. */
+async function longHistory(s, subscriber, numbered) {
   const { data } = await s.send();
   for (let i = 0; i < 190; i++) {
     const approvedAt = new Date(s.clock.now + i + 1).toISOString();
     await s.sends.put(`weekly.old-${i}`, { ...data, status: "sent", approvedAt });
   }
-  // One record on each page, the last beyond what the request reads.
-  for (const i of [60, 135]) {
+  for (const i of numbered) {
     const campaign = `weekly.old-${i}`;
-    await s.deliveries.put(`${campaign}/${id}`, { campaign, state: "sent", at: new Date(s.clock.now).toISOString() });
+    await s.deliveries.put(`${campaign}/${subscriber}`, { campaign, state: "sent", at: new Date(s.clock.now).toISOString() });
   }
   s.clock.now += 1000;
-  s.fault.sendReads = 0;
+}
+
+test("unsubscribing deletes records beyond the first 100 sends at once, where no task runs", async () => {
+  const s = await site({ cronMissing: true });
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  await longHistory(s, id, [135, 189]);
   await s.unsubscribe(id);
-  assert.equal(s.fault.sendReads, 2);
-  assert.deepEqual((await deliveryFor(s, id)).map((d) => d.data.campaign), ["weekly.old-135"]);
-  assert.equal((await s.queued()).length, 1);
-  s.fault.sendReads = 0;
-  await s.run();
-  // One to look for a send to work, and one page for the cleanup.
-  assert.equal(s.fault.sendReads, 2);
   assert.deepEqual(await deliveryFor(s, id), []);
-  assert.equal((await s.queued()).length, 1, "more sends to look at");
+  assert.deepEqual(await s.queued(), []);
+});
+
+test("a queued cleanup takes a long history a page of sends at a time", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  await longHistory(s, id, [60, 135]);
+  s.fault.deliveries = true;
+  await s.unsubscribe(id);
+  s.fault.deliveries = false;
+  const left = async () => (await deliveryFor(s, id)).map((d) => d.data.campaign).filter((c) => c.startsWith("weekly.old-"));
+  for (const expected of [["weekly.old-135", "weekly.old-60"], ["weekly.old-135"], []]) {
+    s.fault.sendReads = 0;
+    await s.run();
+    // One to look for a send to work, and one page for the cleanup.
+    assert.equal(s.fault.sendReads, 2);
+    assert.deepEqual((await left()).sort(), expected);
+    assert.equal((await s.queued()).length, 1, "more sends to look at");
+  }
   await s.run();
   assert.deepEqual(await s.queued(), []);
 });

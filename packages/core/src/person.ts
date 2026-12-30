@@ -9,7 +9,7 @@
  *
  * Unsubscribing does this for them, without being able to fail: a little is done with the request,
  * and what is left, including an email that may be on its way, is queued for the scheduled task.
- * Neither reads more than a fixed number of sends, so a long history costs no more queries.
+ * The request reads every send, so that sent records go at once even where the task never runs.
  */
 import type { PluginContext, StorageCollection } from "emdash";
 import { LEASE_MS, type Delivery, type Send } from "./send.js";
@@ -23,9 +23,7 @@ const PAGE_SIZE = 50;
  */
 const REQUEST_RECORDS = 10;
 const RUN_RECORDS = 10;
-/** Pages of sends an unsubscribe request reads. A run reads one for each cleanup. */
-const REQUEST_SEND_PAGES = 2;
-/** Queued cleanups looked at in one run. */
+/** Queued cleanups looked at in one run, each against one page of sends. */
 const RUN_CLEANUPS = 3;
 const RETRY_MS = 60_000;
 const RETRY_AFTER_ERROR_MS = 60 * 60_000;
@@ -241,27 +239,24 @@ export async function forgetDeliveries(
   now: number,
 ): Promise<void> {
   const allowed = { records: REQUEST_RECORDS };
-  let read: Awaited<ReturnType<typeof readSends>> | undefined;
+  let sends: SendRef[] | undefined;
   for (const subscriber of subscribers) {
     const key = `${subscriber}/${newsletter ?? "_all"}`;
-    const cleanup: Cleanup = { subscriber, newsletter, before: new Date(now).toISOString(), due: now };
     let queued: string | undefined;
     try {
       // Before the work, so that whatever stops the request, it is taken up again.
       const current = await cleanupsIn(ctx).getVersioned(key);
+      const cleanup: Cleanup = { subscriber, newsletter, before: new Date(now).toISOString(), due: now };
       const written = await cleanupsIn(ctx).compareAndSet(key, current?.revision ?? null, cleanup);
       if (written.applied) queued = written.revision;
     } catch (error) {
       failed(ctx, error);
     }
     try {
-      read ??= await readSends(ctx, REQUEST_SEND_PAGES);
-      const scope = { sends: inScope(read.sends, newsletter), before: now, allowed };
+      sends ??= await allSends(ctx);
+      const scope = { sends: inScope(sends, newsletter), before: now, allowed };
       const { busy, more } = await eraseDeliveries(ctx, [subscriber], now, scope);
-      if (!queued || busy || more) continue;
-      // The task carries on from where this stopped.
-      if (read.next) await cleanupsIn(ctx).compareAndSet(key, queued, { ...cleanup, cursor: read.next });
-      else await cleanupsIn(ctx).compareAndDelete(key, queued);
+      if (queued && !busy && !more) await cleanupsIn(ctx).compareAndDelete(key, queued);
     } catch (error) {
       failed(ctx, error);
     }
