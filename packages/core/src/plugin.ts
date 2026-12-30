@@ -1,5 +1,6 @@
 import {
   definePlugin,
+  type PluginContext,
   PluginRouteError,
   pluginResponse,
   type PluginDescriptor,
@@ -28,7 +29,8 @@ import {
   type SignupConfig,
 } from "./signup.js";
 import { builtinSubscribers } from "./builtin-subscribers.js";
-import { storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
+import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
+import { externalList, type ExternalSubscriberStore } from "./external-store.js";
 import { currentPolicy, POLICY_INDEXES, policyVersion } from "./privacy-policy.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter";
@@ -58,6 +60,12 @@ export function newsletter({ entrypoint, ...options }: DescriptorOptions = {}): 
 
 export interface PluginDependencies {
   transports?: EmailTransport[];
+  /**
+   * A database outside the site's own to hold the list, such as from
+   * `@cultpodcasts/emdash-newsletter-sql`. Left out, it is the plugin's EmDash storage. It can only
+   * be given here, in your site's code: its credentials never pass through options or settings.
+   */
+  subscriberStore?: ExternalSubscriberStore;
   /** For tests. */
   now?: () => number;
   /** How long to wait for a transport. Defaults to 10 seconds. */
@@ -109,17 +117,44 @@ function settingsSchema(transports: EmailTransport[]): Record<string, SettingFie
 
 export function createNewsletterPlugin(
   options: NewsletterOptions = {},
-  { transports = [], now = Date.now, sendTimeoutMs = 10_000, purgeBudgetMs = 20_000, sendBudgetMs = 20_000 }: PluginDependencies = {},
+  dependencies: PluginDependencies = {},
 ): ResolvedPlugin {
+  const { transports = [], now = Date.now, sendTimeoutMs = 10_000, purgeBudgetMs = 20_000, sendBudgetMs = 20_000 } = dependencies;
+  const { subscriberStore } = dependencies;
+  // Such as from a missing binding: that must not quietly put subscribers in the site's database.
+  if ("subscriberStore" in dependencies && !subscriberStore) {
+    throw new Error("newsletter: subscriberStore was given but is empty");
+  }
   const ids = transports.map(({ id }) => id);
   if (ids.some((id) => !/^[a-z0-9-]+$/.test(id)) || new Set(ids).size !== ids.length) {
     throw new Error("newsletter: transport ids must be unique, lower-case letters, digits and hyphens");
   }
   const resolved = resolveOptions(options);
+  const external = (ctx: PluginContext) => (subscriberStore ? externalList(ctx, subscriberStore) : null);
   const config: SignupConfig = {
     options: resolved,
     transports,
-    subscribers: (ctx, request) => builtinSubscribers(storeFor(ctx), resolved, { now, ...request }),
+    store: (ctx) => external(ctx)?.sending ?? storeFor(ctx),
+    subscribers: (ctx, request) => {
+      const outside = external(ctx);
+      const list = builtinSubscribers(outside?.records ?? storeFor(ctx), resolved, { now, ...request });
+      if (!outside) return list;
+      return {
+        ...list,
+        async signup(input) {
+          await outside.requireExternal();
+          return list.signup(input);
+        },
+        async confirm(token) {
+          await outside.requireExternal();
+          return list.confirm(token);
+        },
+      };
+    },
+    async subscriberFacts(ctx) {
+      const { privacyFacts } = builtinSubscribers(storeFor(ctx), resolved, { now });
+      return (await external(ctx)?.privacyFacts(privacyFacts)) ?? privacyFacts;
+    },
     now,
     sendTimeoutMs,
     purgeBudgetMs,
@@ -188,7 +223,14 @@ export function createNewsletterPlugin(
         // EmDash's default is 5 seconds. A run stops itself well before this.
         timeout: Math.max(purgeBudgetMs, sendBudgetMs + sendTimeoutMs) + 10_000,
         handler: async (event, ctx) => {
-          if (event.name === PURGE_TASK) await config.subscribers(ctx).purge({ budgetMs: purgeBudgetMs });
+          if (event.name === PURGE_TASK) {
+            const outside = external(ctx);
+            if (outside) {
+              // Both, whichever is in use: what was never confirmed is deleted on time.
+              await purgeExpiredSignups(storeFor(ctx), now(), { budgetMs: purgeBudgetMs });
+              await purgeExpiredSignups(outside.remote, now(), { budgetMs: purgeBudgetMs });
+            } else await config.subscribers(ctx).purge({ budgetMs: purgeBudgetMs });
+          }
           if (event.name === SEND_TASK) {
             const batch = await runSend(ctx, config);
             // Only when there was no send to work, so that the two do not share a host's limits: a

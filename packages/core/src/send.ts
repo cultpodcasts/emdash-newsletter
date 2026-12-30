@@ -19,7 +19,7 @@ import type { PluginContext, StorageCollection } from "emdash";
 import { sha256 } from "./crypto.js";
 import { roundupMessage } from "./roundup-message.js";
 import { errorName, loadMailer, type SignupConfig } from "./signup.js";
-import { storeFor, type Subscriber, type SubscriberDocument } from "./subscribers.js";
+import type { Subscriber, SubscriberDocument } from "./subscribers.js";
 import { unsubscribeLinks } from "./unsubscribe.js";
 import type { Vault } from "./vault.js";
 
@@ -217,7 +217,7 @@ async function sendPage(
   mailer: Extract<Awaited<ReturnType<typeof loadMailer>>, { ok: true }>,
   ids: string[],
 ): Promise<Outcome> {
-  const subscribers = storeFor(ctx);
+  const subscribers = config.store(ctx);
   const deliveries = deliveriesOf(ctx);
   const outcome: Outcome = {
     sent: 0,
@@ -405,11 +405,19 @@ export async function runSend(ctx: PluginContext, config: SignupConfig, only?: s
     return { sent: 0, failed: 0 };
   }
 
-  const page = await storeFor(ctx).query({
-    where: { status: "active" },
-    limit: config.options.sendBatchSize,
-    ...(send.cursor ? { cursor: send.cursor } : {}),
-  });
+  let page;
+  try {
+    page = await config.store(ctx).query({
+      where: { status: "active" },
+      limit: config.options.sendBatchSize,
+      ...(send.cursor ? { cursor: send.cursor } : {}),
+    });
+  } catch (error) {
+    const name = errorName(error);
+    ctx.log.error("newsletter subscriber list could not be read", { error: name });
+    await finish(stalled(`the subscriber list could not be read (${name})`));
+    return { sent: 0, failed: 0 };
+  }
   // The page only says whom to look at; a subscriber is not due unless they were then too.
   const ids = page.items.filter(({ data }) => isDue(data, send)).map((item) => item.id);
   const outcome = await sendPage(ctx, config, id, send, mailer, ids);

@@ -8,16 +8,21 @@ import { hit, type Counters } from "./rate-limit.js";
 import {
   unavailable,
   type Confirmation,
+  type SubscriberFacts,
   type SubscriberProvider,
   type Unsubscription,
 } from "./subscriber-provider.js";
-import type { SignupSource } from "./subscribers.js";
+import type { SignupSource, SubscriberStore } from "./subscribers.js";
 import { readUnsubscribeToken, unsubscribeLinks, type UnsubscribeTarget } from "./unsubscribe.js";
 import { openVaults, type Vault } from "./vault.js";
 
 export interface SignupConfig {
   options: ResolvedOptions;
   transports: EmailTransport[];
+  /** The subscriber records themselves, for the send: the site's storage, or the external database. */
+  store: (ctx: PluginContext) => SubscriberStore;
+  /** What the privacy text says of who holds the list. */
+  subscriberFacts: (ctx: PluginContext) => Promise<SubscriberFacts>;
   /** Who holds the list. `request` replaces the clock and gives the keys that signup needs. */
   subscribers: (
     ctx: PluginContext,

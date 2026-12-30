@@ -103,6 +103,7 @@ test("every package is released", () => {
       "@cultpodcasts/emdash-newsletter-ses",
       "@cultpodcasts/emdash-newsletter-postmark",
       "@cultpodcasts/emdash-newsletter-resend",
+      "@cultpodcasts/emdash-newsletter-sql",
     ],
   );
 });
