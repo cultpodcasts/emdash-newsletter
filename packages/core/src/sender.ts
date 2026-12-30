@@ -1,0 +1,44 @@
+/**
+ * Who sends, as said wherever consent is asked for and in the emails. Canada's CASL asks for the
+ * sender's name, a mailing address, a way to make contact and a statement that consent can be
+ * withdrawn (SOR/2012-36, sections 2 and 4). All of it comes from the site's settings: nothing is
+ * filled in for the site.
+ */
+import type { PluginContext } from "emdash";
+
+export interface Sender {
+  /** The "From name" setting, or the site's name. */
+  name: string;
+  /** The "Postal address" setting, or "". */
+  postalAddress: string;
+  /** The "Contact email or web address" setting, or "" while it is neither. */
+  contact: string;
+}
+
+export const WITHDRAWAL =
+  "You can withdraw your consent at any time: use the unsubscribe link in any of our newsletters, or contact us.";
+
+// The shape only: it keeps out words such as "ask us", which give nobody a way to make contact.
+const CONTACT_PATTERN = /^([^\s@<>:/]+@[^\s@<>]+\.[^\s@<>.]+|https?:\/\/[^\s/?#]+\.[^\s]+)$/i;
+
+export const contactOf = (value: string) => (CONTACT_PATTERN.test(value.trim()) ? value.trim() : "");
+
+/** One line naming the sender, leaving out what is not set. */
+export const senderLine = ({ name, postalAddress, contact }: Sender) =>
+  [`Sent by ${[name, postalAddress].filter(Boolean).join(", ")}.`, contact && `Contact: ${contact}`].filter(Boolean).join(" ");
+
+/** `missing` names what still has to be set, never a value. */
+export async function loadSender(ctx: PluginContext): Promise<{ sender: Sender; missing: string[] }> {
+  const read = async (key: string) => ((await ctx.settings.get<string>(key)) ?? "").trim();
+  const sender = {
+    name: (await read("fromName")) || ctx.site.name.trim(),
+    postalAddress: await read("postalAddress"),
+    contact: contactOf(await read("contactDetails")),
+  };
+  const missing = [
+    !sender.name && "from name",
+    !sender.postalAddress && "postal address",
+    !sender.contact && "contact email or web address",
+  ].filter((item): item is string => !!item);
+  return { sender, missing };
+}

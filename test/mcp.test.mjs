@@ -91,7 +91,7 @@ after(async () => {
 });
 
 const settings = createSettingsAccess(new OptionsRepository(db), PLUGIN_ID, plugin.admin.settingsSchema);
-for (const [key, value] of Object.entries({ fromAddress: "news@example.com", testAddress: TESTER, postalAddress: "1 Example Street" })) {
+for (const [key, value] of Object.entries({ fromAddress: "news@example.com", testAddress: TESTER, postalAddress: "1 Example Street", contactDetails: "hello@example.com" })) {
   await settings.set(key, value);
 }
 

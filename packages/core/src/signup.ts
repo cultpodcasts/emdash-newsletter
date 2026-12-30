@@ -5,6 +5,7 @@ import { forgetDeliveries } from "./person.js";
 import { currentPolicy } from "./privacy-policy.js";
 import type { EmailTransport, OutgoingEmail } from "./transport.js";
 import { hit, type Counters } from "./rate-limit.js";
+import { loadSender } from "./sender.js";
 import {
   unavailable,
   type Confirmation,
@@ -150,7 +151,13 @@ async function createMailer(ctx: RouteContext, config: SignupConfig) {
     ctx.log.error(`signup unavailable, ${mailer.problem}`, mailer.error ? { error: mailer.error } : undefined);
     throw unavailable();
   }
-  return mailer;
+  // No consent is asked for without saying who is asking.
+  const { sender, missing } = await loadSender(ctx);
+  if (missing.length) {
+    ctx.log.error(`signup unavailable, missing: ${missing.join(", ")}`);
+    throw unavailable();
+  }
+  return { ...mailer, sender };
 }
 
 async function checkRateLimit(ctx: RouteContext, config: SignupConfig, now: number): Promise<void> {
@@ -187,13 +194,14 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
   const { options } = config;
   const email = normaliseEmail(request.email);
   const requested = requestedNewsletters(request.newsletters, options);
-  const { vaults, send } = await createMailer(ctx, config);
+  const { vaults, send, sender } = await createMailer(ctx, config);
   if (request.website) return;
   const now = config.now();
   await checkRateLimit(ctx, config, now);
   await ensurePurgeScheduled(ctx);
 
   const context = {
+    sender,
     site: ctx.site.name,
     privacyUrl: options.privacyUrl.startsWith("/") ? ctx.url(options.privacyUrl) : options.privacyUrl,
   };

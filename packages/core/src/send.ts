@@ -48,6 +48,8 @@ export interface Draft {
   articleUrl: string;
   privacyUrl: string;
   postalAddress: string;
+  /** The contact email or web address, or "". */
+  contact: string;
   from: { email: string; name: string };
   /** Id of the email transport, or "". */
   transport: string;
@@ -103,7 +105,7 @@ export async function render(draft: Draft, vault: Vault, subscriber: string) {
       title: draft.title,
       articleUrl: draft.articleUrl,
       privacyUrl: draft.privacyUrl,
-      postalAddress: draft.postalAddress,
+      sender: { name: draft.from.name || draft.site, postalAddress: draft.postalAddress, contact: draft.contact },
       unsubscribe: [
         { label: draft.newsletterName, url: one.url },
         { label: "all newsletters", url: (await links(null)).url },

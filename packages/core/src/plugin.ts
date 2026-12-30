@@ -28,7 +28,9 @@ import {
   unsubscribeTarget,
   type SignupConfig,
 } from "./signup.js";
+import { unavailable } from "./subscriber-provider.js";
 import { builtinSubscribers } from "./builtin-subscribers.js";
+import { loadSender, senderLine, WITHDRAWAL } from "./sender.js";
 import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
 import { externalList, type ExternalSubscriberStore } from "./external-store.js";
 import { currentPolicy, POLICY_INDEXES, policyVersion } from "./privacy-policy.js";
@@ -96,7 +98,11 @@ function settingsSchema(transports: EmailTransport[]): Record<string, SettingFie
     };
   }
   schema["fromAddress"] = { type: "email", label: "From address", description: "An address your email service lets you send from." };
-  schema["fromName"] = { type: "string", label: "From name" };
+  schema["fromName"] = {
+    type: "string",
+    label: "From name",
+    description: "The name you do business under. Also names the sender on the signup form and in emails; left empty, the site's name is used there.",
+  };
   schema["testAddress"] = {
     type: "email",
     label: "Test address",
@@ -105,7 +111,12 @@ function settingsSchema(transports: EmailTransport[]): Record<string, SettingFie
   schema["postalAddress"] = {
     type: "string",
     label: "Postal address",
-    description: "Printed at the foot of newsletters. Anti-spam laws require one in bulk email.",
+    description: "Shown on the signup form and in emails. Needed before anyone can sign up: anti-spam laws require it.",
+  };
+  schema["contactDetails"] = {
+    type: "string",
+    label: "Contact email or web address",
+    description: "Where people can reach the sender, shown beside the postal address. Needed before anyone can sign up.",
   };
   for (const transport of transports) {
     for (const [key, field] of Object.entries(transport.settings ?? {})) {
@@ -333,6 +344,16 @@ export function createNewsletterPlugin(
           const found = await policyVersion(ctx, version);
           if (!found) throw new PluginRouteError("NOT_FOUND", "No such version", 404);
           return found;
+        },
+      },
+      // What the site's signup form shows about who is asking. Unavailable until it can all be said.
+      "signup-notice": {
+        public: true,
+        methods: ["GET"],
+        handler: async (ctx: RouteContext) => {
+          const { sender, missing } = await loadSender(ctx);
+          if (missing.length) throw unavailable();
+          return { sender, text: [senderLine(sender), WITHDRAWAL] };
         },
       },
       // For the confirmation page. POST, so that the token stays out of URLs and request logs.

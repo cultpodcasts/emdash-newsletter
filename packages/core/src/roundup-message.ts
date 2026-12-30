@@ -1,6 +1,7 @@
 /** The newsletter email made from one post, as HTML with a plain-text version. */
 import { escapeHtml, type MessageBody, type UnsubscribeChoice } from "./messages.js";
 import type { RenderedContent } from "./portable-text.js";
+import { senderLine, type Sender } from "./sender.js";
 
 export interface RoundupContext {
   site: string;
@@ -9,7 +10,7 @@ export interface RoundupContext {
   /** The article on the website, or "". */
   articleUrl: string;
   privacyUrl: string;
-  postalAddress: string;
+  sender: Sender;
   /** How to stop it: in both versions of the email. */
   unsubscribe: UnsubscribeChoice[];
 }
@@ -30,14 +31,14 @@ const link = (url: string, label: string) => `<a href="${escapeHtml(url)}">${esc
 const paragraph = (html: string) => `<p>${html}</p>`;
 
 export function roundupMessage(context: RoundupContext, content: Pick<RenderedContent, "html" | "text">): MessageBody {
-  const { site, newsletter, title, articleUrl, privacyUrl, postalAddress, unsubscribe } = context;
+  const { site, newsletter, title, articleUrl, privacyUrl, sender, unsubscribe } = context;
   const why = `You are receiving this because you subscribed to ${newsletter} from ${site}.`;
 
   const foot = [
     paragraph(escapeHtml(why)),
     ...unsubscribe.map(({ label, url }) => paragraph(link(url, `Unsubscribe from ${label}`))),
     ...(privacyUrl ? [paragraph(link(privacyUrl, "Privacy notice"))] : []),
-    ...(postalAddress ? [paragraph(escapeHtml(`${site}, ${postalAddress}`))] : []),
+    paragraph(escapeHtml(senderLine(sender))),
   ];
   const html =
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
@@ -56,7 +57,7 @@ export function roundupMessage(context: RoundupContext, content: Pick<RenderedCo
     why,
     ...unsubscribe.map(({ label, url }) => `Unsubscribe from ${label}: ${url}`),
     ...(privacyUrl ? [`Privacy notice: ${privacyUrl}`] : []),
-    ...(postalAddress ? [`${site}, ${postalAddress}`] : []),
+    senderLine(sender),
   ].join("\n\n");
 
   return { subject: title, text, html };
