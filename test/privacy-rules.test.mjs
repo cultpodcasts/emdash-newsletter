@@ -1,0 +1,507 @@
+// The written privacy and email rules, each as a test named after it, against a running site in the
+// fake email world (email-world.mjs). docs/compliance-matrix.md says which regulation asks for what,
+// and what no test here can check. A rule's number in that document starts the test's name.
+//
+// A rule that the code does not yet meet is a `knownFailure`, with its ticket: its set-up must work,
+// and the rule itself must fail. When it starts to pass, the test fails, to have the marker removed.
+import assert from "node:assert/strict";
+import { readFile, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { libsqlSubscriberStore } from "@cultpodcasts/emdash-newsletter-sql";
+import { createClient } from "@libsql/client";
+import { openVaults } from "../packages/core/dist/vault.js";
+import {
+  ADMIN_EMAIL,
+  DAY,
+  linkIn,
+  PLUGIN_ID,
+  POSTAL_ADDRESS,
+  SITE,
+  startSite,
+  TEST_ADDRESS,
+} from "./email-world.mjs";
+
+const READER = "reader@example.org";
+const OTHER = "other@example.org";
+/** The tickets of the rules not yet met. */
+const RETENTION = 316;
+const SEPARATE = 317;
+const NOTICE = 318;
+
+function knownFailure(ticket, name, arrange) {
+  test(`${name} [expected to fail: cultpodcasts/freedomtimes#${ticket}]`, async () => {
+    const rule = await arrange();
+    await assert.rejects(
+      async () => rule(),
+      { name: "AssertionError" },
+      `this rule is now met: make it a plain test and close cultpodcasts/freedomtimes#${ticket}`,
+    );
+  });
+}
+
+const addressId = async (email) => (await openVaults())[0].idFor(email);
+const deliveriesFor = async (s, email) => {
+  const id = await addressId(email);
+  return (await s.documents("deliveries")).filter((d) => d.id.endsWith(`/${id}`)).map((d) => d.data);
+};
+const recordFor = async (s, email) => {
+  const id = await addressId(email);
+  return (await s.documents("subscribers")).find((d) => d.id === id)?.data;
+};
+const policyText = ({ sections }) =>
+  sections.flatMap((section) => [section.heading, ...section.blocks.flatMap((b) => b.text ?? b.items)]).join("\n");
+const privacyPolicy = async (s) => {
+  const response = await s.request("privacy-policy", { method: "GET" });
+  assert.equal(response.status, 200);
+  return (await response.json()).data;
+};
+
+// Consent ---------------------------------------------------------------------------------------
+
+test("C1 no newsletter is sent to an address before it has confirmed", async () => {
+  const s = await startSite();
+  await s.signupForm(READER);
+  assert.equal(s.emails(READER).length, 1);
+  assert.deepEqual(await s.sendRoundup(), []);
+  assert.equal(s.emails(READER).length, 1, "only the request to confirm");
+});
+
+test("C2 opening a link from an email changes nothing: confirming and unsubscribing take a button press", async () => {
+  const s = await startSite();
+  await s.signupForm(READER);
+  const confirm = linkIn(s.lastTo(READER), "token");
+  await s.open(confirm);
+  await s.open(confirm);
+  assert.equal((await recordFor(s, READER)).status, "pending");
+
+  await s.press(confirm, "Confirm");
+  const [roundup] = await s.sendRoundup();
+  await s.open(linkIn(roundup, "unsubscribe", "all newsletters"));
+  // A scanner opening the one-click address itself, with a GET.
+  const oneClick = new URL(roundup.headers["List-Unsubscribe"].slice(1, -1));
+  const opened = await s.request(`unsubscribe${oneClick.search}`, { method: "GET" });
+  assert.equal(opened.status, 303);
+  assert.equal((await recordFor(s, READER)).status, "active");
+});
+
+test("C3 consent is never assumed: nothing is pre-ticked, and a signup naming no newsletter is refused", async () => {
+  const s = await startSite();
+  assert.equal(await s.signupForm(READER, []), "/newsletter?result=invalid-signup");
+  assert.equal(s.emails().length, 0);
+  assert.deepEqual(await s.documents("subscribers"), []);
+
+  await s.signupForm(READER);
+  const page = await s.open(linkIn(s.lastTo(READER), "token"));
+  assert.doesNotMatch(page.html, /checked/i);
+  // The plugin has no signup form of its own; the one it tells sites to use.
+  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+  const form = readme.match(/<form method="post"[\s\S]*?<\/form>/)[0];
+  assert.match(form, /type="checkbox"[^>]*required/);
+  assert.doesNotMatch(form, /checked/i);
+});
+
+test("C4 proof of consent is kept: when, which wording, which privacy text, and by which route", async () => {
+  const s = await startSite();
+  await s.signupForm(READER);
+  assert.match(s.lastTo(READER).text, /I want to receive the newsletters named in this email/);
+  const requestedAt = new Date(s.clock.now).toISOString();
+  s.clock.now += 60_000;
+  await s.press(linkIn(s.lastTo(READER), "token"), "Confirm");
+  const { version } = await privacyPolicy(s);
+  assert.deepEqual((await recordFor(s, READER)).subscriptions.weekly, {
+    requestedAt,
+    textVersion: "1",
+    source: "form",
+    confirmedAt: new Date(s.clock.now).toISOString(),
+    policyVersion: version,
+  });
+});
+
+test("C5 (#296) someone who unsubscribed may rejoin, and only by confirming again", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  const [roundup] = await s.sendRoundup();
+  await s.oneClick(roundup);
+  s.clock.now += DAY;
+  await s.signupForm(READER);
+  assert.equal((await recordFor(s, READER)).status, "unsubscribed");
+  assert.deepEqual(await s.sendRoundup({ title: "Not yet" }), []);
+  await s.press(linkIn(s.lastTo(READER), "token"), "Confirm");
+  assert.equal((await s.sendRoundup({ title: "Again" })).length, 1);
+});
+
+// Withdrawal ------------------------------------------------------------------------------------
+
+test("W1 every newsletter can be unsubscribed from, by link or in one click, without signing in", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  const [roundup] = await s.sendRoundup();
+  for (const part of [roundup.text, roundup.html]) {
+    assert.match(part, /\?unsubscribe=u1\.[0-9a-f]+\.weekly\./);
+    assert.match(part, /\?unsubscribe=u1\.[0-9a-f]+\._all\./);
+  }
+  assert.match(roundup.headers["List-Unsubscribe"], /^<https:\/\/news\.example\.com\/.+>$/);
+  assert.equal(await s.oneClick(roundup), 200);
+  assert.deepEqual(await s.sendRoundup({ title: "Next" }), [], "honoured at once");
+});
+
+test("W2 an unsubscribe link still works years later", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  const [roundup] = await s.sendRoundup();
+  s.clock.now += 3 * 365 * DAY;
+  assert.equal(
+    await s.press(linkIn(roundup, "unsubscribe", "all newsletters"), "all newsletters"),
+    "/newsletter?result=unsubscribed-all",
+  );
+});
+
+test("W3 (#293) an admin may lift any bounce or complaint, but never a person's own unsubscribe", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  await s.subscribe(OTHER);
+  const roundups = await s.sendRoundup();
+  await s.oneClick(roundups.find((m) => m.to === OTHER));
+  await s.report("ses", "complaint", READER);
+  await s.report("ses", "bounce", OTHER);
+
+  assert.equal((await s.admin("/suppressions", "lift", { address: READER })).toast.type, "success");
+  assert.equal((await s.admin("/suppressions", "lift", { address: OTHER })).toast.type, "success");
+  assert.equal((await s.admin("/suppressions", "lift", { address: OTHER })).toast.type, "error");
+  assert.deepEqual((await s.exportData(OTHER)).notEmailed, { unsubscribed: true, reported: null });
+  assert.deepEqual((await s.exportData(READER)).notEmailed, { unsubscribed: false, reported: null });
+});
+
+// Data minimisation and security ----------------------------------------------------------------
+
+test("M1 only the address, chosen newsletters and proof of consent are kept: no names or IP addresses", async () => {
+  const s = await startSite();
+  await s.request("signup-form", {
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: SITE,
+      "x-forwarded-for": "203.0.113.77",
+      "cf-connecting-ip": "203.0.113.77",
+      "user-agent": "ExampleBrowser/1.0",
+    },
+    body: new URLSearchParams([["email", READER], ["newsletter", "weekly"], ["name", "Ada Example"], ["phone", "0100"]]).toString(),
+  });
+  await s.press(linkIn(s.lastTo(READER), "token"), "Confirm");
+  const dump = await s.dump();
+  for (const extra of ["Ada Example", "203.0.113.77", "ExampleBrowser"]) assert.ok(!dump.includes(extra), extra);
+  assert.deepEqual(
+    Object.keys(await recordFor(s, READER)).sort(),
+    [
+      "asked", "createdAt", "email", "emailTimes", "keyId", "pending", "pendingSince", "sendFailed", "status",
+      "subscriptions", "token", "tokenExpiresAt", "tokenHash", "updatedAt", "usedTokenExpiresAt", "usedTokenHash",
+    ],
+  );
+});
+
+test("M2 newsletters and signup emails carry no open or click tracking", async () => {
+  for (const provider of ["ses", "postmark"]) {
+    const s = await startSite({ provider });
+    await s.subscribe(READER);
+    await s.sendRoundup();
+    for (const message of s.emails()) {
+      assert.deepEqual(
+        message.tracking,
+        provider === "ses"
+          ? { ClickTrackingEnabled: "DISABLED", OpenTrackingEnabled: "DISABLED" }
+          : { TrackOpens: false, TrackLinks: "None" },
+      );
+      assert.doesNotMatch(message.html, /<img|<script/i);
+    }
+  }
+});
+
+test("S1 subscriber addresses are encrypted at rest: no table of the site's database holds one", async () => {
+  const s = await startSite();
+  const absent = async (when) => {
+    const dump = await s.dump();
+    for (const address of [READER, OTHER]) assert.ok(!dump.toLowerCase().includes(address), `${when}: ${address}`);
+  };
+  await s.signupForm(READER);
+  await absent("waiting");
+  await s.press(linkIn(s.lastTo(READER), "token"), "Confirm");
+  await s.subscribe(OTHER);
+  const roundups = await s.sendRoundup();
+  await absent("sent");
+  await s.signupForm(READER);
+  await s.oneClick(roundups.find((m) => m.to === READER));
+  s.clock.now += DAY;
+  await s.signupForm(READER);
+  await s.report("postmark", "bounce", OTHER);
+  await s.admin("/subscribers", "download", { address: READER });
+  await absent("after unsubscribing, rejoining, a bounce and an export");
+});
+
+test("S2 logs hold no address and no link token", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  const token = linkIn(s.lastTo(READER), "token").split("token=")[1];
+  const [roundup] = await s.sendRoundup();
+  const unsubscribe = linkIn(roundup, "unsubscribe", "all newsletters").split("unsubscribe=")[1];
+  await s.report("resend", "bounce", READER, { forged: true });
+  await s.report("resend", "bounce", READER);
+  await s.admin("/suppressions", "lift", { address: READER });
+  await s.admin("/subscribers", "erase", { address: READER });
+  const logs = s.logs();
+  assert.match(logs, /newsletter address suppressed/, "the logs were captured");
+  for (const secret of [READER, token, unsubscribe]) assert.ok(!logs.includes(secret), secret);
+});
+
+test("S3 only a signed-in admin reaches the list: anyone else is refused", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  for (const path of ["admin", "mcp-prepare", "mcp-preview", "mcp-test-send"]) {
+    const response = await s.request(path, {
+      headers: { "content-type": "application/json", "x-emdash-request": "1" },
+      body: JSON.stringify({ page: "/subscribers", type: "page_load" }),
+    });
+    assert.equal(response.status, 401, path);
+    assert.ok(!(await response.text()).includes(READER));
+  }
+});
+
+test("S4 (#299) an admin-scoped API token gets counts only, and can neither read nor change anyone", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  const token = await s.token(["admin"]);
+  const before = JSON.stringify(await s.documents("subscribers"));
+  for (const page of ["/subscribers", "/suppressions"]) {
+    for (const action_id of ["page", "view", "download", "erase", "remove", "lift", "lookup"]) {
+      const response = await s.request("admin", {
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "x-emdash-request": "1" },
+        body: JSON.stringify({ page, type: "block_action", action_id, value: { address: READER }, values: { address: READER } }),
+      });
+      const text = await response.text();
+      assert.equal(response.status, 200, text);
+      assert.ok(!text.includes(READER), `${page} ${action_id}`);
+    }
+  }
+  assert.equal(JSON.stringify(await s.documents("subscribers")), before);
+});
+
+test("S5 (#299, #43) the MCP tools give counts, never an address, and test only to the test address", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  const { post } = await s.approveRoundup();
+  await s.enableMcpTools();
+  const token = await s.token([`mcp:tools:${PLUGIN_ID}`]);
+  const listed = await s.mcp(token, "tools/list");
+  assert.deepEqual(
+    [...new Set(listed.text.match(new RegExp(`${PLUGIN_ID}__[a-z_]+`, "g")))].sort(),
+    ["roundup_prepare", "roundup_preview", "roundup_test_send"].map((tool) => `${PLUGIN_ID}__${tool}`),
+  );
+  const before = s.emails().length;
+  for (const [tool, args] of [
+    ["roundup_prepare", {}],
+    ["roundup_preview", { post, newsletter: "weekly" }],
+    ["roundup_test_send", { post, newsletter: "weekly" }],
+  ]) {
+    const { status, text } = await s.mcp(token, "tools/call", { name: `${PLUGIN_ID}__${tool}`, arguments: args });
+    assert.equal(status, 200, text);
+    assert.doesNotMatch(text, /isError\\?":\s*true/);
+    for (const address of [READER, TEST_ADDRESS, ADMIN_EMAIL]) assert.ok(!text.includes(address), `${tool}: ${address}`);
+  }
+  assert.deepEqual(s.emails().slice(before).map(({ to }) => to), [TEST_ADDRESS]);
+});
+
+test("S6 (#295) reports are taken from an anonymous caller only when the service's own proof holds", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  for (const provider of ["ses", "postmark", "resend"]) {
+    assert.equal(await s.report(provider, "bounce", READER, { forged: true }), 403, provider);
+  }
+  assert.equal((await recordFor(s, READER)).status, "active");
+  assert.equal(await s.report("ses", "bounce", READER), 200);
+});
+
+// Deletion and retention ------------------------------------------------------------------------
+
+test("R1 a signup never confirmed is deleted within 7 days", async () => {
+  const s = await startSite();
+  await s.signupForm(READER);
+  s.clock.now += 7 * DAY;
+  await s.purge();
+  assert.deepEqual(await s.documents("subscribers"), []);
+});
+
+test("R2 the hash of a used confirmation link is removed once the link has expired", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  assert.ok((await recordFor(s, READER)).usedTokenHash);
+  s.clock.now += 2 * DAY;
+  await s.purge();
+  assert.equal((await recordFor(s, READER)).usedTokenHash, null);
+});
+
+test("R3 (#303) unsubscribing deletes that person's records of finished round-ups, however it is done", async () => {
+  const ways = {
+    link: (s, roundup) => s.oneClick(roundup),
+    "the email service": (s) => s.report("postmark", "unsubscribe", READER),
+    "an admin": (s) => s.admin("/subscribers", "remove", { address: READER }),
+  };
+  for (const [way, unsubscribe] of Object.entries(ways)) {
+    const s = await startSite();
+    await s.subscribe(READER);
+    await s.subscribe(OTHER);
+    const roundups = await s.sendRoundup();
+    assert.equal((await deliveriesFor(s, READER)).length, 1);
+    await unsubscribe(s, roundups.find((m) => m.to === READER));
+    assert.deepEqual(await deliveriesFor(s, READER), [], way);
+    assert.equal((await deliveriesFor(s, OTHER)).length, 1, "nobody else's");
+  }
+});
+
+test("R4 (#297, #301) after unsubscribing from everything or erasure only the keyed hash is kept: no address, consent or send times", async () => {
+  for (const leave of [
+    (s, roundup) => s.oneClick(roundup),
+    (s) => s.admin("/subscribers", "erase", { address: READER }),
+  ]) {
+    const s = await startSite();
+    await s.subscribe(READER);
+    const [roundup] = await s.sendRoundup();
+    await leave(s, roundup);
+    const record = await recordFor(s, READER);
+    assert.deepEqual(record, { status: "unsubscribed", keyId: record.keyId });
+    assert.deepEqual(await deliveriesFor(s, READER), []);
+    assert.deepEqual(await s.documents("cleanups"), []);
+  }
+});
+
+test("R5 (#301) erasure keeps the note of a bounce or complaint with the keyed hash, so they stay unemailed", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  await s.report("ses", "complaint", READER);
+  await s.admin("/subscribers", "erase", { address: READER });
+  const record = await recordFor(s, READER);
+  assert.deepEqual(record, { status: "unsubscribed", keyId: record.keyId, reason: "complaint" });
+  assert.equal(await s.signupForm(READER), "/newsletter?result=check-email");
+  assert.equal(s.emails(READER).length, 1, "nothing more is sent to them");
+});
+
+test("R6 (#303, #301) for a round-up still going, only which one and how it ended is kept, and it is not sent twice", async () => {
+  const s = await startSite({ options: { sendBatchSize: 1 } });
+  await s.subscribe(READER);
+  await s.subscribe(OTHER);
+  const { id } = await s.approveRoundup();
+  await s.sendBatch();
+  const [first] = s.emails().filter((m) => m.subject === "This week");
+  await s.oneClick(first);
+  assert.deepEqual(await deliveriesFor(s, first.to), [{ campaign: id, state: "sent", cut: true }]);
+  s.clock.now += DAY;
+  await s.subscribe(first.to);
+  for (let i = 0; i < 5 && (await s.sendStatus(id)) === "sending"; i++) await s.sendBatch();
+  assert.equal(await s.sendStatus(id), "sent");
+  assert.equal(s.emails(first.to).filter((m) => m.subject === "This week").length, 1);
+  assert.deepEqual(await deliveriesFor(s, first.to), [], "deleted once the send has finished");
+});
+
+knownFailure(RETENTION, "R7 (#301) delivery records are deleted 30 days after a send finishes", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  await s.sendRoundup();
+  assert.equal((await deliveriesFor(s, READER)).length, 1);
+  s.clock.now += 31 * DAY;
+  // Both of the plugin's tasks, more than once, as they would have run many times by then.
+  for (let i = 0; i < 3; i++) {
+    await s.purge();
+    await s.sendBatch();
+  }
+  return async () => assert.deepEqual(await deliveriesFor(s, READER), []);
+});
+
+knownFailure(SEPARATE, "R8 (#301, #243) with a separate subscriber database, the site's database holds nothing about a subscriber", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "newsletter-list-"));
+  const client = createClient({ url: `file:${join(directory, "list.db").replaceAll("\\", "/")}` });
+  after(async () => {
+    client.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
+  });
+  const s = await startSite({ store: libsqlSubscriberStore(client) });
+  await s.subscribe(READER);
+  assert.equal((await s.sendRoundup()).length, 1);
+  assert.deepEqual(await s.documents("subscribers"), [], "the list itself is in the other database");
+  const id = await addressId(READER);
+  return async () => assert.ok(!(await s.dump()).includes(id), "the site's database names the subscriber");
+});
+
+// Rights ----------------------------------------------------------------------------------------
+
+test("A1 one person's data can be exported: consent, what was sent and whether they are emailed, and no secrets", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  await s.sendRoundup();
+  const data = await s.exportData(READER);
+  assert.deepEqual(Object.keys(data).sort(), ["address", "deletionsWaiting", "exportedAt", "list", "notEmailed", "roundups"]);
+  assert.ok(data.list[0].subscriptions.weekly.confirmedAt);
+  assert.equal(data.roundups.length, 1);
+  // Not the link's token or its hashes, which would work as the link.
+  assert.doesNotMatch(JSON.stringify(data), /"(token|tokenHash|usedTokenHash|email)":/);
+});
+
+// What people are told --------------------------------------------------------------------------
+
+test("N1 (CAN-SPAM) each newsletter says who sent it and from where, why, and has the post's title as subject", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  const [roundup] = await s.sendRoundup({ title: "The real title" });
+  assert.match(roundup.from, /"Example News" <news@example\.com>/);
+  assert.equal(roundup.subject, "The real title");
+  for (const part of [roundup.text, roundup.html]) {
+    assert.ok(part.includes(POSTAL_ADDRESS));
+    assert.ok(part.includes("Example News"));
+    assert.match(part, /You are receiving this because you subscribed/);
+  }
+});
+
+test("N2 (CAN-SPAM) a newsletter cannot be approved without a postal address", async () => {
+  const s = await startSite({ settings: { postalAddress: undefined } });
+  await s.subscribe(READER);
+  await assert.rejects(s.approveRoundup(), /approval is not offered/);
+  assert.equal(s.emails(READER).length, 1);
+});
+
+test("N3 every email to a subscriber links the privacy notice", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  await s.signupForm(READER, ["extra"]);
+  s.clock.now += DAY;
+  await s.signupForm(READER);
+  await s.sendRoundup();
+  assert.equal(s.emails(READER).length, 4, "two requests to confirm, one already subscribed, one newsletter");
+  for (const message of s.emails(READER)) {
+    for (const part of [message.text, message.html]) assert.ok(part.includes(`${SITE}/privacy`), message.subject);
+  }
+});
+
+test("N4 (#43, #301) the public privacy text names the email service and says what is kept, how long, and what erasure leaves", async () => {
+  const s = await startSite({ options: { privacy: { contact: "privacy@example.org", backupRetention: "at most 30 days" } } });
+  const text = policyText(await privacyPolicy(s));
+  for (const fact of [
+    /sent through Amazon SES/,
+    /eu-west-1 region/,
+    /stored encrypted/,
+    /do not track/,
+    /deleted within 7 days/,
+    /keep the code calculated from your address/,
+    /Backups are kept for at most 30 days/,
+    /ask us to erase it\. To ask, contact privacy@example\.org/,
+  ]) {
+    assert.match(text, fact);
+  }
+});
+
+knownFailure(NOTICE, "N5 (#301) the privacy text says delivery records go after 30 days, and how a requester is checked", async () => {
+  const s = await startSite({ options: { privacy: { contact: "privacy@example.org" } } });
+  const text = policyText(await privacyPolicy(s));
+  assert.match(text, /To ask, contact privacy@example\.org/);
+  return () => {
+    assert.match(text, /30 days after/i);
+    assert.match(text, /(subscribed (email )?address|address you (subscribed|signed up) with)/i);
+  };
+});
