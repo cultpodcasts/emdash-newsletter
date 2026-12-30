@@ -129,7 +129,8 @@ async function exchange({ url, body }) {
   return Response.json(reply);
 }
 
-// A documentation address: it is only ever handed back to the transport below.
+// Any public address will do, so that EmDash's outbound checks pass: nothing is connected to it, as
+// the transport below answers every request itself.
 setDefaultDnsResolver(async () => ["93.184.216.34"]);
 setDefaultHostTransport({
   async fetch(input) {
@@ -241,12 +242,23 @@ for (const level of ["debug", "info", "log", "warn", "error"]) {
   console[level] = (...args) => logged.push(format(...args));
 }
 
-const directory = await mkdtemp(join(tmpdir(), "newsletter-e2e-"));
-const databases = [];
+// Everything that holds a file open is closed before the folders are removed: Windows will not remove
+// an open file. A folder that cannot be removed fails the run.
+const closers = [];
+const directories = [];
+export const closeAfter = (close) => closers.push(close);
+export async function temporaryDirectory(prefix) {
+  const made = await mkdtemp(join(tmpdir(), prefix));
+  directories.push(made);
+  return made;
+}
 after(async () => {
-  for (const db of databases) await db.destroy();
-  await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
+  for (const close of closers) await close();
+  for (const made of directories) await rm(made, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
+
+const directory = await temporaryDirectory("newsletter-e2e-");
+let sites = 0;
 
 const PROVIDER_SETTINGS = {
   ses: { ses_region: "eu-west-1", ses_accessKeyId: "AKIAEXAMPLE", ses_secretAccessKey: "made-up", ses_topicArn: TOPIC },
@@ -280,9 +292,9 @@ export async function startSite({ provider = "ses", options = {}, settings = {},
   inbox = [];
   logged = [];
   const clock = { now: START };
-  const url = `file:${join(directory, `site-${databases.length}.db`).replaceAll("\\", "/")}`;
+  const url = `file:${join(directory, `site-${++sites}.db`).replaceAll("\\", "/")}`;
   const db = new Kysely({ dialect: createDialect({ url }) });
-  databases.push(db);
+  closeAfter(() => db.destroy());
   await runMigrations(db);
   const registry = new SchemaRegistry(db);
   await registry.createCollection({ slug: "posts", label: "Posts", urlPattern: "/posts/{slug}" });
@@ -310,13 +322,18 @@ export async function startSite({ provider = "ses", options = {}, settings = {},
   );
   const emdash = await EmDashRuntime.create({
     // EmDash keeps one database for each entrypoint name in a process, so each site is given its own.
-    config: { database: { entrypoint: `emdash/db/sqlite#${databases.length}`, config: { url }, type: "sqlite" } },
+    config: { database: { entrypoint: `emdash/db/sqlite#${sites}`, config: { url }, type: "sqlite" } },
     plugins: [plugin],
     createDialect,
     createStorage: null,
     sandboxEnabled: false,
     sandboxedPluginEntries: [],
     createSandboxRunner: null,
+  });
+  // The runtime has its own connection to the same file.
+  closeAfter(async () => {
+    await emdash.shutdown();
+    await emdash.db.destroy();
   });
   const access = createSettingsAccess(siteOptions, PLUGIN_ID, plugin.admin.settingsSchema);
   const chosen = {
@@ -332,7 +349,11 @@ export async function startSite({ provider = "ses", options = {}, settings = {},
 
   const user = { id: "admin-1", email: ADMIN_EMAIL, name: "Admin", role: 50 };
   const now = new Date().toISOString();
-  await db.insertInto("users").values({ ...user, email_verified: 1, created_at: now, updated_at: now }).execute();
+  // Signed in, but not an admin.
+  const editor = { id: "editor-1", email: "editor@example.com", name: "Editor", role: 40 };
+  for (const person of [user, editor]) {
+    await db.insertInto("users").values({ ...person, email_verified: 1, created_at: now, updated_at: now }).execute();
+  }
 
   /** An API token of the admin's, as made in the admin. */
   async function token(scopes) {
@@ -347,9 +368,10 @@ export async function startSite({ provider = "ses", options = {}, settings = {},
 
   /** A request as it arrives at the site, through EmDash's auth middleware to the given route. */
   async function arrive(route, path, { method = "POST", headers = {}, body, signedIn = false, params = {} }) {
+    const id = signedIn === "editor" ? editor.id : user.id;
     const request = new Request(new URL(path, SITE), { method, headers, ...(body === undefined ? {} : { body }) });
     const locals = { emdash };
-    const session = { get: async () => (signedIn ? { id: user.id } : undefined), set() {}, destroy() {} };
+    const session = { get: async () => (signedIn ? { id } : undefined), set() {}, destroy() {} };
     const context = { url: new URL(request.url), request, locals, session, cookies: { get: () => undefined } };
     return onRequest(context, () => route[method]({ params, request, locals, url: context.url }));
   }

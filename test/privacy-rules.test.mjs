@@ -5,21 +5,22 @@
 // A rule that the code does not yet meet is a `knownFailure`, with its ticket: its set-up must work,
 // and the rule itself must fail. When it starts to pass, the test fails, to have the marker removed.
 import assert from "node:assert/strict";
-import { readFile, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { libsqlSubscriberStore } from "@cultpodcasts/emdash-newsletter-sql";
 import { createClient } from "@libsql/client";
 import { openVaults } from "../packages/core/dist/vault.js";
 import {
   ADMIN_EMAIL,
+  closeAfter,
   DAY,
   linkIn,
   PLUGIN_ID,
   POSTAL_ADDRESS,
   SITE,
   startSite,
+  temporaryDirectory,
   TEST_ADDRESS,
 } from "./email-world.mjs";
 
@@ -134,7 +135,7 @@ test("C5 (#296) someone who unsubscribed may rejoin, and only by confirming agai
 
 // Withdrawal ------------------------------------------------------------------------------------
 
-test("W1 every newsletter can be unsubscribed from, by link or in one click, without signing in", async () => {
+test("W1 newsletters and the already-subscribed email can be unsubscribed from, by link or in one click, without signing in", async () => {
   const s = await startSite();
   await s.subscribe(READER);
   const [roundup] = await s.sendRoundup();
@@ -145,6 +146,19 @@ test("W1 every newsletter can be unsubscribed from, by link or in one click, wit
   assert.match(roundup.headers["List-Unsubscribe"], /^<https:\/\/news\.example\.com\/.+>$/);
   assert.equal(await s.oneClick(roundup), 200);
   assert.deepEqual(await s.sendRoundup({ title: "Next" }), [], "honoured at once");
+
+  // Signing up again once confirmed: the email saying so offers the same ways out.
+  await s.subscribe(OTHER);
+  s.clock.now += DAY;
+  await s.signupForm(OTHER);
+  const already = s.lastTo(OTHER);
+  assert.doesNotMatch(already.text, /\?token=/, "not a request to confirm");
+  for (const part of [already.text, already.html]) {
+    assert.match(part, /\?unsubscribe=u1\.[0-9a-f]+\.weekly\./);
+    assert.match(part, /\?unsubscribe=u1\.[0-9a-f]+\._all\./);
+  }
+  assert.equal(await s.oneClick(already), 200);
+  assert.deepEqual(await s.sendRoundup({ title: "Later" }), []);
 });
 
 test("W2 an unsubscribe link still works years later", async () => {
@@ -253,16 +267,19 @@ test("S2 logs hold no address and no link token", async () => {
   for (const secret of [READER, token, unsubscribe]) assert.ok(!logs.includes(secret), secret);
 });
 
-test("S3 only a signed-in admin reaches the list: anyone else is refused", async () => {
+test("S3 only a signed-in admin reaches the list: anyone else, signed in or not, is refused", async () => {
   const s = await startSite();
   await s.subscribe(READER);
-  for (const path of ["admin", "mcp-prepare", "mcp-preview", "mcp-test-send"]) {
-    const response = await s.request(path, {
-      headers: { "content-type": "application/json", "x-emdash-request": "1" },
-      body: JSON.stringify({ page: "/subscribers", type: "page_load" }),
-    });
-    assert.equal(response.status, 401, path);
-    assert.ok(!(await response.text()).includes(READER));
+  for (const [who, signedIn, status] of [["anonymous", false, 401], ["an editor", "editor", 403]]) {
+    for (const path of ["admin", "mcp-prepare", "mcp-preview", "mcp-test-send"]) {
+      const response = await s.request(path, {
+        signedIn,
+        headers: { "content-type": "application/json", "x-emdash-request": "1" },
+        body: JSON.stringify({ page: "/subscribers", type: "block_action", action_id: "download", value: { address: READER } }),
+      });
+      assert.equal(response.status, status, `${who}: ${path}`);
+      assert.ok(!(await response.text()).includes(READER), `${who}: ${path}`);
+    }
   }
 });
 
@@ -416,12 +433,9 @@ knownFailure(RETENTION, "R7 (#301) delivery records are deleted 30 days after a 
 });
 
 knownFailure(SEPARATE, "R8 (#301, #243) with a separate subscriber database, the site's database holds nothing about a subscriber", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "newsletter-list-"));
+  const directory = await temporaryDirectory("newsletter-list-");
   const client = createClient({ url: `file:${join(directory, "list.db").replaceAll("\\", "/")}` });
-  after(async () => {
-    client.close();
-    await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
-  });
+  closeAfter(() => client.close());
   const s = await startSite({ store: libsqlSubscriberStore(client) });
   await s.subscribe(READER);
   assert.equal((await s.sendRoundup()).length, 1);

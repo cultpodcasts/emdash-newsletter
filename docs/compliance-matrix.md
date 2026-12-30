@@ -8,6 +8,7 @@ Which written privacy and email rules the tests check, and what they cannot chec
 
 - [#43](https://github.com/cultpodcasts/freedomtimes/issues/43): UK and EU GDPR, ePrivacy and PECR, CAN-SPAM, CCPA and CPRA "where their thresholds apply", CASL (Canada), the Spam Act (Australia) and LGPD (Brazil), built "to the strictest rule for everyone".
 - The [Freedom Times privacy policy](https://freedomtimes.news/privacy-policy), as read on 30 December 2026: it names only GDPR (EU and UK residents). It also makes promises of its own, listed below as "Site policy".
+- Switzerland, the FADP and the Unfair Competition Act (UCA art. 3(1)(o)): added on Jon's answer of 30 December 2026 ([#318](https://github.com/cultpodcasts/freedomtimes/issues/318), [#321](https://github.com/cultpodcasts/freedomtimes/issues/321)). See the end of this page.
 
 ## Tests
 
@@ -20,7 +21,7 @@ A rule marked **not met** is a test that is expected to fail, with its ticket.
 | GDPR art. 6, 7; PECR reg. 22; CASL; Spam Act; LGPD art. 7, 8 | Consent before any marketing email | C1, C5, e2e | Met |
 | GDPR art. 4(11), 7; PECR | Consent is an unticked, positive act | C2, C3 | Met for the plugin's page and documented form. A site's own form is not tested |
 | GDPR art. 7(1); CASL | Consent can be proved | C4, A1 | Met while subscribed. The proof is deleted on unsubscribing (#43) |
-| GDPR art. 7(3); PECR; CAN-SPAM; CASL; Spam Act | Withdrawal in every message, as easy as consent, honoured promptly, without sign-in | W1, W2, e2e | Met |
+| GDPR art. 7(3); PECR; CAN-SPAM; CASL; Spam Act | Withdrawal in every newsletter and already-subscribed email, as easy as consent, honoured promptly, without sign-in | W1, W2, e2e | Met |
 | RFC 8058 (mail providers' rule for bulk senders) | One-click unsubscribe | W1, e2e | Headers and request met. Whether DKIM covers them is not testable here |
 | CAN-SPAM; CASL; Spam Act | Honest sender and subject, postal address in each newsletter | N1, N2 | Met |
 | GDPR art. 13; PECR; LGPD art. 9 | People are told what is kept, why and for how long | N3, N4 | Met for the facts tested |
@@ -28,7 +29,7 @@ A rule marked **not met** is a test that is expected to fail, with its ticket.
 | GDPR art. 15, 20; CCPA; LGPD art. 18 | A copy of one person's data | A1, e2e | Met: an admin copies JSON from the page |
 | GDPR art. 17; CCPA; LGPD art. 18 | Erasure | R4, R5, e2e | Met, keeping what #301 allows |
 | GDPR art. 17(3), 21; CAN-SPAM; CASL | Someone who has objected stays unemailed | R4, R5, W3, e2e | Met |
-| GDPR art. 5(1)(c) | Only what is needed: no names, IP addresses or tracking | M1, M2 | Met in the plugin's storage. Server logs are outside it |
+| GDPR art. 5(1)(c) | Only what is needed: no names, IP addresses or tracking | M1, M2 | Met in the plugin's storage. Tracking is checked for Amazon SES and Postmark only; for Resend it is a domain setting (below). Server logs are outside it |
 | GDPR art. 5(1)(e) | Unconfirmed signups and used links are not kept | R1, R2 | Met where the scheduled task runs |
 | Decisions #303, #301 | Unsubscribing deletes delivery records; unfinished sends keep a short note | R3, R6 | Met |
 | Decision #301 | Delivery records deleted 30 days after a send finishes | R7 | **Not met**, [#316](https://github.com/cultpodcasts/freedomtimes/issues/316) |
@@ -49,15 +50,19 @@ A rule marked **not met** is a test that is expected to fail, with its ticket.
 - That a request for access or erasure really is from that person, and that it is answered in time.
 - Breach detection and notification (GDPR art. 33, 34), records of processing, and any registration with a regulator.
 - The real services: delivery, DKIM, their suppression lists, and how their reports actually arrive.
+- That Resend does not track opens or clicks. The transport [cannot turn tracking off](../packages/resend/README.md): it is a setting on the Resend domain, and M2 does not cover Resend. Click tracking there would also rewrite confirmation links.
 - That the scheduled tasks run on the live site, and that the site's signup form and privacy page are right.
 - Legal review of the wording.
 
-## Unclear: for Jon
+## Unclear: for Jon, with his answers of 30 December 2026
 
-These have not been decided, and no test assumes an answer.
+No test assumes more than the table above says.
 
-1. **Site policy, 30 days.** It says personal information is removed "within 30 days of any request". The plugin keeps a keyed hash of an unsubscribed or erased address with no time limit (decided on #301), and a short note for a send that never finishes. Does the site's wording need to say so?
-2. **Site policy, scope.** It says the services collect no personal information beyond what is volunteered to communicate, and does not mention a newsletter. The plugin's sections have to be placed in it (#245).
-3. **CCPA and CPRA thresholds.** #43 applies them "where their thresholds apply". Whether Freedom Times meets one is not established.
-4. **CASL and the confirmation email.** The request to confirm names the site but has no postal address or contact. CASL sets requirements for a request for consent: does this email count as one?
-5. **Other regions.** #43 also says "other regional privacy controls". No law beyond those above is listed (for example, Switzerland's FADP).
+1. **Site policy, 30 days.** It says personal information is removed "within 30 days of any request". The plugin keeps a keyed hash of an unsubscribed or erased address with no time limit (decided on #301). **Answer:** follow the ICO's guidance and link to it ([#318](https://github.com/cultpodcasts/freedomtimes/issues/318)). The privacy text is to say the address is kept as a minimal suppression record, and the site policy needs it as a stated exception to the 30 days ([#245](https://github.com/cultpodcasts/freedomtimes/issues/245)). The plugin's text does not link to the ICO yet.
+   - [ICO: suppression lists, keep the minimum, no automatic right to be removed](https://ico.org.uk/for-organisations/direct-marketing-and-privacy-and-electronic-communications/direct-marketing-guidance/respect-peoples-preferences)
+   - [ICO: privacy information gives the retention period or the criteria for it](https://ico.org.uk/for-organisations/uk-gdpr-guidance-and-resources/individual-rights/the-right-to-be-informed/what-privacy-information-should-we-provide/)
+   - The answer does not mention the short note kept for a send that never finishes.
+2. **Site policy, scope.** It does not mention a newsletter. **Answer:** the newsletter's text goes into the site policy ([#245](https://github.com/cultpodcasts/freedomtimes/issues/245)).
+3. **CCPA and CPRA thresholds.** **Answer:** they do not currently apply. Freedom Times earns well under the revenue threshold and does not sell or share personal information ([#318](https://github.com/cultpodcasts/freedomtimes/issues/318)). The newsletter is still built to their rights (#43). Recheck if revenue, advertising or tracking changes.
+4. **CASL and the confirmation email.** **Answer:** comply. The signup form and the confirmation email are both to carry the sender's name, postal address, a contact and a statement that consent can be withdrawn: [#321](https://github.com/cultpodcasts/freedomtimes/issues/321), **not built yet**, and no test covers it. The requirements have not been verified from the Canadian statute; that is for the legal review ([#223](https://github.com/cultpodcasts/freedomtimes/issues/223)).
+5. **Switzerland.** **Answer:** the [FADP](https://www.fedlex.admin.ch/eli/cc/2022/491/en) and [UCA art. 3(1)(o)](https://www.fedlex.admin.ch/eli/cc/1988/223_223_223/en) apply. FADP art. 19(4) asks for the countries personal data is sent to, and the safeguard, to be named: noted on [#318](https://github.com/cultpodcasts/freedomtimes/issues/318), and no test covers it. The UCA's prior consent, correct sender and free, simple refusal are noted on [#321](https://github.com/cultpodcasts/freedomtimes/issues/321).
