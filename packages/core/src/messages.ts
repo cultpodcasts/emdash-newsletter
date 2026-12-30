@@ -11,7 +11,8 @@ export interface MessageContext {
   newsletters: string[];
   /** Absolute URL of the site's privacy notice, or "". */
   privacyUrl: string;
-  sender: Sender;
+  /** Named at the foot, with the right to withdraw. Left out while CASL is off. */
+  sender?: Sender;
 }
 
 const HTML_ENTITIES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -23,7 +24,7 @@ type Part = string | { url: string; label: string; named?: boolean };
 
 // Nothing a visitor typed goes into these emails, so the form cannot be used to write to others.
 function body(subject: string, parts: Part[], { privacyUrl, sender }: MessageContext): MessageBody {
-  parts.push(senderLine(sender), WITHDRAWAL);
+  if (sender) parts.push(senderLine(sender), WITHDRAWAL);
   if (privacyUrl) parts.push("How we handle your address:", { url: privacyUrl, label: "Privacy notice" });
   const text = parts.map((part) => (typeof part === "string" ? part : part.named ? `${part.label}: ${part.url}` : part.url)).join("\n\n");
   const html = parts.map((part) =>

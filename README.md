@@ -173,10 +173,13 @@ In the admin, open **Plugins**, then the newsletter plugin's settings (`/_emdash
 |---------|--------|-|
 | Email transport | Only with more than one | With one transport it is used without being chosen, and the list shows blank. |
 | From address | Yes | Must be one your email service lets you send from. |
-| From name | No | The name you do business under. It is also the sender's name on the signup form and in emails; without it the site's name is used. |
+| From name | No | The name you do business under. It is also the sender's name on the signup form and in emails; without it the site's name is used. **Needed if the site has no name**: with CASL on, signup is refused, and newsletters would name no sender. |
+| Meet CASL (Canada's anti-spam law) | No, on by default | Switch it off and signup needs no postal address or contact, and the signup notice and signup emails leave out CASL's details. **With it off, your site does not meet CASL for Canadian recipients.** |
 | Test address | For test sends | The only place a test newsletter goes. |
-| Postal address | For signup and to send | A mailing address, shown on the signup form and in every email. |
-| Contact email or web address | For signup and to send | An email address or an `http(s)` address where people can reach you, shown beside the postal address. |
+| Postal address | To send; with CASL on, to sign up | A mailing address, printed in every newsletter and, with CASL on, on the signup form and signup emails. |
+| Contact email or web address | With CASL on | An email address or an `http(s)` address where people can reach you, shown beside the postal address. Not used with CASL off. |
+
+**Upgrading a site that already takes signups:** set the postal address and contact first (or switch CASL off), or signup is refused. A newsletter approved before the upgrade keeps its stored copy, so it is sent, or resumed, without a contact; a confirmation link sent before still confirms, from an email without these details.
 | Fields of each transport | As that transport requires | Fields of type `secret` are stored encrypted by EmDash. |
 
 ### 7. Add a signup form
@@ -202,9 +205,9 @@ const notice = await newsletterSignupNotice(Astro.locals, Astro.url);
 )}
 ```
 
-**Keep the notice beside the button.** It names you, gives your postal address and contact, and says that consent can be withdrawn, which Canada's anti-spam law (CASL) asks of a request for consent. The plugin cannot check that your form shows it. It is `null` until the sender, postal address and contact are set, and signup is refused until then, so show no form. Without Astro, `GET /_emdash/api/plugins/emdash-newsletter/signup-notice` answers `{ "success": true, "data": { "sender": { "name", "postalAddress", "contact" }, "text": [...] } }`, or `UNAVAILABLE` (503).
+**Keep the notice beside the button.** It names you, gives your postal address and contact, and says that consent can be withdrawn, which Canada's anti-spam law (CASL) asks of a request for consent. The plugin cannot check that your form shows it. It is `null` until the sender, postal address and contact are set, and signup is refused until then, so show no form. With CASL switched off it is not `null`: its `text` is empty and the form shows as usual. Without Astro, `GET /_emdash/api/plugins/emdash-newsletter/signup-notice` answers `{ "success": true, "data": { "sender": { "name", "postalAddress", "contact" }, "text": [...] } }`, or `UNAVAILABLE` (503).
 
-The same name, address, contact and withdrawal statement are at the foot of the confirmation and "already subscribed" emails; newsletters carry the name, address and contact beside their unsubscribe links. Keep the contact working: Canada's official guidance says for at least 60 days after each email. This follows the CRTC regulations [SOR/2012-36 as published in 2012](https://gazette.gc.ca/rp-pr/p2/2012/2012-03-28/html/sor-dors36-eng.html), sections 2 and 4; later amendments and the Act itself have not been checked, and it is not legal advice.
+With CASL on, the same name, address, contact and withdrawal statement are at the foot of the confirmation and "already subscribed" emails; newsletters carry the name, address and contact beside their unsubscribe links. Keep the contact working: Canada's official guidance says for at least 60 days after each email. This follows the CRTC regulations [SOR/2012-36 as published in 2012](https://gazette.gc.ca/rp-pr/p2/2012/2012-03-28/html/sor-dors36-eng.html), sections 2 and 4; later amendments and the Act itself have not been checked, and it is not legal advice.
 
 Do not tick a newsletter for the visitor: a pre-ticked box is not consent under GDPR.
 
@@ -298,7 +301,7 @@ In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest p
 
 ### Approval and sending
 
-Approving is offered when the transport can send newsletters, the sender is set, there are a postal address and a contact, and the site is on https. The admin asks once more before it goes.
+Approving is offered when the transport can send newsletters, the sender is set, there is a postal address (and, with CASL on, a contact), and the site is on https. The admin asks once more before it goes.
 
 - **Approval is for the email you previewed.** It carries a fingerprint of the subject, both bodies, the links, the postal address, the contact, the sender and the transport. If any of those would now differ, it is refused and you preview again.
 - **What was approved is kept and sent**, so editing the post afterwards changes nothing. If the transport or sender setting changes during a send, the send pauses.

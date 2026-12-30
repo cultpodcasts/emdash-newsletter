@@ -108,15 +108,22 @@ function settingsSchema(transports: EmailTransport[]): Record<string, SettingFie
     label: "Test address",
     description: "Test sends of a newsletter go to this address and nowhere else.",
   };
+  schema["casl"] = {
+    type: "boolean",
+    label: "Meet CASL (Canada's anti-spam law)",
+    description:
+      "On unless you switch it off. Off, signup needs no postal address or contact and the signup form and signup emails leave out CASL's details: your site then does not meet CASL for Canadian recipients.",
+    default: true,
+  };
   schema["postalAddress"] = {
     type: "string",
     label: "Postal address",
-    description: "Shown on the signup form and in emails. Needed before anyone can sign up: anti-spam laws require it.",
+    description: "Printed in newsletters, which cannot be sent without it. With CASL on, also shown on the signup form and signup emails, and needed before anyone can sign up.",
   };
   schema["contactDetails"] = {
     type: "string",
     label: "Contact email or web address",
-    description: "Where people can reach the sender, shown beside the postal address. Needed before anyone can sign up.",
+    description: "Where people can reach the sender. Used and needed only with CASL on.",
   };
   for (const transport of transports) {
     for (const [key, field] of Object.entries(transport.settings ?? {})) {
@@ -351,8 +358,10 @@ export function createNewsletterPlugin(
         public: true,
         methods: ["GET"],
         handler: async (ctx: RouteContext) => {
-          const { sender, missing } = await loadSender(ctx);
+          const { casl, sender, missing } = await loadSender(ctx);
           if (missing.length) throw unavailable();
+          // With CASL off there is nothing the form has to say, and the form still shows.
+          if (!casl) return { sender: { ...sender, postalAddress: "" }, text: [] };
           return { sender, text: [senderLine(sender), WITHDRAWAL] };
         },
       },

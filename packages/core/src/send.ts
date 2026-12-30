@@ -105,7 +105,7 @@ export async function render(draft: Draft, vault: Vault, subscriber: string) {
       title: draft.title,
       articleUrl: draft.articleUrl,
       privacyUrl: draft.privacyUrl,
-      sender: { name: draft.from.name || draft.site, postalAddress: draft.postalAddress, contact: draft.contact },
+      sender: { name: draft.from.name.trim() || draft.site, postalAddress: draft.postalAddress, contact: draft.contact },
       unsubscribe: [
         { label: draft.newsletterName, url: one.url },
         { label: "all newsletters", url: (await links(null)).url },

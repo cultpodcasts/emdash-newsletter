@@ -917,7 +917,8 @@ test("the buttons unsubscribe from one newsletter, then all", async () => {
 test("one-click unsubscribes without a redirect, and needs no transport or sender", async () => {
   const s = await site();
   const { tokens } = await subscriberWithLinks(s);
-  await s.access.set("fromAddress", "");
+  // Everything a signup needs: none of it may stop someone leaving.
+  for (const key of ["fromAddress", "postalAddress", "contactDetails"]) await s.access.set(key, "");
   for (let n = 0; n < 2; n++) {
     assert.deepEqual(await s.unsubscribeRoute(`token=${tokens[0]}`), { status: 200, location: null });
   }
@@ -995,8 +996,8 @@ test("CASL: the signup form is given the sender's name, address, contact and the
   const s = await site({ settings: SENDER });
   const locals = {
     emdash: {
-      handlePublicPluginApiRoute: async (id, method) =>
-        id === PLUGIN_ID && method === "GET" ? s.get("signup-notice", "") : { success: false },
+      handlePublicPluginApiRoute: async (id, method, path) =>
+        id === PLUGIN_ID && method === "GET" && path === "/signup-notice" ? s.get("signup-notice", "") : { success: false },
     },
   };
   const notice = await newsletterSignupNotice(locals, new URL(SITE));
@@ -1042,4 +1043,37 @@ test("CASL: without a postal address or a contact, there is no notice and nobody
     assert.equal(await s.dump(), "[]");
     assert.ok(s.logs.some((line) => line.includes(`missing: ${missing}`)), s.logs.join("\n"));
   }
+});
+
+test("CASL switched off: signup needs no address or contact, and nothing CASL-only is said", async () => {
+  const s = await site({ settings: { fromAddress: "news@example.com", casl: false } });
+  assert.deepEqual((await s.get("signup-notice", "")).data, {
+    sender: { name: "Example News", postalAddress: "", contact: "" },
+    text: [],
+  });
+  await s.signup({ email: EMAIL });
+  await s.confirm(s.token());
+  s.clock.now += HOUR;
+  await s.signup({ email: EMAIL });
+  assert.equal(s.fake.sent.length, 2);
+  for (const { message } of s.fake.sent) {
+    for (const part of [message.text, message.html]) assert.doesNotMatch(part, /Sent by|withdraw your consent/);
+  }
+  // Set but not asked for: still left out.
+  await s.access.set("postalAddress", "1 Example Street");
+  await s.access.set("contactDetails", "hello@example.com");
+  assert.deepEqual((await s.get("signup-notice", "")).data.text, []);
+  assert.deepEqual((await s.get("signup-notice", "")).data.sender, { name: "Example News", postalAddress: "", contact: "" });
+});
+
+test("CASL is on until it is switched off, and its setting says what off means", async () => {
+  const s = await site({ settings: { fromAddress: "news@example.com" } });
+  const field = s.plugin.admin.settingsSchema.casl;
+  assert.deepEqual([field.type, field.default], ["boolean", true]);
+  assert.match(field.description, /does not meet CASL for Canadian recipients/);
+  assert.equal((await s.signup({ email: EMAIL })).error.code, "UNAVAILABLE");
+  await s.access.set("casl", true);
+  assert.equal((await s.signup({ email: EMAIL })).error.code, "UNAVAILABLE");
+  await s.access.set("casl", false);
+  assert.deepEqual((await s.signup({ email: EMAIL })).data, { ok: true });
 });

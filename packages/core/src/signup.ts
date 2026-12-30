@@ -152,12 +152,12 @@ async function createMailer(ctx: RouteContext, config: SignupConfig) {
     throw unavailable();
   }
   // No consent is asked for without saying who is asking.
-  const { sender, missing } = await loadSender(ctx);
+  const { casl, sender, missing } = await loadSender(ctx);
   if (missing.length) {
     ctx.log.error(`signup unavailable, missing: ${missing.join(", ")}`);
     throw unavailable();
   }
-  return { ...mailer, sender };
+  return { ...mailer, sender: casl ? sender : undefined };
 }
 
 async function checkRateLimit(ctx: RouteContext, config: SignupConfig, now: number): Promise<void> {
@@ -201,7 +201,7 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
   await ensurePurgeScheduled(ctx);
 
   const context = {
-    sender,
+    ...(sender ? { sender } : {}),
     site: ctx.site.name,
     privacyUrl: options.privacyUrl.startsWith("/") ? ctx.url(options.privacyUrl) : options.privacyUrl,
   };

@@ -2,7 +2,8 @@
  * Who sends, as said wherever consent is asked for and in the emails. Canada's CASL asks for the
  * sender's name, a mailing address, a way to make contact and a statement that consent can be
  * withdrawn (SOR/2012-36, sections 2 and 4). All of it comes from the site's settings: nothing is
- * filled in for the site.
+ * filled in for the site. The "Meet CASL" setting, on unless switched off, decides whether these are
+ * required and said. Switched off, the site does not meet CASL for people in Canada.
  */
 import type { PluginContext } from "emdash";
 
@@ -11,7 +12,7 @@ export interface Sender {
   name: string;
   /** The "Postal address" setting, or "". */
   postalAddress: string;
-  /** The "Contact email or web address" setting, or "" while it is neither. */
+  /** The "Contact email or web address" setting, or "" while it is neither or CASL is off. */
   contact: string;
 }
 
@@ -27,18 +28,20 @@ export const contactOf = (value: string) => (CONTACT_PATTERN.test(value.trim()) 
 export const senderLine = ({ name, postalAddress, contact }: Sender) =>
   [`Sent by ${[name, postalAddress].filter(Boolean).join(", ")}.`, contact && `Contact: ${contact}`].filter(Boolean).join(" ");
 
-/** `missing` names what still has to be set, never a value. */
-export async function loadSender(ctx: PluginContext): Promise<{ sender: Sender; missing: string[] }> {
+/** `missing` names what CASL still needs set, never a value: nothing while CASL is off. */
+export async function loadSender(ctx: PluginContext): Promise<{ casl: boolean; sender: Sender; missing: string[] }> {
+  // Only a saved "off" switches it off.
+  const casl = (await ctx.settings.get<boolean>("casl")) !== false;
   const read = async (key: string) => ((await ctx.settings.get<string>(key)) ?? "").trim();
   const sender = {
     name: (await read("fromName")) || ctx.site.name.trim(),
     postalAddress: await read("postalAddress"),
-    contact: contactOf(await read("contactDetails")),
+    contact: casl ? contactOf(await read("contactDetails")) : "",
   };
-  const missing = [
+  const missing = !casl ? [] : [
     !sender.name && "from name",
     !sender.postalAddress && "postal address",
     !sender.contact && "contact email or web address",
   ].filter((item): item is string => !!item);
-  return { sender, missing };
+  return { casl, sender, missing };
 }

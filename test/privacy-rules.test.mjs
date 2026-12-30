@@ -527,6 +527,7 @@ test("N6 (#321, CASL) the signup form is given who is asking, a postal address, 
   assert.deepEqual(sender, { name: "Example News", postalAddress: POSTAL_ADDRESS, contact: CONTACT });
   assert.equal(text[0], SENDER_LINE);
   assert.match(text[1], WITHDRAWAL);
+  assert.deepEqual(await s.signupNotice(), { sender, text }, "what a page of the site is given");
   // The plugin has no form of its own; the one it tells sites to use shows these.
   const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
   assert.match(readme.match(/<form method="post"[\s\S]*?<\/form>/)[0], /notice\.text\.map/);
@@ -554,6 +555,31 @@ test("N8 (#321, CASL) nobody is asked for consent while the postal address or co
     assert.equal(s.emails().length, 0);
     assert.deepEqual(await s.documents("subscribers"), []);
   }
+});
+
+test("N9 (#321) with CASL switched off, signup and approval need no contact, and CAN-SPAM and withdrawal still hold", async () => {
+  const s = await startSite({ settings: { casl: false, contactDetails: undefined, postalAddress: undefined } });
+  assert.deepEqual((await s.signupNotice()).text, []);
+  await s.subscribe(READER);
+  for (const part of [s.lastTo(READER).text, s.lastTo(READER).html]) assert.doesNotMatch(part, /Sent by|withdraw your consent/);
+  // CAN-SPAM asks for the postal address with or without CASL.
+  await assert.rejects(s.approveRoundup(), /approval is not offered/);
+  await s.access.set("postalAddress", POSTAL_ADDRESS);
+  const [roundup] = await s.sendRoundup();
+  for (const part of [roundup.text, roundup.html]) {
+    assert.ok(part.includes(`Sent by Example News, ${POSTAL_ADDRESS}.`), part);
+    assert.ok(!part.includes("Contact:"));
+  }
+  assert.equal(await s.oneClick(roundup), 200);
+  assert.deepEqual(await s.sendRoundup({ title: "After leaving" }), []);
+});
+
+test("N10 (CAN-SPAM) a From name of spaces does not leave a newsletter without its sender's name", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  await s.access.set("fromName", "   ");
+  const [roundup] = await s.sendRoundup();
+  for (const part of [roundup.text, roundup.html]) assert.ok(part.includes(SENDER_LINE), part);
 });
 
 knownFailure(NOTICE, "N5 (#301) the privacy text says delivery records go after 30 days, and how a requester is checked", async () => {
