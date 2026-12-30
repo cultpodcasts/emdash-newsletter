@@ -16,6 +16,7 @@ import { createSettingsAccess, OptionsRepository, PluginStorageRepository } from
 import { Kysely } from "kysely";
 import { builtinSubscribers } from "../packages/core/dist/builtin-subscribers.js";
 import { resolveOptions } from "../packages/core/dist/options.js";
+import { unsubscribeLinks } from "../packages/core/dist/unsubscribe.js";
 import { SUBSCRIBER_INDEXES } from "../packages/core/dist/subscribers.js";
 import { openVaults } from "../packages/core/dist/vault.js";
 import { subscriberProviderContract } from "./subscriber-provider-contract.mjs";
@@ -215,7 +216,14 @@ async function site(subscriberStore, options) {
   const run = (name) => manager.invokeCronHook(PLUGIN_ID, { name, scheduledAt: new Date().toISOString() });
   const own = new PluginStorageRepository(db, PLUGIN_ID, "subscribers", SUBSCRIBER_INDEXES);
   const policy = async () => (await invoke("privacy-policy", undefined, "GET")).data;
-  return { fake, clock, logs, post, invoke, signup, subscribe, admin, run, own, policy };
+  const approve = async () => {
+    const preview = await admin({ type: "form_submit", action_id: "preview", values: { post: post.id, newsletter: "weekly" } });
+    const button = preview.blocks.flatMap((b) => (b.type === "actions" ? b.elements : [])).find((b) => b.action_id === "approve");
+    await admin({ type: "block_action", action_id: "approve", value: button.value });
+  };
+  const sends = new PluginStorageRepository(db, PLUGIN_ID, "sends", plugin.storage.sends.indexes);
+  const send = async () => (await sends.query({})).items[0].data;
+  return { fake, clock, logs, post, invoke, signup, subscribe, admin, approve, send, run, own, policy };
 }
 
 test("plugin on libSQL: signups are kept there, and a round-up run twice at once reaches each reader once", async () => {
@@ -228,9 +236,7 @@ test("plugin on libSQL: signups are kept there, and a round-up run twice at once
   s.clock.now += 60_000;
   s.fake.sent.length = 0;
 
-  const preview = await s.admin({ type: "form_submit", action_id: "preview", values: { post: s.post.id, newsletter: "weekly" } });
-  const approve = preview.blocks.flatMap((b) => (b.type === "actions" ? b.elements : [])).find((b) => b.action_id === "approve");
-  await s.admin({ type: "block_action", action_id: "approve", value: approve.value });
+  await s.approve();
   for (let n = 0; n < 3; n++) await Promise.all([s.run("send-roundup"), s.run("send-roundup")]);
   assert.deepEqual(s.fake.sent.map(({ message }) => message.to).sort(), [...readers].sort());
 
@@ -262,23 +268,75 @@ test("plugin on libSQL: an unreachable database fails signup, with nothing kept 
   assert.ok((await s.policy()).sections.length);
 });
 
-test("plugin on libSQL: not used while the site's own storage holds subscribers, which are still purged", async () => {
-  const store = libsqlSubscriberStore(connect());
-  const s = await site(store);
-  const [vault] = await openVaults();
-  const own = builtinSubscribers(s.own, resolveOptions(), { now: () => s.clock.now, vaults: [vault] });
-  await own.suppress("bounced@example.org", "bounce");
-  await own.signup({ email: "waiting@example.org", newsletters: ["weekly"], source: "json" });
+const textOf = async (s) =>
+  (await s.policy()).sections.flatMap((section) => section.blocks.flatMap((b) => b.text ?? b.items)).join("\n");
 
-  const result = await s.signup("bounced@example.org");
-  assert.equal(result.status, 503);
+/** A site that already had subscribers when it was given an external store. */
+async function switched(store) {
+  const s = await site(store);
+  const vaults = await openVaults();
+  const own = builtinSubscribers(s.own, resolveOptions(), { now: () => s.clock.now, vaults });
+  const { token } = await own.signup({ email: EMAIL, newsletters: ["weekly"], source: "json" });
+  await own.confirm(token);
+  await own.signup({ email: "waiting@example.org", newsletters: ["weekly"], source: "json" });
+  const unsubscribeAll = async () => {
+    const id = await vaults[0].idFor(EMAIL);
+    const links = await unsubscribeLinks(
+      vaults[0],
+      { url: (path) => SITE + path, pagePath: "/newsletter" },
+      { subscriber: id, newsletter: null },
+    );
+    const link = new URL(links.headers["List-Unsubscribe"].slice(1, -1));
+    return s.invoke("unsubscribe", undefined, "POST", link.search);
+  };
+  return { ...s, own: s.own, ownList: own, unsubscribeAll };
+}
+
+test("plugin on libSQL: while the site's own storage holds the list, it stays there and nothing is added or sent", async () => {
+  const store = libsqlSubscriberStore(connect(), { dataLocation: "Frankfurt" });
+  const s = await switched(store);
+  const text = await textOf(s);
+  assert.match(text, /ourselves, in this website's own database\./);
+  assert.doesNotMatch(text, /connect to for that purpose|Frankfurt|mailing list database/);
+
+  assert.equal((await s.signup("new@example.org")).status, 503);
   assert.equal(s.fake.sent.length, 0);
+
+  assert.equal((await s.unsubscribeAll()).data.status, 200);
+  assert.deepEqual(await s.ownList.suppression(EMAIL), { unsubscribed: true, reported: null });
   assert.equal(await store.count(), 0);
 
   s.clock.now += 8 * 24 * 60 * 60 * 1000;
-  // The run ends in an error, for the external database it may not use, after purging the site's own.
-  await s.run("purge-unconfirmed").catch(() => {});
-  assert.equal(await s.own.count(), 1, "the unconfirmed one is gone, the bounce remains");
+  await s.run("purge-unconfirmed");
+  assert.equal(await s.own.count(), 1, "the unconfirmed one is gone, the unsubscribe remains");
+});
+
+test("plugin on libSQL: with records in both databases neither is used, and the privacy text names both", async () => {
+  const store = libsqlSubscriberStore(connect());
+  await store.compareAndSet("a".repeat(64), null, { status: "unsubscribed", keyId: "k" });
+  const s = await switched(store);
+  assert.equal((await s.unsubscribeAll()).data.status, 503);
+  assert.equal((await s.ownList.suppression(EMAIL)).unsubscribed, false);
+  assert.match(await textOf(s), /this website's own database\. Some of it may also be in a separate database/);
+});
+
+test("plugin on libSQL: a send that cannot read the list says so, and pauses", async () => {
+  const store = libsqlSubscriberStore(connect());
+  let down = false;
+  const s = await site({
+    ...store,
+    query: (options) => (down ? Promise.reject(new Error("gone")) : store.query(options)),
+  });
+  await s.subscribe(EMAIL);
+  s.clock.now += 60_000;
+  s.fake.sent.length = 0;
+  await s.approve();
+  down = true;
+  await s.run("send-roundup");
+  assert.match((await s.send()).problem, /subscriber list could not be read/);
+  for (let n = 0; n < 9; n++) await s.run("send-roundup");
+  assert.equal((await s.send()).status, "paused");
+  assert.equal(s.fake.sent.length, 0);
 });
 
 test("plugin on libSQL: the privacy text describes the separate database, and only what it was told", async () => {

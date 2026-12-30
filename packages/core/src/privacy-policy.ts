@@ -174,7 +174,7 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
 }
 
 async function factsFor(ctx: PluginContext, config: SignupConfig): Promise<PolicyFacts> {
-  const facts: PolicyFacts = { options: config.options, subscribers: config.subscribers(ctx).privacyFacts };
+  const facts: PolicyFacts = { options: config.options, subscribers: await config.subscriberFacts(ctx) };
   const transport = await chosenTransport(ctx, config);
   if (!transport) return facts;
   const { id, name } = transport;

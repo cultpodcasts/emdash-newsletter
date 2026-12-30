@@ -260,8 +260,15 @@ export const createPlugin = (options: NewsletterOptions) => {
 - **The table** `newsletter_subscribers` is created on first use. Use a database of its own, or one where that name is free, and give the client the primary URL, not an embedded replica.
 - **What is in it** is what the [`subscribers` collection](#privacy-behaviour) would hold: addresses encrypted, under a keyed hash. The encryption key stays with the site, not in that database.
 - **What stays in your site's database:** settings, sends, delivery records (under the keyed hash), queued cleanups, the signup counter and the privacy texts.
-- **If it cannot be reached** (or does not answer within `timeoutMs`, 10 seconds), signup, confirmation and unsubscribing fail and say so, and a send waits. Nothing goes to the site's database instead.
-- **There is no moving yet.** While the site's own storage still holds any subscriber record, including an unsubscribed or bounced one, the external database is not used and signup, confirmation and unsubscribing are refused. So set it before the first signup. The scheduled purge still cleans what is left in the site's storage. Taking `subscriberStore` away again leaves the external list behind, **including who unsubscribed or bounced**, and nothing warns of that.
+- **If it cannot be reached** (or does not answer within `timeoutMs`, 10 seconds), signup, confirmation and unsubscribing fail and say so, and a send stalls, saying why, and pauses after 10 runs. Nothing goes to the site's database instead.
+- **There is no moving yet, so set it before the first signup.** While the site's own storage holds any subscriber record, including an unsubscribed or bounced one:
+  - no one is signed up or confirmed, and no newsletter is sent (a send stalls, then pauses);
+  - if the external database is empty, the list stays in the site's storage: unsubscribe links, bounce and complaint reports and the admin pages work on it, and the privacy text says it is there;
+  - if both hold records (you added `subscriberStore`, removed it, and added it again), unsubscribe links (one-click included), the bounce and complaint route and the Subscribers and Suppressions pages answer "unavailable", because acting on one could leave the other standing. Remove `subscriberStore` to use the site's list again;
+  - the external database has to be reachable to know which of these it is; if it is not, they are refused too;
+  - the scheduled purge still deletes what was never confirmed, in both.
+- **Taking `subscriberStore` away** leaves the external list behind, **including who unsubscribed or bounced**, and nothing warns of that.
+- **A write that lands after the timeout** (or whose answer is lost) leaves a signup recorded although no email was sent. The visitor sees an error, but trying again within `resendMinutes` shows "check your email" for an email that was never sent, and the attempt counts towards the daily limit. After that the same link is sent.
 - **Backups, export and uninstall** of the external database are yours: EmDash's do not cover it.
 - **Privacy text:** it says the list is in a database connected to for that purpose. The `privacy` option's `dataLocation` and `backupRetention` are about your site's database; say what you have checked about this one with `libsqlSubscriberStore(client, { dataLocation, backupRetention })`. It does not name the company hosting it, which your own policy should.
 

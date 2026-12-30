@@ -30,7 +30,7 @@ import {
 } from "./signup.js";
 import { builtinSubscribers } from "./builtin-subscribers.js";
 import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
-import { guardedStore, type ExternalSubscriberStore } from "./external-store.js";
+import { externalList, type ExternalSubscriberStore } from "./external-store.js";
 import { currentPolicy, POLICY_INDEXES, policyVersion } from "./privacy-policy.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter";
@@ -130,16 +130,30 @@ export function createNewsletterPlugin(
     throw new Error("newsletter: transport ids must be unique, lower-case letters, digits and hyphens");
   }
   const resolved = resolveOptions(options);
-  const store = (ctx: PluginContext) => (subscriberStore ? guardedStore(ctx, subscriberStore) : storeFor(ctx));
+  const external = (ctx: PluginContext) => (subscriberStore ? externalList(ctx, subscriberStore) : null);
   const config: SignupConfig = {
     options: resolved,
     transports,
-    store,
+    store: (ctx) => external(ctx)?.sending ?? storeFor(ctx),
     subscribers: (ctx, request) => {
-      const list = builtinSubscribers(store(ctx), resolved, { now, ...request });
-      if (!subscriberStore) return list;
-      const { heldIn, ...separate } = subscriberStore.privacyFacts;
-      return { ...list, privacyFacts: { heldIn, separate } };
+      const outside = external(ctx);
+      const list = builtinSubscribers(outside?.records ?? storeFor(ctx), resolved, { now, ...request });
+      if (!outside) return list;
+      return {
+        ...list,
+        async signup(input) {
+          await outside.requireExternal();
+          return list.signup(input);
+        },
+        async confirm(token) {
+          await outside.requireExternal();
+          return list.confirm(token);
+        },
+      };
+    },
+    async subscriberFacts(ctx) {
+      const { privacyFacts } = builtinSubscribers(storeFor(ctx), resolved, { now });
+      return (await external(ctx)?.privacyFacts(privacyFacts)) ?? privacyFacts;
     },
     now,
     sendTimeoutMs,
@@ -210,9 +224,12 @@ export function createNewsletterPlugin(
         timeout: Math.max(purgeBudgetMs, sendBudgetMs + sendTimeoutMs) + 10_000,
         handler: async (event, ctx) => {
           if (event.name === PURGE_TASK) {
-            // Records left here from before an external database was set are still deleted on time.
-            if (subscriberStore) await purgeExpiredSignups(storeFor(ctx), now(), { budgetMs: purgeBudgetMs });
-            await config.subscribers(ctx).purge({ budgetMs: purgeBudgetMs });
+            const outside = external(ctx);
+            if (outside) {
+              // Both, whichever is in use: what was never confirmed is deleted on time.
+              await purgeExpiredSignups(storeFor(ctx), now(), { budgetMs: purgeBudgetMs });
+              await purgeExpiredSignups(outside.remote, now(), { budgetMs: purgeBudgetMs });
+            } else await config.subscribers(ctx).purge({ budgetMs: purgeBudgetMs });
           }
           if (event.name === SEND_TASK) {
             const batch = await runSend(ctx, config);

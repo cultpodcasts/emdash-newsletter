@@ -126,16 +126,17 @@ export function libsqlSubscriberStore(
     }
   };
 
-  let ready: Promise<void> | undefined;
-  /** Creates the table before the first statement, and tries again if that failed. */
+  let ready = false;
+  /**
+   * Creates the table before the first statement. Only success is remembered, never a promise: on
+   * Cloudflare one left by a cancelled request may never settle, and would hold up all later ones.
+   * Simultaneous first statements each create it, which `IF NOT EXISTS` allows.
+   */
   const execute = async (sql: string, args?: Value[]) => {
-    ready ??= (async () => {
+    if (!ready) {
       for (const statement of SCHEMA) await run(statement);
-    })().catch((error: unknown) => {
-      ready = undefined;
-      throw error;
-    });
-    await ready;
+      ready = true;
+    }
     return run(sql, args);
   };
 

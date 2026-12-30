@@ -405,11 +405,19 @@ export async function runSend(ctx: PluginContext, config: SignupConfig, only?: s
     return { sent: 0, failed: 0 };
   }
 
-  const page = await config.store(ctx).query({
-    where: { status: "active" },
-    limit: config.options.sendBatchSize,
-    ...(send.cursor ? { cursor: send.cursor } : {}),
-  });
+  let page;
+  try {
+    page = await config.store(ctx).query({
+      where: { status: "active" },
+      limit: config.options.sendBatchSize,
+      ...(send.cursor ? { cursor: send.cursor } : {}),
+    });
+  } catch (error) {
+    const name = errorName(error);
+    ctx.log.error("newsletter subscriber list could not be read", { error: name });
+    await finish(stalled(`the subscriber list could not be read (${name})`));
+    return { sent: 0, failed: 0 };
+  }
   // The page only says whom to look at; a subscriber is not due unless they were then too.
   const ids = page.items.filter(({ data }) => isDue(data, send)).map((item) => item.id);
   const outcome = await sendPage(ctx, config, id, send, mailer, ids);
