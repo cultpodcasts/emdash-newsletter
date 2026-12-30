@@ -186,6 +186,9 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
       sendFailed: false,
       ...extra,
     });
+    // The list is read in the order it was stored, and records stored in one millisecond in the order
+    // of their hashed ids, which differs from run to run. Tests rely on the order they were added.
+    for (const stored = Date.now(); Date.now() === stored; ) await new Promise((resolve) => setTimeout(resolve, 1));
     return id;
   };
   const subscribeMany = async (count) => {

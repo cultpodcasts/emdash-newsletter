@@ -127,7 +127,14 @@ export interface PurgeLimits {
   maxBatches?: number;
 }
 
+/** What the privacy text says about who holds the list (privacy-policy.ts). */
+export interface SubscriberFacts {
+  /** A whole sentence, in the site's voice. */
+  heldIn: string;
+}
+
 export interface SubscriberProvider {
+  readonly privacyFacts: SubscriberFacts;
   /**
    * Records a signup. Of simultaneous requests for one address only one is told to send. Throws
    * {@link unavailable} if it cannot record it.

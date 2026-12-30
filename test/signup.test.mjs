@@ -116,6 +116,10 @@ async function site({
   };
   return {
     unsubscribeRoute,
+    get: (route, query) =>
+      manager.invokeRoute(PLUGIN_ID, route, {
+        request: new Request(`${SITE}/_emdash/api/plugins/${PLUGIN_ID}/${route}${query}`),
+      }),
     access,
     fake,
     clock,
@@ -142,6 +146,13 @@ function location(result) {
   assert.equal(result.data.status, 303);
   return new Headers(result.data.headers).get("location");
 }
+
+/** The privacy-policy route's answer. */
+const privacy = async (s, query = "") => {
+  const result = await s.get("privacy-policy", query);
+  assert.ok(result.success, JSON.stringify(result.error));
+  return result.data;
+};
 
 const CONFIRMED = "/newsletter?result=confirmed";
 const INVALID = "/newsletter?result=invalid-link";
@@ -173,10 +184,27 @@ test("signup stores a pending subscriber and emails a link; confirming records c
   subscriber = await s.find(EMAIL);
   assert.equal(subscriber.status, "active");
   assert.deepEqual(subscriber.subscriptions, {
-    weekly: { requestedAt, textVersion: "1", source: "json", confirmedAt: new Date(s.clock.now).toISOString() },
+    weekly: {
+      requestedAt,
+      textVersion: "1",
+      source: "json",
+      confirmedAt: new Date(s.clock.now).toISOString(),
+      policyVersion: (await privacy(s)).version,
+    },
   });
   assert.deepEqual([subscriber.tokenHash, subscriber.token, subscriber.pending], [null, null, {}]);
   assert.equal(await s.confirm(token), ALREADY, "a token works once");
+});
+
+test("a made-up confirmation token causes no privacy text to be written", async () => {
+  const s = await site();
+  const written = async () =>
+    (await s.db.selectFrom("_plugin_storage").select("id").where("collection", "=", "policies").execute()).length;
+  for (const token of ["junk", "a".repeat(43)]) assert.equal(await s.confirm(token), INVALID);
+  assert.equal(await written(), 0);
+  await s.signup({ email: EMAIL });
+  assert.equal(await s.confirm(s.token()), CONFIRMED);
+  assert.equal(await written(), 2, "the version, and which one is current");
 });
 
 test("the database holds no address, plain address hash, IP address or token", async () => {
@@ -660,9 +688,9 @@ test("an unexpected error still sends a form user to the page", async () => {
   assert.equal(await s.signupForm([["email", EMAIL], ["newsletter", "weekly"]]), "/newsletter?result=unavailable");
 });
 
-test("the only public routes are for signup, confirming, unsubscribing and email reports; only unsubscribe takes a GET", async () => {
+test("the only public routes are for signup, confirming, unsubscribing, email reports and the privacy text", async () => {
   const { plugin } = await site();
-  assert.deepEqual(Object.keys(plugin.routes).sort(), ["admin", "confirm", "email-events", "mcp-prepare", "mcp-preview", "mcp-test-send", "signup", "signup-form", "token-status", "unsubscribe", "unsubscribe-info"]);
+  assert.deepEqual(Object.keys(plugin.routes).sort(), ["admin", "confirm", "email-events", "mcp-prepare", "mcp-preview", "mcp-test-send", "privacy-policy", "signup", "signup-form", "token-status", "unsubscribe", "unsubscribe-info"]);
   const { admin, "mcp-prepare": prepare, "mcp-preview": preview, "mcp-test-send": testSend, ...open } = plugin.routes;
   // The admin pages' route and those behind the MCP tools: plugins:manage, never public.
   for (const route of [admin, prepare, preview, testSend]) {
@@ -672,8 +700,9 @@ test("the only public routes are for signup, confirming, unsubscribing and email
   }
   for (const [name, route] of Object.entries(open)) {
     assert.equal(route.public, true);
-    // Opening an unsubscribe address only redirects to the page.
-    assert.deepEqual(route.methods, name === "unsubscribe" ? ["GET", "POST"] : ["POST"]);
+    // Opening an unsubscribe address only redirects to the page; the privacy text is only read.
+    const methods = { unsubscribe: ["GET", "POST"], "privacy-policy": ["GET"] };
+    assert.deepEqual(route.methods, methods[name] ?? ["POST"]);
   }
 });
 

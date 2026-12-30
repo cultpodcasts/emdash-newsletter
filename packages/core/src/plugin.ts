@@ -29,6 +29,7 @@ import {
 } from "./signup.js";
 import { builtinSubscribers } from "./builtin-subscribers.js";
 import { storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
+import { currentPolicy, POLICY_INDEXES, policyVersion } from "./privacy-policy.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter";
 /** Unscoped: it is part of every route URL. */
@@ -178,6 +179,7 @@ export function createNewsletterPlugin(
       sends: { indexes: SEND_INDEXES },
       deliveries: { indexes: DELIVERY_INDEXES },
       cleanups: { indexes: CLEANUP_INDEXES },
+      policies: { indexes: POLICY_INDEXES },
     },
     mcp: MCP_TOOLS,
     admin: { settingsSchema: settingsSchema(transports), pages: [ROUNDUP_PAGE, SUBSCRIBERS_PAGE, SUPPRESSIONS_PAGE] },
@@ -277,6 +279,18 @@ export function createNewsletterPlugin(
           const target = await unsubscribeTarget(ctx, ((ctx.input ?? {}) as Record<string, unknown>)["token"]);
           const name = resolved.newsletters.find(({ id }) => id === target?.newsletter)?.name;
           return { valid: target !== null, newsletter: name ?? null };
+        },
+      },
+      // The newsletter's part of the site's privacy policy, or with ?version= an earlier one.
+      "privacy-policy": {
+        public: true,
+        methods: ["GET"],
+        handler: async (ctx: RouteContext) => {
+          const version = new URL(ctx.request.url).searchParams.get("version");
+          if (version === null) return currentPolicy(ctx, config);
+          const found = await policyVersion(ctx, version);
+          if (!found) throw new PluginRouteError("NOT_FOUND", "No such version", 404);
+          return found;
         },
       },
       // For the confirmation page. POST, so that the token stays out of URLs and request logs.

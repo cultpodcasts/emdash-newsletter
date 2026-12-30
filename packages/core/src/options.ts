@@ -12,6 +12,27 @@ export interface ConsentWording {
   text: string;
 }
 
+/** What only the site knows, for the privacy text. Supply checked facts; what is absent is left out. */
+export interface PrivacyOptions {
+  /** Where the site's database is held, completing "That database is held in …". */
+  dataLocation?: string;
+  /** How long database backups are kept, completing "Backups are kept for …". */
+  backupRetention?: string;
+  /** How to ask for a copy or erasure, completing "To ask, contact …". */
+  contact?: string;
+  /** What has been checked about each email service, by transport id. */
+  emailServices?: Record<string, EmailServicePrivacy>;
+}
+
+export interface EmailServicePrivacy {
+  /** Completing "… processes this information in …". */
+  location?: string;
+  /** Completing "… keeps its own records of those emails for …". */
+  retention?: string;
+  /** True once open and click tracking have been switched off in the account with the service. */
+  trackingOff?: boolean;
+}
+
 /** Plain JSON only: EmDash serialises these into the site's build. Never put keys here. */
 export interface NewsletterOptions {
   /** Newsletters people can sign up to. */
@@ -19,6 +40,8 @@ export interface NewsletterOptions {
   consent?: ConsentWording;
   /** Your privacy notice, as an absolute URL or a site path. Linked from emails. */
   privacyUrl?: string;
+  /** Facts for the privacy text the plugin writes. */
+  privacy?: PrivacyOptions;
   /** Site path of the confirmation and result page. */
   pagePath?: string;
   /** How long a confirmation link works, up to 168. It never outlives the 7-day deletion. */
@@ -56,6 +79,7 @@ export function resolveOptions(options: NewsletterOptions = {}): ResolvedOptions
     newsletters: [WEEKLY_ROUND_UP],
     consent: DEFAULT_CONSENT,
     privacyUrl: "",
+    privacy: {},
     pagePath: "/newsletter",
     confirmHours: 48,
     resendMinutes: 10,
@@ -83,6 +107,11 @@ export function resolveOptions(options: NewsletterOptions = {}): ResolvedOptions
   }
   if (!resolved.roundupCollection || !resolved.roundupField) {
     throw new Error("newsletter: roundupCollection and roundupField cannot be empty");
+  }
+  const { emailServices = {}, ...own } = resolved.privacy;
+  const facts = [own, ...Object.values(emailServices).map(({ trackingOff, ...words }) => words)];
+  if (facts.flatMap((part) => Object.values(part)).some((v) => v !== undefined && (typeof v !== "string" || !v.trim()))) {
+    throw new Error("newsletter: privacy facts must be text, or left out");
   }
   for (const key of ["confirmHours", "resendMinutes", "emailsPerAddressPerDay", "signupsPerHour"] as const) {
     if (!Number.isSafeInteger(resolved[key]) || resolved[key] < 1) {

@@ -1,11 +1,21 @@
 export * from "./plugin.js";
-export { DEFAULT_CONSENT, WEEKLY_ROUND_UP, type ConsentWording, type NewsletterOptions, type NewsletterType } from "./options.js";
+export {
+  DEFAULT_CONSENT,
+  WEEKLY_ROUND_UP,
+  type ConsentWording,
+  type EmailServicePrivacy,
+  type NewsletterOptions,
+  type NewsletterType,
+  type PrivacyOptions,
+} from "./options.js";
+export type { PolicyBlock, PolicySection, PrivacyPolicy } from "./privacy-policy.js";
 export type {
   DeliveryEvent,
   EmailTransport,
   OutgoingEmail,
   SendResult,
   TransportContext,
+  TransportPrivacyFacts,
   WebhookContext,
   WebhookRequest,
 } from "./transport.js";

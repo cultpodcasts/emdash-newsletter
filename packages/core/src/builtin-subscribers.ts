@@ -59,12 +59,17 @@ export interface BuiltinContext {
   now: () => number;
   /** The site's keys, the one for new records first. Only what reads or is given an address needs them. */
   vaults?: Vault[];
+  /**
+   * The version of the privacy text that applies, recorded with what is confirmed. Asked for only
+   * once a token matches a record, so that a made-up one costs no more than the lookup.
+   */
+  policyVersion?: () => Promise<string | undefined>;
 }
 
 export function builtinSubscribers(
   subscribers: SubscriberStore,
   options: ResolvedOptions,
-  { now, vaults = [] }: BuiltinContext,
+  { now, vaults = [], policyVersion }: BuiltinContext,
 ): SubscriberProvider {
   const isUsedToken = async (token: string) => {
     if (!TOKEN_PATTERN.test(token)) return false;
@@ -121,6 +126,8 @@ export function builtinSubscribers(
   };
 
   return {
+    privacyFacts: { heldIn: "We keep the mailing list ourselves, in this website's own database." },
+
     isUsedToken,
 
     async list({ limit, cursor }) {
@@ -309,6 +316,7 @@ export function builtinSubscribers(
       const [match] = (await subscribers.query({ where: { tokenHash }, limit: 1 })).items;
       if (!match) return (await isUsedToken(token)) ? "already-confirmed" : "invalid-link";
 
+      const version = await policyVersion?.();
       for (let attempt = 0; attempt < 3; attempt++) {
         const current = await subscribers.getVersioned(match.id);
         const asOf = now();
@@ -322,7 +330,7 @@ export function builtinSubscribers(
         const confirmedAt = new Date(asOf).toISOString();
         const subscriptions = { ...record.subscriptions };
         for (const [newsletter, request] of Object.entries(record.pending)) {
-          subscriptions[newsletter] = { ...request, confirmedAt };
+          subscriptions[newsletter] = { ...request, confirmedAt, ...(version ? { policyVersion: version } : {}) };
         }
         const written = await subscribers.compareAndSet(match.id, current.revision, {
           ...record,

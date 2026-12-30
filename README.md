@@ -21,6 +21,7 @@ It can [preview a round-up, send a test and, once approved, send it to subscribe
 | [Looking up an address, and lifting a bounce or complaint](#suppressed-addresses) in the admin | |
 | Amazon SES, Postmark and Resend transports (tested only against a fake `fetch`) | |
 | [MCP tools](#mcp-tools) to prepare, preview and test-send the round-up | |
+| [Privacy policy text](#privacy-policy-text) written from the settings | |
 
 Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not been tried](#what-has-not-been-tried).
 
@@ -209,6 +210,7 @@ Passed to `newsletter()`. They are built into the site's code: never put a key o
 | `newsletters` | `[{ id: "weekly", name: "Weekly round-up" }]` | What people can sign up to. An `id` is 1 to 32 lower-case letters, digits or hyphens; never change one. |
 | `consent` | version `1` | `{ version, text }`: the wording shown in the confirmation email. Only the version is saved with each consent, so keep a record of each wording and change `version` whenever `text` changes. |
 | `privacyUrl` | none | Your privacy notice, an http(s) URL or a site path, linked from emails. |
+| `privacy` | `{}` | Facts for the [privacy policy text](#privacy-policy-text) that the code cannot know. |
 | `pagePath` | `/newsletter` | Path of the confirmation page. `newsletterPages()` (or your page file) must match it. |
 | `confirmHours` | 48 | How long a confirmation link works, at most 168. |
 | `resendMinutes` | 10 | Shortest gap between two emails to one address. A signup naming another newsletter is still emailed. [Unsubscribing starts it again](#unsubscribing-resets-the-email-limits). |
@@ -423,6 +425,49 @@ The plugin stores nothing about visitors' IP addresses, so **it has no per-visit
 
 Add a per-visitor control in front of `POST /_emdash/api/plugins/emdash-newsletter/signup*`, such as a [Cloudflare rate limiting rule](https://developers.cloudflare.com/waf/rate-limiting-rules/) or a [Turnstile](https://developers.cloudflare.com/turnstile/) check in your own code. The plugin does not verify Turnstile tokens.
 
+## Privacy policy text
+
+The plugin writes the newsletter's part of your privacy policy from the current options and settings: what is kept, who holds the list, which email service sends, how long things are kept, and what erasure leaves. **It is a draft of facts, not legal advice: have it reviewed.** It has no legal basis for processing, statement about international transfers, list of legal rights or way to complain to a regulator; those belong to your policy.
+
+It comes as sections of headings, paragraphs and lists, with no numbering or styling, to set inside your own privacy page. In an Astro page rendered on request:
+
+```ts
+import { newsletterPrivacyPolicy } from "@cultpodcasts/emdash-newsletter/privacy";
+
+const policy = await newsletterPrivacyPolicy(Astro.locals, Astro.url);
+// null, or { version, updatedAt, sections: [{ id, heading, blocks }] }
+```
+
+The same is at `GET /_emdash/api/plugins/emdash-newsletter/privacy-policy`, which is public. Do not copy the text into a page by hand: it would not follow the settings.
+
+- **Version and date.** `version` changes whenever the text does, whether from a setting, an option or an upgrade of the plugin. `updatedAt` is when this text last became the current one, as the plugin noticed it: when asked for the text or at a confirmation, which can be later than the change behind it. Going back to an earlier text gives the same `version` with a new date. Show the later of it and your own policy's date.
+- **Consent records** keep, as `policyVersion`, the version that applied when the signup was confirmed. `?version=` returns that text. If it could not be produced then, the confirmation is kept without one, and the log says so.
+- **The email service** is the one chosen now. Someone who confirmed while another was chosen has that version on record.
+
+The `privacy` option supplies what the code cannot know. Anything left out is not claimed. Give only what you have checked.
+
+```js
+privacy: {
+  dataLocation: "…",      // "That database is held in …."
+  backupRetention: "…",   // "Backups are kept for …."
+  contact: "privacy@example.org",
+  emailServices: {
+    // By transport id, so that changing service does not carry a claim over.
+    ses: { location: "…", retention: "…" },
+    resend: { trackingOff: true }, // only once tracking is off in the Resend account
+  },
+},
+```
+
+**Before publishing it, check what the text takes for granted:**
+
+- the [scheduled purge](#scheduled-purge) runs, or unconfirmed signups may outlast the 7 days it states;
+- the send task runs, or some delivery records [stay after unsubscribing](#delivery-records);
+- the email service has been set up to post [bounce and complaint reports](#bounces-and-complaints): the text mentions them once their setting is filled in;
+- with a transport of your own, what it says about tracking.
+
+A transport can declare facts with `privacyFacts(settings)`, given its settings except secrets: `{ region?, tracking?: "off" }`. SES declares both, Postmark tracking; Resend has no per-message tracking switch, so declares nothing.
+
 ## Privacy behaviour
 
 This describes what the code does. It is not legal advice, and it does not by itself make a site compliant.
@@ -432,7 +477,7 @@ The `subscribers` collection holds one document per address:
 - its id, a keyed hash (HMAC) of the address;
 - the address, encrypted (AES-GCM), and which key was used;
 - `status` (`pending` or `active`) and created and updated times;
-- per newsletter, the consent: when it was asked for and confirmed, the wording version, and whether it came from the HTML form or JSON;
+- per newsletter, the consent: when it was asked for and confirmed, the wording version, whether it came from the HTML form or JSON, and the [privacy text version](#privacy-policy-text) at confirmation;
 - while a confirmation is outstanding, the token as a hash and encrypted, and its expiry;
 - after a confirmation, a hash of the used token and the expiry its link had, so that opening it again says "already confirmed";
 - what the resend limits need: times of recent emails, newsletters just asked for, and whether the last send failed.
@@ -441,7 +486,7 @@ After [unsubscribing from everything](#unsubscribing) the document holds only `s
 
 For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. [Unsubscribing](#delivery-records) and [erasing one person's data](#one-persons-data) delete them, as far as is safe. While some are still to be dealt with, the `cleanups` collection holds the keyed hash, the newsletter, when they unsubscribed and how far through the sends it has got.
 
-The `counters` collection holds one hourly total. The plugin stores no names, IP addresses or open or click tracking.
+The `counters` collection holds one hourly total, and `policies` each version of the [privacy text](#privacy-policy-text). The plugin stores no names, IP addresses or open or click tracking.
 
 - The email transport receives each address in order to send to it. Your host's logs may record visitors' IP addresses and the tokens in confirmation and unsubscribe links; that is outside the plugin.
 - The used token's hash is kept only until its link would have expired (`confirmHours` after the email, 48 by default, never more than 7 days), then the [scheduled purge](#scheduled-purge) removes it: where that task runs, usually within about 15 minutes, and later if it has a backlog. An expired hash is never answered "already confirmed". It is part of the subscriber's record, so deleting the record removes it too. Only the latest used link is remembered: confirming another one forgets the earlier.
