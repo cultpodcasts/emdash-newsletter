@@ -67,17 +67,30 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
     log: { debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") },
     cron: cronMissing ? undefined : cron,
   });
-  /** While true, delivery records cannot be read. */
-  const fault = { deliveries: false };
+  /**
+   * `deliveries`: while true, delivery records cannot be read. `beforeCut`: run as one is about to be
+   * cut down. `sendReads` counts the pages of sends read.
+   */
+  const fault = { deliveries: false, beforeCut: null, sendReads: 0 };
+  const wrap = (collection, override) =>
+    new Proxy(collection, {
+      get: (target, key) => override(target, key) ?? (typeof target[key] === "function" ? target[key].bind(target) : target[key]),
+    });
   const faulty = (ctx) => ({
     ...ctx,
     storage: {
       ...ctx.storage,
-      deliveries: new Proxy(ctx.storage.deliveries, {
-        get: (target, key) => {
-          if (fault.deliveries && key === "getMany") return async () => { throw new Error("storage is down"); };
-          return typeof target[key] === "function" ? target[key].bind(target) : target[key];
-        },
+      deliveries: wrap(ctx.storage.deliveries, (target, key) => {
+        if (fault.deliveries && key === "getMany") return async () => { throw new Error("storage is down"); };
+        if (fault.beforeCut && key === "compareAndSet") {
+          return async (id, revision, data) => {
+            if (data.cut) await fault.beforeCut();
+            return target.compareAndSet(id, revision, data);
+          };
+        }
+      }),
+      sends: wrap(ctx.storage.sends, (target, key) => {
+        if (key === "query") return async (options) => (fault.sendReads++, target.query(options));
       }),
     },
   });
@@ -945,7 +958,9 @@ test("a long history is cleared a few records at a time", async () => {
   await s.unsubscribe(id);
   assert.equal((await deliveryFor(s, id)).length, 31 - 10);
   await s.run();
-  assert.equal((await deliveryFor(s, id)).length, 31 - 10 - 12);
+  assert.equal((await deliveryFor(s, id)).length, 31 - 10 - 10);
+  s.clock.now += 60_000;
+  await s.run();
   s.clock.now += 60_000;
   await s.run();
   assert.deepEqual(await deliveryFor(s, id), []);
@@ -966,4 +981,106 @@ test("a cleanup taken up after they subscribed again leaves what was sent since"
   await s.deliveries.put(`${campaign}/${id}`, { campaign, state: "sent", at: new Date(s.clock.now).toISOString() });
   await s.run();
   assert.deepEqual((await deliveryFor(s, id)).map((d) => d.data.campaign), [campaign]);
+});
+
+test("a send that finishes while a record is being cut down leaves no record", async () => {
+  const s = await site({ options: { sendBatchSize: 1 } });
+  const id = await s.subscribe(ONE);
+  await s.subscribe("two@example.org");
+  await s.approve();
+  await s.run();
+  await s.run();
+  const [mine] = await deliveryFor(s, id);
+  const campaign = mine.data.campaign;
+  // As the run that finishes it does: the status first, then the records already cut down.
+  s.fault.beforeCut = async () => {
+    const data = await s.sends.get(campaign);
+    await s.sends.put(campaign, { ...data, status: "sent" });
+  };
+  await s.sends.put(campaign, { ...(await s.sends.get(campaign)), status: "paused" });
+  await s.unsubscribe(id);
+  assert.deepEqual(await deliveryFor(s, id), []);
+  assert.deepEqual(await s.queued(), []);
+});
+
+/** 190 finished sends after the real one, with this subscriber's records in the ones numbered. */
+async function longHistory(s, subscriber, numbered) {
+  const { data } = await s.send();
+  for (let i = 0; i < 190; i++) {
+    const approvedAt = new Date(s.clock.now + i + 1).toISOString();
+    await s.sends.put(`weekly.old-${i}`, { ...data, status: "sent", approvedAt });
+  }
+  for (const i of numbered) {
+    const campaign = `weekly.old-${i}`;
+    await s.deliveries.put(`${campaign}/${subscriber}`, { campaign, state: "sent", at: new Date(s.clock.now).toISOString() });
+  }
+  s.clock.now += 1000;
+}
+
+test("unsubscribing deletes records beyond the first 100 sends at once, where no task runs", async () => {
+  const s = await site({ cronMissing: true });
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  await longHistory(s, id, [135, 189]);
+  await s.unsubscribe(id);
+  assert.deepEqual(await deliveryFor(s, id), []);
+  assert.deepEqual(await s.queued(), []);
+});
+
+test("a queued cleanup takes a long history a page of sends at a time", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  await longHistory(s, id, [60, 135]);
+  s.fault.deliveries = true;
+  await s.unsubscribe(id);
+  s.fault.deliveries = false;
+  const left = async () => (await deliveryFor(s, id)).map((d) => d.data.campaign).filter((c) => c.startsWith("weekly.old-"));
+  for (const expected of [["weekly.old-135", "weekly.old-60"], ["weekly.old-135"], []]) {
+    s.fault.sendReads = 0;
+    await s.run();
+    // One to look for a send to work, and one page for the cleanup.
+    assert.equal(s.fault.sendReads, 2);
+    assert.deepEqual((await left()).sort(), expected);
+    assert.equal((await s.queued()).length, 1, "more sends to look at");
+  }
+  await s.run();
+  assert.deepEqual(await s.queued(), []);
+});
+
+test("queued cleanups wait while there is a send to work, even one that sends nothing", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  s.fault.deliveries = true;
+  await s.unsubscribe(id);
+  s.fault.deliveries = false;
+  s.clock.now += 60 * 60_000;
+  const { data } = await s.send();
+  // Its approved sender no longer matches, so the run pauses it and sends nothing.
+  const approved = { ...data.approved, from: { email: "other@example.com", name: "" } };
+  await s.sends.put("weekly.waiting", { ...data, approved, status: "sending", cursor: null, leaseUntil: 0 });
+  await s.run();
+  assert.equal((await s.sends.get("weekly.waiting")).status, "paused");
+  assert.equal((await s.queued()).length, 1);
+  await s.run();
+  assert.deepEqual(await deliveryFor(s, id), []);
+});
+
+test("the download shows a queued cleanup, and erasing removes it", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  s.fault.deliveries = true;
+  await s.unsubscribe(id);
+  s.fault.deliveries = false;
+  const at = new Date(s.clock.now).toISOString();
+  assert.deepEqual((await s.download(ONE)).deletionsWaiting, [{ newsletter: "all", unsubscribedAt: at }]);
+  assert.equal((await s.person("erase", ONE)).toast.message, "Erased.");
+  assert.deepEqual(await s.queued(), []);
+  assert.deepEqual((await s.download(ONE)).deletionsWaiting, []);
 });
