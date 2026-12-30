@@ -22,12 +22,13 @@ It can [preview a round-up, send a test and, once approved, send it to subscribe
 | Amazon SES, Postmark and Resend transports (tested only against a fake `fetch`) | |
 | [MCP tools](#mcp-tools) to prepare, preview and test-send the round-up | |
 | [Privacy policy text](#privacy-policy-text) written from the settings | |
+| [Subscribers in a Turso/libSQL database](#external-subscriber-database) (tried only against local SQLite) | |
 
 Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not been tried](#what-has-not-been-tried).
 
 ## Two providers
 
-- **Subscriber provider**: who holds the list. Today there is one, built in: EmDash's plugin storage, in whatever database your site uses. The code reaches it through a `SubscriberProvider` interface (signup, confirm, used-link check, unsubscribe, suppressions, the admin's list, purge; rules in [`test/subscriber-provider-contract.mjs`](test/subscriber-provider-contract.mjs)), but it is internal: a site cannot plug in another, and external databases and contact services are only planned. The interface will change as other providers are built.
+- **Subscriber provider**: who holds the list. Built in: EmDash's plugin storage, in whatever database your site uses, or an [external Turso/libSQL database](#external-subscriber-database). The code reaches the list through a `SubscriberProvider` interface (signup, confirm, used-link check, unsubscribe, suppressions, the admin's list, purge; rules in [`test/subscriber-provider-contract.mjs`](test/subscriber-provider-contract.mjs)), but it is internal: a site cannot plug in a provider of its own, and Postgres and contact services are only planned. The interface will change as other providers are built.
 - **Email transport**: who sends the email. You pass one or more into the plugin and choose in the admin.
 
 | Email transport | State |
@@ -235,6 +236,34 @@ The HTML form route instead redirects to `pagePath?result=` `check-email`, `inva
 The unsubscribe links are `pagePath?unsubscribe=...`. To build your own page, post a form to `/_emdash/api/plugins/emdash-newsletter/unsubscribe?token=...&from=page`, adding `&all=1` for every newsletter; it redirects to `pagePath?result=` `unsubscribed`, `unsubscribed-all`, `invalid-unsubscribe` or `unsubscribe-failed`. Without `from=page` a POST is answered 200, 400 or 503 and no redirect. To check a link and name its newsletter before a button is pressed, post `{ "token" }` as JSON to `unsubscribe-info`.
 
 To build your own confirmation page: the link is `pagePath?token=...`; post `token` as a form field, from a button, to `/_emdash/api/plugins/emdash-newsletter/confirm`. That redirects to `pagePath?result=confirmed`, `already-confirmed`, `invalid-link` or `unavailable`. To say before the button is pressed that a link was already used, post `{ "token" }` as JSON to the `token-status` route, which answers `{ "success": true, "data": { "used": true } }`, or `false` for `used`. Do not give that page `Referrer-Policy: no-referrer`: the browser then sends `Origin: null` and EmDash rejects the post.
+
+## External subscriber database
+
+The list can be kept in a [Turso](https://turso.tech)/libSQL database instead of your site's own, with [`@cultpodcasts/emdash-newsletter-sql`](packages/sql/README.md). **Tried only against local SQLite, never a Turso account or on Cloudflare.** Postgres is not built.
+
+Install the package and a libSQL client, and pass the store in the file where you [pass the transport](#2-pass-it-to-the-plugin). On Cloudflare, with the URL and token as Worker secrets:
+
+```ts
+import { createNewsletterPlugin, type NewsletterOptions } from "@cultpodcasts/emdash-newsletter";
+import { libsqlSubscriberStore } from "@cultpodcasts/emdash-newsletter-sql";
+import { sesTransport } from "@cultpodcasts/emdash-newsletter-ses";
+import { createClient } from "@libsql/client/web";
+import { env } from "cloudflare:workers";
+
+export const createPlugin = (options: NewsletterOptions) => {
+  const client = createClient({ url: env.NEWSLETTER_DATABASE_URL, authToken: env.NEWSLETTER_DATABASE_TOKEN });
+  return createNewsletterPlugin(options, { transports: [sesTransport()], subscriberStore: libsqlSubscriberStore(client) });
+};
+```
+
+- **Credentials** stay in your secrets and your own code. The plugin has no option or setting for them, and logs only the kind of a database error.
+- **The table** `newsletter_subscribers` is created on first use. Use a database of its own, or one where that name is free, and give the client the primary URL, not an embedded replica.
+- **What is in it** is what the [`subscribers` collection](#privacy-behaviour) would hold: addresses encrypted, under a keyed hash. The encryption key stays with the site, not in that database.
+- **What stays in your site's database:** settings, sends, delivery records (under the keyed hash), queued cleanups, the signup counter and the privacy texts.
+- **If it cannot be reached** (or does not answer within `timeoutMs`, 10 seconds), signup, confirmation and unsubscribing fail and say so, and a send waits. Nothing goes to the site's database instead.
+- **There is no moving yet.** While the site's own storage still holds any subscriber record, including an unsubscribed or bounced one, the external database is not used and signup, confirmation and unsubscribing are refused. So set it before the first signup. The scheduled purge still cleans what is left in the site's storage. Taking `subscriberStore` away again leaves the external list behind, **including who unsubscribed or bounced**, and nothing warns of that.
+- **Backups, export and uninstall** of the external database are yours: EmDash's do not cover it.
+- **Privacy text:** it says the list is in a database connected to for that purpose. The `privacy` option's `dataLocation` and `backupRetention` are about your site's database; say what you have checked about this one with `libsqlSubscriberStore(client, { dataLocation, backupRetention })`. It does not name the company hosting it, which your own policy should.
 
 ## Round-up preview, test and send
 
@@ -567,7 +596,7 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 
 - Cloudflare Workers, including the Cron Trigger and D1.
 - The "Already confirmed" check on opening a link in a running Astro site; the tests stand in for `locals.emdash`.
-- Postgres and libSQL. The plugin uses only EmDash's plugin storage and settings, so it is not tied to a database, but only SQLite has been run.
+- Postgres, and a real Turso database. The plugin uses EmDash's plugin storage and settings, so it is not tied to a database, but only SQLite has been run, for the site and for the [external subscriber database](#external-subscriber-database).
 - The MCP tools from a real agent or on a running site, and the admin screens for switching them on and making their token; the tests call EmDash's MCP endpoint in process.
 - Any real email service, including Amazon SES, Postmark and Resend, and their bounce and complaint reports.
 - A send on a running site, its scheduled task, and how long a batch takes against a real service.

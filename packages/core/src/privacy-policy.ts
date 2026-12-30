@@ -66,6 +66,19 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
   const days = Math.ceil(MAX_PENDING_MS / DAY_MS);
   // No link outlasts its request (builtin-subscribers.ts), and a repeated request's link lasts less.
   const hours = Math.min(confirmHours, Math.floor(MAX_PENDING_MS / HOUR_MS));
+  const { separate } = subscribers;
+  // `privacy.dataLocation` and `backupRetention` are about the site's database, which is not the
+  // only one when the list has its own.
+  const backups = separate
+    ? [
+        "Backups of these databases may still hold your details after they are deleted from the mailing list.",
+        separate.backupRetention && `Backups of the mailing list database are kept for ${separate.backupRetention}.`,
+        privacy.backupRetention && `Backups of this website's database are kept for ${privacy.backupRetention}.`,
+      ]
+    : [
+        "Backups of our database may still hold your details after they are deleted from the mailing list.",
+        privacy.backupRetention && `Backups are kept for ${privacy.backupRetention}.`,
+      ];
 
   return [
     {
@@ -100,7 +113,13 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
       blocks: [
         paragraph(
           subscribers.heldIn,
-          privacy.dataLocation && `That database is held in ${privacy.dataLocation}.`,
+          ...(separate
+            ? [
+                separate.dataLocation && `The mailing list database is held in ${separate.dataLocation}.`,
+                "The records of which newsletters were sent to you are kept in this website's own database.",
+                privacy.dataLocation && `This website's database is held in ${privacy.dataLocation}.`,
+              ]
+            : [privacy.dataLocation && `That database is held in ${privacy.dataLocation}.`]),
         ),
         ...(email
           ? [
@@ -129,9 +148,7 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
           "When you unsubscribe, we also delete our records of which finished newsletters were sent to you, for the newsletters you left; this may not happen at once. For a newsletter still being sent, paused or cancelled, we keep which one it was and whether it reached you, without the time, so that you are not sent it twice. That record is deleted if the sending later finishes, and can otherwise be kept without a set time limit.",
           "If your address is reported as unable to receive email, or a message as spam, we delete your address and keep the code, with the reason. The report itself does not delete our records of which newsletters were sent to you; you can ask us to erase them.",
           "We keep a copy of each newsletter we send. These copies contain no subscriber's address.",
-          privacy.backupRetention
-            ? `Backups of our database may still hold your details after they are deleted from the mailing list. Backups are kept for ${privacy.backupRetention}.`
-            : "Backups of our database may still hold your details after they are deleted from the mailing list.",
+          backups.filter(Boolean).join(" "),
         ),
       ],
     },

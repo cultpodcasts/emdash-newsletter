@@ -243,7 +243,7 @@ export async function previewRoundup(ctx: RouteContext, config: SignupConfig, ch
     status: existing?.status ?? null,
     approvable,
     blockers: approvable ? await blockers(ctx, config, draft) : [],
-    recipients: await ctx.storage["subscribers"]!.count({ status: "active" }),
+    recipients: await config.store(ctx).count({ status: "active" }),
   };
 }
 

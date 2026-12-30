@@ -131,6 +131,8 @@ export interface PurgeLimits {
 export interface SubscriberFacts {
   /** A whole sentence, in the site's voice. */
   heldIn: string;
+  /** Set when the list is in a database other than the site's: what is known about that one. */
+  separate?: { dataLocation?: string; backupRetention?: string };
 }
 
 export interface SubscriberProvider {
