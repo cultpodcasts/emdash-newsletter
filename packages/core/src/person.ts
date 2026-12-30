@@ -9,6 +9,7 @@
  *
  * Unsubscribing does this for them, without being able to fail: a little is done with the request,
  * and what is left, including an email that may be on its way, is queued for the scheduled task.
+ * Neither reads more than a fixed number of sends, so a long history costs no more queries.
  */
 import type { PluginContext, StorageCollection } from "emdash";
 import { LEASE_MS, type Delivery, type Send } from "./send.js";
@@ -21,13 +22,15 @@ const PAGE_SIZE = 50;
  * host may allow one request only about 50 (Cloudflare's free plan).
  */
 const REQUEST_RECORDS = 10;
-const RUN_RECORDS = 12;
+const RUN_RECORDS = 10;
+/** Pages of sends an unsubscribe request reads. A run reads one for each cleanup. */
+const REQUEST_SEND_PAGES = 2;
 /** Queued cleanups looked at in one run. */
 const RUN_CLEANUPS = 3;
 const RETRY_MS = 60_000;
 const RETRY_AFTER_ERROR_MS = 60 * 60_000;
 
-export const CLEANUP_INDEXES = ["due"];
+export const CLEANUP_INDEXES = ["due", "subscriber"];
 
 /** An unsubscribe whose records are still to be dealt with. */
 interface Cleanup {
@@ -37,6 +40,8 @@ interface Cleanup {
   /** When they unsubscribed: later records are from having subscribed again, and are left. */
   before: string;
   due: number;
+  /** Where the sends still to be looked at start; absent at the oldest. */
+  cursor?: string;
 }
 
 /** What is needed of a send, without the email it holds. */
@@ -50,10 +55,11 @@ interface SendRef {
   title: string;
 }
 
-async function allSends(ctx: PluginContext): Promise<SendRef[]> {
+/** Sends, oldest approval first: so many pages from a cursor, and where the rest start. */
+async function readSends(ctx: PluginContext, pages = Infinity, from?: string): Promise<{ sends: SendRef[]; next?: string }> {
   const sends = ctx.storage["sends"] as StorageCollection<Send>;
   const found: SendRef[] = [];
-  let cursor: string | undefined;
+  let cursor = from;
   do {
     const page = await sends.query({ orderBy: { approvedAt: "asc" }, limit: PAGE_SIZE, ...(cursor ? { cursor } : {}) });
     for (const { id, data } of page.items) {
@@ -62,9 +68,11 @@ async function allSends(ctx: PluginContext): Promise<SendRef[]> {
       found.push({ id, status, leaseUntil, approvedAt, newsletter, post, title });
     }
     cursor = page.hasMore ? page.cursor : undefined;
-  } while (cursor);
-  return found;
+  } while (cursor && --pages > 0);
+  return { sends: found, ...(cursor ? { next: cursor } : {}) };
 }
+
+const allSends = async (ctx: PluginContext) => (await readSends(ctx)).sends;
 
 const deliveriesIn = (ctx: PluginContext) => ctx.storage["deliveries"] as StorageCollection<Delivery>;
 
@@ -137,6 +145,7 @@ export async function eraseDeliveries(
   const deliveries = deliveriesIn(ctx);
   const erased: Erased = { deleted: 0, kept: 0, busy: 0, more: false };
   const later = ({ at }: Delivery) => !!at && Date.parse(at) > before;
+  const cut: { key: string; campaign: string }[] = [];
   for (const { key, send, delivery } of await deliveriesOf(ctx, subscribers, sends)) {
     if (later(delivery)) continue;
     const planned = fate(send, delivery, now);
@@ -155,17 +164,64 @@ export async function eraseDeliveries(
         const { campaign, state } = current.value;
         const { applied } = await deliveries.compareAndSet(key, current.revision, { campaign, state, cut: true });
         erased[applied ? "kept" : "busy"]++;
+        if (applied) cut.push({ key, campaign });
       } else erased[action === "busy" ? "busy" : "kept"]++;
     }
   }
+  const gone = await deleteIfSent(ctx, cut);
+  erased.kept -= gone;
+  erased.deleted += gone;
   return erased;
 }
 
-/** Erases everything of one person's, for the admin's "Erase their data". */
-export const eraseAll = async (ctx: PluginContext, subscribers: string[], now: number) =>
-  eraseDeliveries(ctx, subscribers, now, { sends: await allSends(ctx) });
+/**
+ * A send can finish while its record is being cut down, after it has deleted the cut records it
+ * found (send.ts), so it is looked at again. Returns how many were deleted.
+ */
+async function deleteIfSent(ctx: PluginContext, cut: { key: string; campaign: string }[]): Promise<number> {
+  const sends = ctx.storage["sends"] as StorageCollection<Send>;
+  let gone = 0;
+  for (let start = 0; start < cut.length; start += PAGE_SIZE) {
+    const batch = cut.slice(start, start + PAGE_SIZE);
+    const now = await sends.getMany([...new Set(batch.map(({ campaign }) => campaign))]);
+    const keys = batch.filter(({ campaign }) => now.get(campaign)?.status === "sent").map(({ key }) => key);
+    // It can never run again, so there is nothing a delete could undo.
+    if (keys.length) await deliveriesIn(ctx).deleteMany(keys);
+    gone += keys.length;
+  }
+  return gone;
+}
 
 const cleanupsIn = (ctx: PluginContext) => ctx.storage["cleanups"] as StorageCollection<Cleanup>;
+
+/** What is queued for these subscriber references. */
+async function queuedFor(ctx: PluginContext, subscribers: string[]) {
+  const found: { id: string; data: Cleanup }[] = [];
+  for (const subscriber of subscribers) {
+    // At most one for each newsletter, and one for all of them.
+    found.push(...(await cleanupsIn(ctx).query({ where: { subscriber }, limit: 100 })).items);
+  }
+  return found;
+}
+
+/** For the download: the unsubscribes whose records have not all been dealt with. */
+export async function cleanupsWaiting(ctx: PluginContext, subscribers: string[]) {
+  const found = await queuedFor(ctx, subscribers);
+  return found.map(({ data: { newsletter, before } }) => ({ newsletter: newsletter ?? "all", unsubscribedAt: before }));
+}
+
+/** Erases everything of one person's, for the admin's "Erase their data". */
+export async function eraseAll(ctx: PluginContext, subscribers: string[], now: number): Promise<Erased> {
+  const erased = await eraseDeliveries(ctx, subscribers, now, { sends: await allSends(ctx) });
+  // What is on its way is also taken up by the scheduled task.
+  if (erased.busy) await forgetDeliveries(ctx, subscribers, null, now);
+  else {
+    // Nothing is left that an earlier unsubscribe queued.
+    const queued = await queuedFor(ctx, subscribers);
+    if (queued.length) await cleanupsIn(ctx).deleteMany(queued.map(({ id }) => id));
+  }
+  return erased;
+}
 
 const inScope = (sends: SendRef[], newsletter: string | null) =>
   newsletter === null ? sends : sends.filter((send) => send.newsletter === newsletter);
@@ -185,24 +241,27 @@ export async function forgetDeliveries(
   now: number,
 ): Promise<void> {
   const allowed = { records: REQUEST_RECORDS };
-  let sends: SendRef[] | undefined;
+  let read: Awaited<ReturnType<typeof readSends>> | undefined;
   for (const subscriber of subscribers) {
     const key = `${subscriber}/${newsletter ?? "_all"}`;
+    const cleanup: Cleanup = { subscriber, newsletter, before: new Date(now).toISOString(), due: now };
     let queued: string | undefined;
     try {
       // Before the work, so that whatever stops the request, it is taken up again.
       const current = await cleanupsIn(ctx).getVersioned(key);
-      const cleanup: Cleanup = { subscriber, newsletter, before: new Date(now).toISOString(), due: now };
       const written = await cleanupsIn(ctx).compareAndSet(key, current?.revision ?? null, cleanup);
       if (written.applied) queued = written.revision;
     } catch (error) {
       failed(ctx, error);
     }
     try {
-      sends ??= await allSends(ctx);
-      const scope = { sends: inScope(sends, newsletter), before: now, allowed };
+      read ??= await readSends(ctx, REQUEST_SEND_PAGES);
+      const scope = { sends: inScope(read.sends, newsletter), before: now, allowed };
       const { busy, more } = await eraseDeliveries(ctx, [subscriber], now, scope);
-      if (queued && !busy && !more) await cleanupsIn(ctx).compareAndDelete(key, queued);
+      if (!queued || busy || more) continue;
+      // The task carries on from where this stopped.
+      if (read.next) await cleanupsIn(ctx).compareAndSet(key, queued, { ...cleanup, cursor: read.next });
+      else await cleanupsIn(ctx).compareAndDelete(key, queued);
     } catch (error) {
       failed(ctx, error);
     }
@@ -230,17 +289,17 @@ export async function runCleanups(ctx: PluginContext, now: number): Promise<void
     const cleanups = cleanupsIn(ctx);
     const { items } = await cleanups.query({ where: { due: { lte: now } }, orderBy: { due: "asc" }, limit: RUN_CLEANUPS });
     const allowed = { records: RUN_RECORDS };
-    let sends: SendRef[] | undefined;
     for (const { id } of items) {
       const current = await cleanups.getVersioned(id);
       if (!current) continue;
-      const { subscriber, newsletter, before } = current.value;
+      const { subscriber, newsletter, before, cursor } = current.value;
       try {
-        sends ??= await allSends(ctx);
+        const { sends, next } = await readSends(ctx, 1, cursor);
         const scope = { sends: inScope(sends, newsletter), before: Date.parse(before), allowed };
         const { busy, more } = await eraseDeliveries(ctx, [subscriber], now, scope);
-        if (!busy && !more) await cleanups.compareAndDelete(id, current.revision);
-        else await cleanups.compareAndSet(id, current.revision, { ...current.value, due: now + RETRY_MS });
+        if (busy || more) await cleanups.compareAndSet(id, current.revision, { ...current.value, due: now + RETRY_MS });
+        else if (next) await cleanups.compareAndSet(id, current.revision, { ...current.value, cursor: next, due: now });
+        else await cleanups.compareAndDelete(id, current.revision);
       } catch (error) {
         failed(ctx, error);
         // Put back, so that one that keeps failing does not hold up the others.
