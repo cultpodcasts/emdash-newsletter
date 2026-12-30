@@ -196,6 +196,17 @@ test("signup stores a pending subscriber and emails a link; confirming records c
   assert.equal(await s.confirm(token), ALREADY, "a token works once");
 });
 
+test("a made-up confirmation token causes no privacy text to be written", async () => {
+  const s = await site();
+  const written = async () =>
+    (await s.db.selectFrom("_plugin_storage").select("id").where("collection", "=", "policies").execute()).length;
+  for (const token of ["junk", "a".repeat(43)]) assert.equal(await s.confirm(token), INVALID);
+  assert.equal(await written(), 0);
+  await s.signup({ email: EMAIL });
+  assert.equal(await s.confirm(s.token()), CONFIRMED);
+  assert.equal(await written(), 2, "the version, and which one is current");
+});
+
 test("the database holds no address, plain address hash, IP address or token", async () => {
   const s = await site();
   await s.signup({ email: EMAIL }, "198.51.100.77");

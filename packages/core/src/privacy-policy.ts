@@ -13,7 +13,7 @@ import type { PluginContext, StorageCollection } from "emdash";
 import { sha256 } from "./crypto.js";
 import type { ResolvedOptions } from "./options.js";
 import { chosenTransport, type SignupConfig } from "./signup.js";
-import { MAX_PENDING_MS, DAY_MS } from "./subscribers.js";
+import { DAY_MS, HOUR_MS, MAX_PENDING_MS } from "./subscribers.js";
 import type { SubscriberFacts } from "./subscriber-provider.js";
 import type { EmailTransport, TransportPrivacyFacts } from "./transport.js";
 
@@ -64,6 +64,8 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
   const service = email?.name;
   const trackingOff = email?.facts.tracking === "off" || supplied?.trackingOff === true;
   const days = Math.ceil(MAX_PENDING_MS / DAY_MS);
+  // No link outlasts its request (builtin-subscribers.ts), and a repeated request's link lasts less.
+  const hours = Math.min(confirmHours, Math.floor(MAX_PENDING_MS / HOUR_MS));
 
   return [
     {
@@ -77,7 +79,8 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
         list(
           "your email address, stored encrypted;",
           "a code calculated from your address with a secret key, used to find your record;",
-          "which newsletters you chose, when you asked for and confirmed each, whether you used our signup form or sent the request another way, and which versions of the signup wording and of this privacy information applied;",
+          "when your address was first recorded;",
+          "which newsletters you chose, when you asked for and confirmed each, whether the request was sent as a web form or as data (JSON), and which versions of the signup wording and of this privacy information applied;",
           "what is needed to make your confirmation link work and to limit repeat emails, including when we recently emailed you;",
           "for each newsletter we send, whether it was sent to you, when, and if it failed, the type of error.",
         ),
@@ -120,11 +123,11 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
       heading: "How long we keep newsletter information",
       blocks: [
         list(
-          `A request to subscribe that you do not confirm is deleted within ${days} days. The confirmation link works for ${confirmHours} ${confirmHours === 1 ? "hour" : "hours"}.`,
+          `A request to subscribe that you do not confirm is deleted within ${days} days. The confirmation link works for at most ${hours} ${hours === 1 ? "hour" : "hours"}.`,
           "While you are subscribed, we keep your details until you unsubscribe or we remove you.",
           "If you unsubscribe from all newsletters, or we remove you, we delete your address and the rest of your mailing list entry, and keep the code calculated from your address, a label for the secret key used and a note not to email you. We keep these without a set time limit, and email you again only if someone signs your address up again: then we send a confirmation email, and you stay unsubscribed unless you confirm.",
           "When you unsubscribe, we also delete our records of which finished newsletters were sent to you, for the newsletters you left; this may not happen at once. For a newsletter still being sent, paused or cancelled, we keep which one it was and whether it reached you, without the time, so that you are not sent it twice. That record is deleted if the sending later finishes, and can otherwise be kept without a set time limit.",
-          "If your address is reported as unable to receive email, or a message as spam, we delete your address and keep the code, with the reason. Our records of which newsletters were sent to you remain until you ask us to erase them.",
+          "If your address is reported as unable to receive email, or a message as spam, we delete your address and keep the code, with the reason. The report itself does not delete our records of which newsletters were sent to you; you can ask us to erase them.",
           "We keep a copy of each newsletter we send. These copies contain no subscriber's address.",
           privacy.backupRetention
             ? `Backups of our database may still hold your details after they are deleted from the mailing list. Backups are kept for ${privacy.backupRetention}.`

@@ -440,7 +440,7 @@ const policy = await newsletterPrivacyPolicy(Astro.locals, Astro.url);
 
 The same is at `GET /_emdash/api/plugins/emdash-newsletter/privacy-policy`, which is public. Do not copy the text into a page by hand: it would not follow the settings.
 
-- **Version and date.** `version` changes whenever the text does, whether from a setting, an option or an upgrade of the plugin. `updatedAt` is when the plugin first produced this text, when asked for it or at a confirmation, which can be later than the change behind it. Show the later of it and your own policy's date.
+- **Version and date.** `version` changes whenever the text does, whether from a setting, an option or an upgrade of the plugin. `updatedAt` is when this text last became the current one, as the plugin noticed it: when asked for the text or at a confirmation, which can be later than the change behind it. Going back to an earlier text gives the same `version` with a new date. Show the later of it and your own policy's date.
 - **Consent records** keep, as `policyVersion`, the version that applied when the signup was confirmed. `?version=` returns that text. If it could not be produced then, the confirmation is kept without one, and the log says so.
 - **The email service** is the one chosen now. Someone who confirmed while another was chosen has that version on record.
 

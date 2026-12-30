@@ -138,7 +138,11 @@ test("the limits in the text are the configured ones", async () => {
   const s = await site({ options: { confirmHours: 1, newsletters: [{ id: "a", name: "One" }, { id: "b", name: "Two" }] } });
   const all = text(await s.policy());
   assert.match(all, /If you sign up to One and Two,/);
-  assert.match(all, /deleted within 7 days\. The confirmation link works for 1 hour\./);
+  assert.match(all, /deleted within 7 days\. The confirmation link works for at most 1 hour\./);
+
+  // No link lasts 168 hours: a request is deleted an hour short of 7 days.
+  const longest = await site({ options: { confirmHours: 168 } });
+  assert.match(text(await longest.policy()), /The confirmation link works for at most 167 hours\./);
 });
 
 test("an empty privacy fact fails the build", () => {

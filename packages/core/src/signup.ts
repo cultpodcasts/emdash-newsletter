@@ -21,7 +21,7 @@ export interface SignupConfig {
   /** Who holds the list. `request` replaces the clock and gives the keys that signup needs. */
   subscribers: (
     ctx: PluginContext,
-    request?: { now?: () => number; vaults?: Vault[]; policyVersion?: string },
+    request?: { now?: () => number; vaults?: Vault[]; policyVersion?: () => Promise<string | undefined> },
   ) => SubscriberProvider;
   now: () => number;
   sendTimeoutMs: number;
@@ -296,12 +296,14 @@ export async function isUsedToken(ctx: RouteContext, config: SignupConfig, token
 /** Confirms the signup a token belongs to. A token works once. */
 export async function confirm(ctx: RouteContext, config: SignupConfig, token: unknown): Promise<Confirmation> {
   if (typeof token !== "string") return "invalid-link";
-  let policyVersion: string | undefined;
-  try {
-    policyVersion = (await currentPolicy(ctx, config)).version;
-  } catch (error) {
-    // Consent is still recorded: losing the confirmation would be worse than losing the version.
-    ctx.log.error("newsletter privacy text could not be recorded", { error: errorName(error) });
-  }
-  return config.subscribers(ctx, policyVersion ? { policyVersion } : {}).confirm(token);
+  const policyVersion = async () => {
+    try {
+      return (await currentPolicy(ctx, config)).version;
+    } catch (error) {
+      // Consent is still recorded: losing the confirmation would be worse than losing the version.
+      ctx.log.error("newsletter privacy text could not be recorded", { error: errorName(error) });
+      return undefined;
+    }
+  };
+  return config.subscribers(ctx, { policyVersion }).confirm(token);
 }
