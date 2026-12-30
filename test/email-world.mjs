@@ -36,6 +36,7 @@ export const HOUR = 60 * MINUTE;
 export const DAY = 24 * HOUR;
 export const START = Date.parse("2030-01-01T00:00:00Z");
 export const POSTAL_ADDRESS = "1 Example Street, Exampletown";
+export const CONTACT = "hello@example.com";
 export const ADMIN_EMAIL = "admin@example.com";
 export const TEST_ADDRESS = "editor@example.org";
 export const PROVIDERS = ["ses", "postmark", "resend"];
@@ -342,6 +343,7 @@ export async function startSite({ provider = "ses", options = {}, settings = {},
     fromName: "Example News",
     testAddress: TEST_ADDRESS,
     postalAddress: POSTAL_ADDRESS,
+    contactDetails: CONTACT,
     ...Object.assign({}, ...Object.values(PROVIDER_SETTINGS)),
     ...settings,
   };

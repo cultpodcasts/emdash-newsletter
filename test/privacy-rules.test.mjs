@@ -14,6 +14,7 @@ import { openVaults } from "../packages/core/dist/vault.js";
 import {
   ADMIN_EMAIL,
   closeAfter,
+  CONTACT,
   DAY,
   linkIn,
   PLUGIN_ID,
@@ -468,16 +469,20 @@ test("N1 (CAN-SPAM) each newsletter says who sent it and from where, why, and ha
   assert.equal(roundup.subject, "The real title");
   for (const part of [roundup.text, roundup.html]) {
     assert.ok(part.includes(POSTAL_ADDRESS));
-    assert.ok(part.includes("Example News"));
+    assert.ok(part.includes(`Sent by Example News, ${POSTAL_ADDRESS}. Contact: ${CONTACT}`), part);
     assert.match(part, /You are receiving this because you subscribed/);
   }
 });
 
-test("N2 (CAN-SPAM) a newsletter cannot be approved without a postal address", async () => {
-  const s = await startSite({ settings: { postalAddress: undefined } });
-  await s.subscribe(READER);
-  await assert.rejects(s.approveRoundup(), /approval is not offered/);
-  assert.equal(s.emails(READER).length, 1);
+test("N2 (CAN-SPAM, CASL) a newsletter cannot be approved without a postal address and a contact", async () => {
+  for (const key of ["postalAddress", "contactDetails"]) {
+    const s = await startSite();
+    await s.subscribe(READER);
+    // Taken away after the signup, which needs them too (N8).
+    await s.access.set(key, "");
+    await assert.rejects(s.approveRoundup(), /approval is not offered/);
+    assert.equal(s.emails(READER).length, 1);
+  }
 });
 
 test("N3 every email to a subscriber links the privacy notice", async () => {
@@ -507,6 +512,47 @@ test("N4 (#43, #301) the public privacy text names the email service and says wh
     /ask us to erase it\. To ask, contact privacy@example\.org/,
   ]) {
     assert.match(text, fact);
+  }
+});
+
+const WITHDRAWAL = /You can withdraw your consent at any time/;
+const SENDER_LINE = `Sent by Example News, ${POSTAL_ADDRESS}. Contact: ${CONTACT}`;
+
+test("N6 (#321, CASL) the signup form is given who is asking, a postal address, a contact and the right to withdraw", async () => {
+  const s = await startSite();
+  // Anyone can read it, as the form's page is public.
+  const response = await s.request("signup-notice", { method: "GET" });
+  assert.equal(response.status, 200);
+  const { sender, text } = (await response.json()).data;
+  assert.deepEqual(sender, { name: "Example News", postalAddress: POSTAL_ADDRESS, contact: CONTACT });
+  assert.equal(text[0], SENDER_LINE);
+  assert.match(text[1], WITHDRAWAL);
+  // The plugin has no form of its own; the one it tells sites to use shows these.
+  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+  assert.match(readme.match(/<form method="post"[\s\S]*?<\/form>/)[0], /notice\.text\.map/);
+});
+
+test("N7 (#321, CASL) the confirmation and already-subscribed emails say the same", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  s.clock.now += DAY;
+  await s.signupForm(READER);
+  assert.equal(s.emails(READER).length, 2);
+  for (const message of s.emails(READER)) {
+    for (const part of [message.text, message.html]) {
+      assert.ok(part.includes(SENDER_LINE), message.subject);
+      assert.match(part, WITHDRAWAL);
+    }
+  }
+});
+
+test("N8 (#321, CASL) nobody is asked for consent while the postal address or contact is missing", async () => {
+  for (const key of ["postalAddress", "contactDetails"]) {
+    const s = await startSite({ settings: { [key]: undefined } });
+    assert.equal((await s.request("signup-notice", { method: "GET" })).status, 503);
+    assert.equal(await s.signupForm(READER), "/newsletter?result=unavailable");
+    assert.equal(s.emails().length, 0);
+    assert.deepEqual(await s.documents("subscribers"), []);
   }
 });
 

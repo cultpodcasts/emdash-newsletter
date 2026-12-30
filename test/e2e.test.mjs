@@ -2,7 +2,7 @@
 // person from the signup form, through what arrives in their mailbox, to what the admin does.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DAY, linkIn, POSTAL_ADDRESS, PROVIDERS, SITE, startSite } from "./email-world.mjs";
+import { CONTACT, DAY, linkIn, POSTAL_ADDRESS, PROVIDERS, SITE, startSite } from "./email-world.mjs";
 
 const READER = "reader@example.org";
 const OTHER = "other@example.org";
@@ -19,6 +19,8 @@ for (const provider of NEWSLETTER_PROVIDERS) {
     const confirmation = s.lastTo(READER);
     assert.equal(confirmation.provider, provider);
     assert.match(confirmation.subject, /Confirm your subscription to Example News/);
+    assert.ok(confirmation.text.includes(`Sent by Example News, ${POSTAL_ADDRESS}. Contact: ${CONTACT}`));
+    assert.match(confirmation.text, /You can withdraw your consent at any time/);
     assert.equal(await s.press(linkIn(confirmation, "token"), "Confirm"), "/newsletter?result=confirmed");
     assert.match((await s.open(linkIn(confirmation, "token"))).html, /Already confirmed/);
 
