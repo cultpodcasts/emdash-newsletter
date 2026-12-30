@@ -12,7 +12,7 @@ import type { RouteContext } from "emdash";
 import { banner, record, type Block } from "./blocks.js";
 import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
 import type { ResolvedOptions } from "./options.js";
-import { eraseAll, forgetAddress, forgetDeliveries, roundupsSentTo, type Erased } from "./person.js";
+import { cleanupsWaiting, eraseAll, forgetAddress, roundupsSentTo, type Erased } from "./person.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
 import type { Counts, Held, SubscriberProvider } from "./subscriber-provider.js";
 import { openVaults } from "./vault.js";
@@ -148,13 +148,15 @@ async function download(
   now: number,
 ): Promise<Response> {
   const [stored, notEmailed] = await Promise.all([subscribers.stored(address), subscribers.suppression(address)]);
+  const references = stored.map(({ subscriber }) => subscriber);
   const data = JSON.stringify(
     {
       address,
       exportedAt: new Date(now).toISOString(),
       notEmailed,
       list: stored.flatMap(({ record }) => (record ? [record] : [])),
-      roundups: await roundupsSentTo(ctx, stored.map(({ subscriber }) => subscriber)),
+      roundups: await roundupsSentTo(ctx, references),
+      deletionsWaiting: await cleanupsWaiting(ctx, references),
     },
     null,
     2,
@@ -190,8 +192,6 @@ async function erase(
   const references = (await subscribers.stored(address)).map(({ subscriber }) => subscriber);
   const erased: Erased = await eraseAll(ctx, references, now);
   const { deleted, kept, busy } = erased;
-  // What is on its way is also taken up by the scheduled task.
-  if (busy) await forgetDeliveries(ctx, references, null, now);
   // Never the address, or its hash.
   if (held || deleted || kept) ctx.log.info("newsletter subscriber data erased", { user: ctx.user?.id ?? null });
   const page = await detail(subscribers, options, address);

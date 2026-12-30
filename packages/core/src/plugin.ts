@@ -191,8 +191,9 @@ export function createNewsletterPlugin(
           if (event.name === PURGE_TASK) await config.subscribers(ctx).purge({ budgetMs: purgeBudgetMs });
           if (event.name === SEND_TASK) {
             const batch = await runSend(ctx, config);
-            // Only when no email went, so that the two do not share a host's limits.
-            if (!batch || batch.sent + batch.failed === 0) await runCleanups(ctx, config.now());
+            // Only when there was no send to work, so that the two do not share a host's limits: a
+            // batch that sends nothing can still have made many queries.
+            if (!batch) await runCleanups(ctx, config.now());
           }
         },
       },

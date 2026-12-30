@@ -311,7 +311,7 @@ Unsubscribing also deletes the person's [delivery records](#privacy-behaviour) f
 | Sending, paused or cancelled | Kept, cut to which send and how it ended (no time, no error), because it can still run and must not reach them twice, even if they sign up again. Deleted if the send later finishes |
 | An email that may be on its way | Left, and dealt with by a later run of the send task |
 
-The unsubscribe is recorded first and does not depend on this. The request itself changes at most 10 records; the rest, and whatever failed, is queued for the send task (`* * * * *`), which works through it in runs that send no email, so **during a long send it waits until the send finishes**. Where that task does not run (no Cron Trigger, see [batches and limits](#batches-and-limits)), what is left stays. Records of people who unsubscribed before this was added are not looked for; [erasing](#one-persons-data) removes them.
+The unsubscribe is recorded first and does not depend on this. The request itself looks at every send and changes at most 10 records; the rest, and whatever failed, is queued for the send task (`* * * * *`). That task works through the queue only in runs that find no send to work, so **while a send is going out it waits until the send finishes or pauses**, and takes a long history 50 sends at a time. EmDash may run it in the same invocation as the purge, so on a host with a low query limit a run can still fail; what failed is tried again an hour later. Where the task does not run (no Cron Trigger, see [batches and limits](#batches-and-limits)), what is left stays. Records of people who unsubscribed before this was added are not looked for; [erasing](#one-persons-data) removes them.
 
 ### Unsubscribing resets the email limits
 
@@ -357,7 +357,7 @@ In the admin, open **Plugins**, then **Subscribers**. It shows how many are conf
 
 **View** or **Look up** on the Subscribers page offers two buttons for one address, whether or not the list still holds it. Only a signed-in admin can use them. Check that the request is really from that person first. Both are logged with the user's id, not the address.
 
-**Show their data** shows, as JSON to copy into a file (EmDash's admin offers a plugin no file download): the list record (dates, status, consents, what is waiting, times of recent emails), whether and why it is not emailed, and each round-up recorded as sent or tried to them, with the outcome and time. It leaves out the confirmation token and its hashes. A long answer is split into parts.
+**Show their data** shows, as JSON to copy into a file (EmDash's admin offers a plugin no file download): the list record (dates, status, consents, what is waiting, times of recent emails), whether and why it is not emailed, each round-up recorded as sent or tried to them, with the outcome and time, and any unsubscribe whose delivery records are still queued. It leaves out the confirmation token and its hashes. A long answer is split into parts.
 
 **Erase their data** does what [Remove from the list](#subscriber-list) does, then erases all their delivery records, including after a bounce or complaint:
 
@@ -367,7 +367,7 @@ In the admin, open **Plugins**, then **Subscribers**. It shows how many are conf
 | Sending, paused or cancelled | Kept, cut to which send and how it ended (no time, no error), because it can still run and must not reach them twice |
 | An email that may be on its way | Left, and the admin is told to erase again in a few minutes. The send task also takes it up |
 
-It can be run again at any time, such as after a send finishes. It cannot be undone, and it never emails anyone.
+Once nothing is on its way, it also removes what earlier unsubscribes [queued](#delivery-records). It can be run again at any time, such as after a send finishes. It cannot be undone, and it never emails anyone.
 
 Neither covers:
 
@@ -389,14 +389,18 @@ In the admin, open **Plugins**, then **Suppressions**, and enter an address. It 
 
 ## What an API token can see
 
-A token with the `admin` scope (an API token or an OAuth token) gets counts, never an address or anything about one person. **Subscribers** shows it the three totals, **Suppressions** nothing, and it cannot look up, remove or lift. It keeps the Round-up page, approval included.
+A token with the `admin` scope (an API token or an OAuth token) gets counts from the plugin's pages, never an address. **Subscribers** shows it the three totals, **Suppressions** nothing, and it cannot look up, remove or lift. It keeps the Round-up page, approval included.
+
+Counts can still tell it one thing about an address it already has: whether the list knew it. Signing a new address up on the public form adds one to **Not confirmed yet**; signing up one that is already there, unsubscribed, bounced or complained does not. Reading the totals before and after shows which, though the address may then be emailed.
 
 The plugin decides this itself, as EmDash does not tell a route that a token was used: a request counts as a signed-in person's only with EmDash's `X-EmDash-Request: 1` header and no `Authorization` header of any kind. So a site that puts HTTP Basic authentication in front of its admin shows signed-in admins counts only too, as does running the plugin sandboxed.
 
 This stops a token reading the list through the plugin. It does **not** contain someone who holds an `admin` token and sets out to get the list, because EmDash lets that token:
 
 - invite a new admin, or add a passkey to its own user, and then sign in as a person;
-- change the email transport's settings, such as its API key, to an account of their own, then approve a send, which hands that account every recipient.
+- change the email transport's settings, such as its API key, to an account of their own. **The change applies at once, to every email from then on:** confirmation emails, with their links, as people sign up; a send already running, which **a key change does not pause** (only changing the transport or the sender does); and any send approved later, by a person or by the token itself. That account is handed each recipient.
+
+The plugin cannot prevent either; that needs a change in EmDash.
 
 Plugin storage, where the list is, is left out of EmDash's backups, exports and MCP tools as of 1.8.0, and addresses in it are encrypted. Treat an `admin` token as able to do anything an admin can.
 
@@ -480,7 +484,7 @@ The `subscribers` collection holds one document per address:
 
 After [unsubscribing from everything](#unsubscribing) the document holds only `status: "unsubscribed"` and which key was used, plus `reason` after a [bounce or complaint](#bounces-and-complaints), and `optedOut` if they had also unsubscribed. While [signing up again](#signing-up-again) it also holds what a waiting signup does, including the encrypted address.
 
-For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. [Unsubscribing](#delivery-records) and [erasing one person's data](#one-persons-data) delete them, as far as is safe. While some are still to be dealt with, the `cleanups` collection holds the keyed hash, the newsletter and when they unsubscribed.
+For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. [Unsubscribing](#delivery-records) and [erasing one person's data](#one-persons-data) delete them, as far as is safe. While some are still to be dealt with, the `cleanups` collection holds the keyed hash, the newsletter, when they unsubscribed and how far through the sends it has got.
 
 The `counters` collection holds one hourly total, and `policies` each version of the [privacy text](#privacy-policy-text). The plugin stores no names, IP addresses or open or click tracking.
 
