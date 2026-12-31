@@ -88,6 +88,8 @@ async function site({ settings = SETTINGS, transport, siteUrl = SITE, body = BOD
     published,
     draft,
     subscribers,
+    content,
+    sends: new PluginStorageRepository(db, PLUGIN_ID, "sends", plugin.storage.sends.indexes),
     load: () => admin({ type: "page_load", page: "/roundup" }),
     preview: (values = choice) => admin({ type: "form_submit", action_id: "preview", values }),
     sendTest: (value = choice) => admin({ type: "block_action", action_id: "send_test", value }),
@@ -231,4 +233,96 @@ test("Portable Text becomes nested lists, quotes and code, and unsafe links are 
   );
   assert.equal(text, "- one\n  1. inner\n- two\n\n1. first\n\n> said\n\n<script>\n\n[Part of this article is only on the website.]");
   assert.deepEqual(omitted, ["video"]);
+});
+
+const FILE = "/_emdash/api/media/file";
+const picture = (url, extra = {}) => ({ _type: "image", _key: crypto.randomUUID(), asset: { _ref: "01ABC", url }, ...extra });
+const render = (blocks) => renderPortableText(blocks, { url: (path) => SITE + path, articleUrl: `${SITE}/posts/week-1` });
+
+test("the post's images are in both versions of the email, with alt text, caption and link", async () => {
+  const s = await site({
+    body: [
+      para([span("Words")]),
+      picture(`${FILE}/01AAA.jpg`, { alt: 'A "court" <room>', caption: "Outside & in", width: 1600, height: 900 }),
+      picture(`${FILE}/01BBB.png`, { link: "/sources" }),
+    ],
+  });
+  const banners = (await s.preview()).blocks.filter((block) => block.type === "banner");
+  assert.equal(banners.find(({ title }) => title === "Left out of the email"), undefined);
+  assert.match(banners.find(({ title }) => title === "Images").description, /^2 images are loaded.*Without alt text: 1\./);
+  await s.sendTest();
+  const { html, text } = s.fake.sent[0].message;
+  assert.ok(
+    html.includes(
+      `<img src="${SITE}${FILE}/01AAA.jpg" alt="A &quot;court&quot; &lt;room&gt;" width="568" style="display:block;max-width:100%;height:auto;border:0">` +
+        `<p class="caption">Outside &amp; in</p>`,
+    ),
+    html,
+  );
+  assert.ok(html.includes(`<a href="${SITE}/sources"><img src="${SITE}${FILE}/01BBB.png" alt="" width="568"`), html);
+  assert.ok(text.includes(`[Image: A "court" <room>]\nOutside & in\n\n[Image] (${SITE}/sources)`), text);
+});
+
+test("an image is linked only as a plain https file of the website", () => {
+  const src = (block) => /<img src="([^"]*)"/.exec(render([block]).html)?.[1];
+  assert.equal(src(picture(`${FILE}/a.jpg#t=1`)), `${SITE}${FILE}/a.jpg`);
+  assert.equal(src(picture(`${SITE}${FILE}/a.jpg`)), `${SITE}${FILE}/a.jpg`);
+  assert.equal(src(picture('/pictures/a b".jpg')), `${SITE}/pictures/a%20b%22.jpg`);
+  // Without a stored address, from the file name, never from a bare media id.
+  assert.equal(src({ _type: "image", asset: { _ref: "01ABC", meta: { storageKey: "01KEY.webp" } } }), `${SITE}${FILE}/01KEY.webp`);
+  assert.equal(src({ _type: "image", asset: { _ref: "01KEY.webp" } }), `${SITE}${FILE}/01KEY.webp`);
+  for (const url of [
+    "javascript:alert(1)",
+    "data:image/png;base64,AAAA",
+    "http://news.example.com/a.jpg",
+    "https://other.example.net/a.jpg",
+    "https://news.example.com.evil.net/a.jpg",
+    "https://user@news.example.com/a.jpg",
+    "//other.example.net/a.jpg",
+    "/\\other.example.net/a.jpg",
+    "/\t/other.example.net/a.jpg",
+    "a.jpg",
+    `${FILE}/a.jpg?reader=1`,
+    `${FILE}/a.svg`,
+    "",
+  ]) {
+    const { html, text, omitted, images } = render([picture(url)]);
+    assert.ok(!html.includes("<img"), url);
+    assert.deepEqual([omitted, images.count], [["image"], 0], url);
+    assert.ok(text.includes("Part of this article is only on the website."), url);
+  }
+  // An unsafe link is dropped, and the image kept.
+  assert.ok(render([picture(`${FILE}/a.jpg`, { link: { href: "javascript:alert(1)" } })]).html.startsWith('<div class="image"><img '));
+});
+
+test("an image is no wider than the email, and a gallery's images are each included", () => {
+  const width = (extra) => / width="(\d+)"/.exec(render([picture(`${FILE}/a.jpg`, extra)]).html)[1];
+  assert.equal(width({}), "568");
+  assert.equal(width({ width: 2000 }), "568");
+  assert.equal(width({ width: 320 }), "320");
+  assert.equal(width({ width: 2000, displayWidth: 200 }), "200");
+  assert.equal(width({ width: '1"><script>' }), "568");
+  const gallery = { _type: "gallery", images: [picture(`${FILE}/a.jpg`), picture("https://other.example.net/b.jpg")] };
+  const { images, omitted } = render([gallery]);
+  assert.deepEqual([images, omitted], [{ count: 1, withoutAlt: 1 }, ["gallery"]]);
+});
+
+test("approval holds the previewed images: a changed one refuses it, and an approved copy keeps them", async () => {
+  const body = [para([span("Words")]), picture(`${FILE}/01AAA.jpg`)];
+  const s = await site({ body });
+  const change = () =>
+    s.content.update("posts", s.published.id, {
+      data: { title: "Weekly summary", content: [body[0], picture(`${FILE}/01BBB.jpg`)] },
+    });
+  const approval = async () =>
+    find(await s.preview(), "actions").elements.find(({ action_id }) => action_id === "approve").value;
+  const approve = (value) => s.admin({ type: "block_action", action_id: "approve", value });
+
+  const stale = await approval();
+  await change();
+  assert.match((await approve(stale)).toast.message, /changed since that preview/);
+  await approve(await approval());
+  await s.content.update("posts", s.published.id, { data: { title: "Weekly summary", content: [body[0]] } });
+  const [{ data }] = (await s.sends.query({})).items;
+  assert.ok(data.approved.content.html.includes(`${SITE}${FILE}/01BBB.jpg`));
 });
