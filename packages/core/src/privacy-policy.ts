@@ -50,6 +50,9 @@ const SUPPRESSION_GUIDANCE = {
   label: "ICO guidance: Respect people's preferences",
 };
 
+/** Whether `privacy.contact` holds an email address, rather than, say, the address of a web form. */
+const EMAIL_IN_TEXT = /[^\s@/]+@[^\s@/]+\.[^\s@/]+/;
+
 const paragraph = (...sentences: (string | false | undefined)[]): Extract<PolicyBlock, { type: "paragraph" }> => ({
   type: "paragraph",
   text: sentences.filter(Boolean).join(" "),
@@ -173,7 +176,7 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
         ),
         {
           ...paragraph(
-            "What we keep of an address that has unsubscribed, or been erased or removed, so that we do not email it, is a minimal suppression record: the code calculated from the address and the notes described above, not the address itself.",
+            "What we keep of an address that has unsubscribed from all newsletters, or been erased or removed, so that we do not email it, is a minimal suppression record: the code calculated from the address and the notes described above, not the address itself, unless that address is signed up again: then we keep it too until the request is confirmed or deleted.",
             "The UK Information Commissioner's Office says that such a record should hold only what is needed, and that there is no automatic right to be removed from a suppression list.",
           ),
           link: SUPPRESSION_GUIDANCE,
@@ -188,7 +191,10 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
           "Each newsletter we send has links to unsubscribe from it or from all of our newsletters. You do not need to sign in.",
           "You can also ask us for a copy of the information we hold about your address, or ask us to erase it.",
           privacy.contact && `To ask, contact ${privacy.contact}.`,
-          "Make your request by email from the address you signed up with: we use that address to check that the request is yours.",
+          // Not said to be by email where the site gives no email address to write to.
+          privacy.contact && EMAIL_IN_TEXT.test(privacy.contact)
+            ? "Make your request by email from the address you signed up with: we use that address to check that the request is yours."
+            : "We use the address you signed up with to check that a request is yours.",
         ),
         paragraph("Erasing your information does not remove:"),
         list(

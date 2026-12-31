@@ -1,7 +1,6 @@
 // The written privacy and email rules, each as a test named after it, against a running site in the
 // fake email world (email-world.mjs). docs/compliance-matrix.md says which regulation asks for what,
 // and what no test here can check. A rule's number in that document starts the test's name.
-//
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -678,15 +677,47 @@ test("N5 (#301) the privacy text says delivery records go after 30 days, and how
   );
 });
 
+test("N5 (#301) a request is not said to be by email where the site gives no email address", async () => {
+  for (const contact of [undefined, "us through the form at https://example.org/contact", "https://example.org/@newsroom"]) {
+    const s = await startSite({ options: { privacy: { contact } } });
+    const text = policyText(await privacyPolicy(s));
+    assert.match(text, /We use the address you signed up with to check that a request is yours\./, contact);
+    assert.doesNotMatch(text, /by email/, contact);
+  }
+});
+
 test("N12 (#318) an unsubscribed or erased address is said to be kept as a minimal suppression record, linking the ICO", async () => {
   const s = await startSite();
   const { sections } = await privacyPolicy(s);
   const block = sections.flatMap(({ blocks }) => blocks).find(({ link }) => link);
-  assert.match(block.text, /unsubscribed, or been erased or removed, .* is a minimal suppression record/);
+  assert.match(block.text, /unsubscribed from all newsletters, or been erased or removed, .* is a minimal suppression record/);
+  assert.match(block.text, /not the address itself, unless that address is signed up again: then we keep it too until/);
   assert.equal(
     block.link.url,
     "https://ico.org.uk/for-organisations/direct-marketing-and-privacy-and-electronic-communications/direct-marketing-guidance/respect-peoples-preferences",
   );
+});
+
+test("N12 (#318) the address is kept after leaving one of two newsletters, or signing up again, as the text allows", async () => {
+  const s = await startSite();
+  await s.subscribe(READER, ["weekly", "extra"]);
+  await s.subscribe(OTHER);
+  const roundups = await s.sendRoundup();
+  const to = (email) => roundups.find((message) => message.to === email);
+
+  await s.oneClick(to(READER));
+  assert.ok((await recordFor(s, READER)).email, "one of two left: still subscribed, so not a suppression record");
+
+  await s.oneClick(to(OTHER));
+  assert.equal((await recordFor(s, OTHER)).email, undefined, "all left: the address has gone");
+  s.clock.now += DAY;
+  await s.signupForm(OTHER);
+  const waiting = await recordFor(s, OTHER);
+  assert.equal(waiting.status, "unsubscribed");
+  assert.ok(waiting.email, "signed up again and not confirmed: the address is held with the record");
+  s.clock.now += 8 * DAY;
+  await s.purge();
+  assert.equal((await recordFor(s, OTHER)).email, undefined, "and gone once the request is deleted");
 });
 
 test("N13 (#318, Swiss FADP art. 19(4)) the countries data is sent to and the safeguard are named as the site gives them", async () => {

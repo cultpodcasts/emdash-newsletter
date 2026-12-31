@@ -27,7 +27,7 @@ The codes start the names of the tests in [`test/privacy-rules.test.mjs`](../tes
 | #321, Jon's ruling | A site may switch CASL off: signup and approval then need no contact, and CASL's details are left out. CAN-SPAM's postal address (while that is on) and unsubscribing still hold | N9, N11 | Met. **With it off, the site does not meet CASL for Canadian recipients**, and the CASL rows above do not apply |
 | #321, Jon's ruling | A site may switch CAN-SPAM off: newsletters can then go without a postal address, unless CASL needs one. The sender's name and unsubscribe links stay | N11 | Met. **With it off, the site does not meet CAN-SPAM for US recipients**, and the CAN-SPAM rows here do not apply |
 | GDPR art. 13; PECR; LGPD art. 9 | People are told what is kept, why and for how long | N3, N4 | Met for the facts tested |
-| Decision #301 | The notice gives the 30-day record retention and how a requester is checked | N5 | Met in the text. Checking the requester is the site's to do |
+| Decision #301 | The notice gives the 30-day record retention and how a requester is checked | N5 | Met in the text. It says requests come by email only where `privacy.contact` holds an email address. Checking the requester is the site's to do |
 | #318, Jon's ruling (ICO guidance) | The notice says what is kept of an unsubscribed or erased address is a minimal suppression record, and links the ICO | N12 | Met. The site's page has to show the link |
 | Swiss FADP art. 19(4) | The countries data is sent to, and the safeguard, are named | N13 | Met only where the site gives them. **None are given by default** |
 | Swiss FADP art. 25 | A person's copy of their data says how long it is kept | A1 | Met for the retention periods |

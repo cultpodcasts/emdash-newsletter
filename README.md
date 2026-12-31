@@ -540,8 +540,8 @@ privacy: {
 - the send task runs, or some delivery records [stay after unsubscribing](#delivery-records) and none are deleted [after 30 days](#after-30-days), though the text says they are;
 - the email service has been set up to post [bounce and complaint reports](#bounces-and-complaints): the text mentions them once their setting is filled in;
 - with a transport of your own, what it says about tracking;
-- you take requests for a copy or erasure by email, and check each is from the person through the address they signed up with. The text says you do; the plugin cannot do it for you;
-- the `contact` you give can receive that email;
+- you check that each request for a copy or erasure is from the person, through the address they signed up with. The text says you do; the plugin cannot do it for you;
+- `contact` is an email address if requests are to come by email: only then does the text say to write by email from that address. With a web form, or none, it says only how you check;
 - **for Switzerland** (FADP art. 19(4)), `transferCountries` and, where needed, `transferSafeguards` are filled in. Without them the text names no country.
 
 A transport can declare facts with `privacyFacts(settings)`, given its settings except secrets: `{ region?, tracking?: "off" }`. SES declares both, Postmark tracking; Resend has no per-message tracking switch, so declares nothing.
