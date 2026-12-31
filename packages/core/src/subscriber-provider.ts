@@ -20,6 +20,8 @@
  *   `emailsPerAddressPerDay` times a day; after a failed send it may be tried again in a minute.
  *   Both count only since the address was last reduced to its keyed hash (unsubscribing from
  *   everything, a bounce or complaint, or a re-signup that expired), which starts them again;
+ * - an attempt is not taken as sent until `sent` is called. One not reported either way holds back
+ *   other requests for a minute without reporting a failure, and is then treated as failed;
  * - whether a signup is held back, and `lastSendFailed`, depend only on earlier signups and sends,
  *   never on whether the address is subscribed, so the form does not say who is;
  * - each confirmed newsletter keeps its proof of consent (a `Consent`);
@@ -48,8 +50,10 @@ export interface SignupInput {
   source: SignupSource;
 }
 
-/** Lets a provider shorten the wait before the next attempt. */
+/** Tells a provider how the attempt went. */
 interface Sendable {
+  /** Called once the email has been sent, or is to be answered as if it had. */
+  sent(): Promise<void>;
   /** Called if the email could not be sent. The attempt still counts and the link stays valid. */
   sendFailed(): Promise<void>;
 }

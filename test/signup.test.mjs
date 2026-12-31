@@ -984,6 +984,7 @@ test("a recipient the email service suppresses is answered as if the email had g
   });
   const s = await site({ transports: [fake] });
   for (let n = 0; n < 2; n++) assert.equal((await s.signup({ email: "reader@example.org" })).success, true);
+  assert.equal((await s.all())[0].unsent, undefined, "recorded as sent, so it is not tried again as if lost");
   assert.ok(s.logs.some((line) => line.startsWith("warn") && line.includes("suppresses the recipient")));
   assert.ok(!s.logs.join("\n").includes("reader@example.org"));
 });

@@ -216,6 +216,15 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
     if (decision.lastSendFailed) throw sendFailed();
     return;
   }
+  // The email has gone, so a failure here must not fail the signup. The attempt stays marked unsent,
+  // which at worst allows the email to be sent again.
+  const recordSent = async () => {
+    try {
+      await decision.sent();
+    } catch (error) {
+      ctx.log.warn("newsletter email sent but not recorded", { error: errorName(error) });
+    }
+  };
   try {
     if (decision.action === "already-subscribed") {
       const { message, headers } = await alreadySubscribed(
@@ -242,12 +251,14 @@ export async function signup(ctx: RouteContext, config: SignupConfig, request: S
     // would show which addresses are suppressed, such as one that unsubscribed there.
     if ((error as { suppressedRecipient?: unknown } | null)?.suppressedRecipient === true) {
       ctx.log.warn("newsletter email not sent: the email service suppresses the recipient", { error: errorName(error) });
+      await recordSent();
       return;
     }
     await decision.sendFailed();
     ctx.log.error("newsletter email failed", { error: errorName(error) });
     throw sendFailed();
   }
+  await recordSent();
 }
 
 /** The email to someone who already has what they asked for, with the ways to stop it. */

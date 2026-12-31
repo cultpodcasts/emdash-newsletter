@@ -18,7 +18,10 @@ import {
 } from "./subscribers.js";
 import type { Vault } from "./vault.js";
 
-/** How soon a send that failed may be tried again. */
+/**
+ * How soon a send that failed may be tried again. Also how long one not yet known to have been sent
+ * is taken to be on its way, which is well beyond the time allowed for sending it.
+ */
 const RETRY_AFTER_FAILURE_MS = 60_000;
 
 /** The address's document, looked for under every key so that adding a key does not duplicate it. */
@@ -35,6 +38,13 @@ async function findRecord(subscribers: SubscriberStore, vaults: Vault[], email: 
 /** Whether this token has already confirmed something, and its link would not yet have expired. */
 const usedBy = (record: SubscriberDocument, tokenHash: string, now: number) =>
   record.status !== "unsubscribed" && record.usedTokenHash === tokenHash && (record.usedTokenExpiresAt ?? 0) > now;
+
+/** A record once its latest email is known to have gone. */
+const asSent = <T extends SubscriberDocument>(record: T): T => {
+  const copy = { ...record };
+  delete copy.unsent;
+  return copy;
+};
 
 /** Which report counts if records under different keys give different ones. */
 const REPORTS: Report[] = ["complaint", "bounce"];
@@ -240,14 +250,18 @@ export function builtinSubscribers(
           sendFailed: false,
         };
         const recent = stored.emailTimes.filter((time) => time > asOf - DAY_MS);
-        const gap = stored.sendFailed ? RETRY_AFTER_FAILURE_MS : options.resendMinutes * 60_000;
+        // Still marked unsent: on its way to another request, or lost, such as when this record was
+        // written after that request had given up on the database. After a while, treated as failed.
+        const onItsWay = !!stored.unsent && recent.some((time) => time > asOf - RETRY_AFTER_FAILURE_MS);
+        const failed = stored.sendFailed || (!!stored.unsent && !onItsWay);
+        const gap = failed || onItsWay ? RETRY_AFTER_FAILURE_MS : options.resendMinutes * 60_000;
         const cooling = recent.some((time) => time > asOf - gap);
         // A newsletter not mentioned yet is worth an email even this soon; otherwise it would be lost.
         if (
           recent.length >= options.emailsPerAddressPerDay ||
           (cooling && requested.every((newsletter) => stored.asked.includes(newsletter)))
         ) {
-          return { action: "none", lastSendFailed: stored.sendFailed };
+          return { action: "none", lastSendFailed: failed };
         }
 
         const next: Subscriber = {
@@ -256,6 +270,7 @@ export function builtinSubscribers(
           emailTimes: [...recent, asOf],
           asked: cooling ? [...new Set([...stored.asked, ...requested])] : requested,
           sendFailed: false,
+          unsent: true,
         };
         let send: { action: "already-subscribed"; subscriber: string } | { action: "confirm"; token: string; newsletters: string[]; expiresAt: number };
         const wanted = requested.filter((newsletter) => !stored.subscriptions[newsletter]);
@@ -302,7 +317,11 @@ export function builtinSubscribers(
           ...send,
           // The message may still arrive, so its link and the attempt stay; only the retry comes sooner.
           async sendFailed() {
-            await subscribers.compareAndSet(id, written.revision, { ...document, sendFailed: true });
+            await subscribers.compareAndSet(id, written.revision, { ...asSent(document), sendFailed: true });
+          },
+          // A record changed since is left alone: whatever changed it has its own say.
+          async sent() {
+            await subscribers.compareAndSet(id, written.revision, asSent(document));
           },
         };
         return decision;
@@ -333,7 +352,8 @@ export function builtinSubscribers(
           subscriptions[newsletter] = { ...request, confirmedAt, ...(version ? { policyVersion: version } : {}) };
         }
         const written = await subscribers.compareAndSet(match.id, current.revision, {
-          ...record,
+          // The link was opened, so its email arrived.
+          ...asSent(record),
           ...NO_PENDING,
           usedTokenHash: tokenHash,
           usedTokenExpiresAt: record.tokenExpiresAt,
