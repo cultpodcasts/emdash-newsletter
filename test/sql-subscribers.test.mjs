@@ -246,6 +246,48 @@ test("plugin on libSQL: signups are kept there, and a round-up run twice at once
   assert.equal(await store.count({ status: "unsubscribed" }), 1);
 });
 
+/** Writes that work until the given one, from which the database is gone. */
+const failingFrom = (store, first) => {
+  let writes = 0;
+  return async (...args) => {
+    if (++writes >= first) throw new Error("gone");
+    return store.compareAndSet(...args);
+  };
+};
+
+/** A store whose chosen write is made, and then not answered. */
+const losingAnswer = (store, lost) => {
+  let writes = 0;
+  return {
+    ...store,
+    async compareAndSet(...args) {
+      const result = await store.compareAndSet(...args);
+      if (++writes === lost) throw Object.assign(new Error("the database did not answer in time"), { name: "TimeoutError" });
+      return result;
+    },
+  };
+};
+
+test("plugin on libSQL: a signup written but not answered is not taken as emailed, and a retry sends it", async () => {
+  const store = libsqlSubscriberStore(connect());
+  const s = await site(losingAnswer(store, 1));
+  assert.equal((await s.signup(EMAIL)).status, 503);
+  assert.equal(s.fake.sent.length, 0);
+  assert.equal(await store.count({ status: "pending" }), 1, "the write landed");
+
+  s.clock.now += 60_000;
+  assert.ok((await s.signup(EMAIL)).success);
+  assert.equal(s.fake.sent.length, 1, "well within resendMinutes");
+});
+
+test("plugin on libSQL: an email that went but could not be recorded as sent is still answered as sent", async () => {
+  const store = libsqlSubscriberStore(connect());
+  const s = await site({ ...store, compareAndSet: failingFrom(store, 2) });
+  assert.ok((await s.signup(EMAIL)).success);
+  assert.equal(s.fake.sent.length, 1);
+  assert.ok(s.logs.some((line) => line.includes("sent but not recorded")));
+});
+
 test("plugin on libSQL: an unreachable database fails signup, with nothing kept or sent and no detail logged", async () => {
   const secret = "libsql://secret-host.example?authToken=secret";
   const down = libsqlSubscriberStore({ execute: () => Promise.reject(new Error(`cannot reach ${secret}`)) });

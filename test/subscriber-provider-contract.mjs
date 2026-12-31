@@ -40,12 +40,13 @@ export function subscriberProviderContract(name, create) {
       await body({ provider, clock, options, signup, held, consent });
     });
 
-  /** A decision to send a confirmation link. */
-  const link = async (decision) => {
+  /** A decision to send a confirmation link, reported as sent unless `report` says not yet. */
+  const link = async (decision, { report = true } = {}) => {
     const made = await decision;
     assert.equal(made.action, "confirm");
     // The confirmation page refuses anything else.
     assert.match(made.token, /^[A-Za-z0-9_-]{43}$/);
+    if (report) await made.sent();
     return made;
   };
 
@@ -111,7 +112,7 @@ export function subscriberProviderContract(name, create) {
   });
 
   contract("a failed send is remembered and can be tried again after a minute", async (s) => {
-    const first = await link(s.signup());
+    const first = await link(s.signup(), { report: false });
     await first.sendFailed();
     s.clock.now += MINUTE - 1;
     assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: true });
@@ -119,6 +120,38 @@ export function subscriberProviderContract(name, create) {
     const again = await link(s.signup());
     assert.equal(again.token, first.token);
     assert.equal(await s.provider.confirm(first.token), "confirmed", "the email may have arrived");
+  });
+
+  // As when the signup is recorded but the caller never hears so, and nothing is sent (#314).
+  contract("an attempt never reported sent is not taken as sent, and is tried again after a minute", async (s) => {
+    const first = await link(s.signup(), { report: false });
+    s.clock.now += MINUTE - 1;
+    // It may still be on its way to another request, so no failure is reported.
+    assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: false });
+    s.clock.now += 1;
+    const again = await link(s.signup(), { report: false });
+    assert.equal(again.token, first.token);
+    await again.sent();
+    s.clock.now += MINUTE;
+    assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: false }, "once sent, the resend gap applies");
+  });
+
+  contract("with the day's limit used up by attempts never reported sent, a failure is reported", async (s) => {
+    for (let n = 0; n < s.options.emailsPerAddressPerDay; n++) {
+      s.clock.now += MINUTE;
+      await link(s.signup(), { report: false });
+    }
+    s.clock.now += MINUTE - 1;
+    assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: false });
+    s.clock.now += 1;
+    assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: true });
+  });
+
+  contract("a link that is opened shows its email arrived, though it was never reported sent", async (s) => {
+    const first = await link(s.signup(), { report: false });
+    await s.provider.confirm(first.token);
+    s.clock.now += MINUTE;
+    assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: false });
   });
 
   contract("held-back answers do not show who is subscribed", async (s) => {
@@ -334,7 +367,7 @@ export function subscriberProviderContract(name, create) {
 
   contract("signing up again is held to the same limits", async (s) => {
     await departed(s);
-    const first = await link(s.signup());
+    const first = await link(s.signup(), { report: false });
     assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: false });
     await first.sendFailed();
     assert.deepEqual(await s.signup(), { action: "none", lastSendFailed: true });

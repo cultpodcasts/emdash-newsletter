@@ -285,7 +285,7 @@ export const createPlugin = (options: NewsletterOptions) => {
   - the external database has to be reachable to know which of these it is; if it is not, they are refused too;
   - the scheduled purge still deletes what was never confirmed, in both.
 - **Taking `subscriberStore` away** leaves the external list behind, **including who unsubscribed or bounced**, and nothing warns of that.
-- **A write that lands after the timeout** (or whose answer is lost) leaves a signup recorded although no email was sent. The visitor sees an error, but trying again within `resendMinutes` shows "check your email" for an email that was never sent, and the attempt counts towards the daily limit. After that the same link is sent.
+- **A write that lands after the timeout** (or whose answer is lost) leaves a signup recorded although no email was sent. The visitor sees an error. The record is not marked as sent, so trying again a minute or more later sends the same link. Within that minute it cannot be told from a simultaneous request whose email is on its way, so it is answered "check your email". The attempt counts towards the daily limit.
 - **Backups, export and uninstall** of the external database are yours: EmDash's do not cover it.
 - **Privacy text:** it says the list is in a database connected to for that purpose. The `privacy` option's `dataLocation` and `backupRetention` are about your site's database; say what you have checked about this one with `libsqlSubscriberStore(client, { dataLocation, backupRetention })`. It does not name the company hosting it, which your own policy should.
 
@@ -547,7 +547,7 @@ The `counters` collection holds one hourly total, and `policies` each version of
 - New, waiting and subscribed addresses get the same answer, so the form does not say who is subscribed. A subscribed address gets an "already subscribed" email instead of a link. A request held back by the resend limits answers faster, which can show that the address was emailed recently. The same is true of an address that bounced or complained. One that unsubscribed is answered like a new one.
 - Confirming takes a button press, so a mail scanner that only opens links confirms nothing.
 - Tokens are random and work once; using one again changes nothing. A resend carries the same link; asking for more newsletters, or new consent wording, makes a new link and the old one stops working, even if the new email fails to send.
-- A transport has 10 seconds to answer. A failed send counts towards the limits and can be retried after a minute. Until then, and once the daily limit is used up, the answer is `SEND_FAILED` (on the form, `unavailable`), not "check your email". The exception is a recipient the email service itself suppresses, answered as sent.
+- A transport has 10 seconds to answer. A failed send counts towards the limits and can be retried after a minute; so can an attempt never recorded as sent. After a failed send, the answer until then, and once the daily limit is used up, is `SEND_FAILED` (on the form, `unavailable`), not "check your email". The exception is a recipient the email service itself suppresses, answered as sent. An attempt never recorded as sent, which includes an email that went but could not be recorded, gets `SEND_FAILED` too once a minute has passed and the daily limit is used up.
 
 ### Changing the key
 

@@ -56,6 +56,11 @@ export interface Subscriber {
   /** Newsletters named by signups emailed within the current resend gap. */
   asked: string[];
   sendFailed: boolean;
+  /**
+   * Set when an attempt to send is recorded, and removed once it is known to have been sent. Its time
+   * is the last of `emailTimes`. Absent on records written before this was kept.
+   */
+  unsent?: true;
 }
 
 /** Why the email service says to stop emailing an address. */
@@ -64,7 +69,7 @@ export type Report = "bounce" | "complaint";
 /** What a signup keeps while it waits to be confirmed, for someone who had unsubscribed. */
 export type Resubscription = Pick<
   Subscriber,
-  "email" | "createdAt" | "updatedAt" | "pending" | "pendingSince" | "tokenHash" | "token" | "tokenExpiresAt" | "emailTimes" | "asked" | "sendFailed"
+  "email" | "createdAt" | "updatedAt" | "pending" | "pendingSince" | "tokenHash" | "token" | "tokenExpiresAt" | "emailTimes" | "asked" | "sendFailed" | "unsent"
 >;
 
 /**
