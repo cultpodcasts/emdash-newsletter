@@ -37,6 +37,15 @@ export interface DeliveryRecords {
    * any is left, or if moving failed: until then they are not all to be found. Never throws.
    */
   settled(now: number, pages?: number): Promise<boolean>;
+  /** The kind of error that stopped the last `settled`. Absent while records are only still on their way. */
+  readonly failure: string | undefined;
+  /** Whether the records are in a separate database, not the site's own storage. */
+  apart(): Promise<boolean>;
+  /**
+   * Deletes positions that no send holds, left by a run that stopped before saving its send. Never
+   * throws.
+   */
+  sweepPositions(now: number): Promise<void>;
   /** The place in the list that a send's `cursor` stands for. */
   position(saved: string | null): Promise<string | null>;
   /** Keeps a place in the list, and gives what the send is to hold as its `cursor`. */
@@ -48,6 +57,8 @@ export interface DeliveryRecords {
 /** What a send holds in place of a position kept in the separate database. It names nobody. */
 const REFERENCE = "ref:";
 const PAGE_SIZE = 100;
+/** Longer than one mover takes. */
+const MOVE_LEASE_MS = 2 * 60_000;
 
 const stored = <T>(ctx: PluginContext, name: string) => ctx.storage[name] as StorageCollection<T>;
 
@@ -57,6 +68,9 @@ export function siteRecords(ctx: PluginContext): DeliveryRecords {
     deliveries: stored<Delivery>(ctx, "deliveries"),
     cleanups: stored<Cleanup>(ctx, "cleanups"),
     settled: async () => true,
+    failure: undefined,
+    apart: async () => false,
+    sweepPositions: async () => {},
     // One kept in a separate database that has since been taken away: the send starts the list again,
     // where its delivery records and approval time still decide who is owed it.
     position: async (saved) => (saved?.startsWith(REFERENCE) ? null : saved),
@@ -133,6 +147,65 @@ export function separateRecords(
     } while (cursor);
   };
 
+  /**
+   * One mover at a time: a second one, holding a page it read before the first finished, would put
+   * back a record erased since. Null while another has the turn, or gives what ends this one.
+   */
+  const takeTurn = async (now: number) => {
+    const turns = stored<{ until: number }>(ctx, "counters");
+    const held = await turns.getVersioned("moving-records");
+    if (held && held.value.until > now) return null;
+    const taken = await turns.compareAndSet("moving-records", held?.revision ?? null, { until: now + MOVE_LEASE_MS });
+    if (!taken.applied) return null;
+    return async () => {
+      try {
+        await turns.compareAndDelete("moving-records", taken.revision);
+      } catch {
+        // It runs out by itself.
+      }
+    };
+  };
+
+  /**
+   * Marks the sends whose records are about to move, so that they are not expired from the site's
+   * storage should the separate database be taken away. False if one is being worked.
+   */
+  const markApart = async (campaigns: string[], now: number) => {
+    const sends = stored<Send>(ctx, "sends");
+    for (const [id, send] of await sends.getMany(campaigns)) {
+      if (send.recordsApart) continue;
+      const current = await sends.getVersioned(id);
+      if (!current || current.value.recordsApart) continue;
+      if (current.value.leaseUntil > now) return false;
+      if (!(await sends.compareAndSet(id, current.revision, { ...current.value, recordsApart: true })).applied) return false;
+    }
+    return true;
+  };
+
+  const move = async (now: number, pages: number) => {
+    let left = pages;
+    for (const [name, target] of [["deliveries", deliveries], ["cleanups", cleanups]] as const) {
+      const mine = stored<object>(ctx, name);
+      let more = true;
+      while (more) {
+        const page = await mine.query({ limit: PAGE_SIZE });
+        if (!page.items.length) break;
+        if (left-- <= 0) return false;
+        if (name === "deliveries") {
+          const campaigns = new Set(page.items.map(({ data }) => (data as Delivery).campaign));
+          if (!(await markApart([...campaigns], now))) return false;
+        }
+        // Copied before it is deleted, so that it is always in one of them.
+        await target.insertMany(page.items);
+        await mine.deleteMany(page.items.map(({ id }) => id));
+        more = page.hasMore;
+      }
+    }
+    return true;
+  };
+
+  let failure: string | undefined;
+
   return {
     deliveries: through<Delivery>(async () =>
       (await heldHere()) ? own.deliveries : (deliveries as unknown as Collection<Delivery>),
@@ -140,29 +213,61 @@ export function separateRecords(
     cleanups: through<Cleanup>(async () => ((await heldHere()) ? own.cleanups : (cleanups as unknown as Collection<Cleanup>))),
 
     async settled(now, pages = 1) {
+      failure = undefined;
       try {
         if (await heldHere()) return true;
         await movePositions(now);
-        let left = pages;
-        for (const [name, target] of [["deliveries", deliveries], ["cleanups", cleanups]] as const) {
-          const mine = stored<object>(ctx, name);
-          let more = true;
-          while (more) {
-            const page = await mine.query({ limit: PAGE_SIZE });
-            if (!page.items.length) break;
-            if (left-- <= 0) return false;
-            // Copied before it is deleted, so that it is always in one of them.
-            await target.insertMany(page.items);
-            await mine.deleteMany(page.items.map(({ id }) => id));
-            more = page.hasMore;
-          }
+        const counts = [stored(ctx, "deliveries").count(), stored(ctx, "cleanups").count()];
+        if ((await Promise.all(counts)).every((count) => !count)) return true;
+        const done = await takeTurn(now);
+        if (!done) return false;
+        try {
+          return await move(now, pages);
+        } finally {
+          await done();
         }
-        return true;
       } catch (error) {
-        ctx.log.error("newsletter delivery records could not be moved", {
+        failure = error instanceof Error ? error.name : "unknown";
+        ctx.log.error("newsletter delivery records could not be moved", { error: failure });
+        return false;
+      }
+    },
+
+    get failure() {
+      return failure;
+    },
+
+    apart: async () => !(await heldHere()),
+
+    async sweepPositions(now) {
+      try {
+        if (await heldHere()) return;
+        const ids: string[] = [];
+        let cursor: string | undefined;
+        do {
+          const page = await positions.query({ limit: PAGE_SIZE, ...(cursor ? { cursor } : {}) });
+          ids.push(...page.items.map(({ id }) => id));
+          cursor = page.hasMore ? page.cursor : undefined;
+        } while (cursor);
+        if (!ids.length) return;
+        // The sends are read after the positions: one being saved by a run is then seen as that run's lease.
+        const held = new Set<string | null>();
+        do {
+          const page = await stored<Send>(ctx, "sends").query({ limit: PAGE_SIZE, ...(cursor ? { cursor } : {}) });
+          for (const { data } of page.items) {
+            if (data.leaseUntil > now) return;
+            held.add(data.cursor);
+          }
+          cursor = page.hasMore ? page.cursor : undefined;
+        } while (cursor);
+        const orphans = ids.filter((id) => !held.has(REFERENCE + id));
+        for (let start = 0; start < orphans.length; start += PAGE_SIZE) {
+          await positions.deleteMany(orphans.slice(start, start + PAGE_SIZE));
+        }
+      } catch (error) {
+        ctx.log.error("newsletter send positions could not be cleared", {
           error: error instanceof Error ? error.name : "unknown",
         });
-        return false;
       }
     },
 

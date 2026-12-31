@@ -375,7 +375,7 @@ async function approveSend(ctx: RouteContext, config: SignupConfig, choice: Reco
   if (reason) throw new Refused(reason);
   // Before the send is recorded, so that nothing is approved that will never be picked up.
   const scheduled = await ensureSendScheduled(ctx);
-  if (!(await approve(ctx, draft, ctx.user?.id ?? null, config.now()))) {
+  if (!(await approve(ctx, config.records(ctx), draft, ctx.user?.id ?? null, config.now()))) {
     throw new Refused("This post has already been approved for this newsletter.");
   }
   return scheduled

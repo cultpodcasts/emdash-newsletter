@@ -265,7 +265,7 @@ export function createNewsletterPlugin(
             } else await config.subscribers(ctx).purge({ budgetMs: purgeBudgetMs });
           }
           if (event.name === SEND_TASK) {
-            const batch = await runSend(ctx, config);
+            const batch = await runSend(ctx, config, undefined, MOVE_PAGES);
             // One kind of work a run, so that none share a host's limits: a batch that sends nothing
             // can still have made many queries.
             if (batch) return;

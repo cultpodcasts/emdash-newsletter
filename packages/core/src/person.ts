@@ -224,6 +224,8 @@ export async function eraseAll(
     await forgetDeliveries(ctx, records, subscribers, null, now);
     return { deleted: 0, kept: 0, busy: 0, more: false, moving: true };
   }
+  // A position no send holds may name them.
+  await records.sweepPositions(now);
   const erased = await eraseDeliveries(ctx, records, subscribers, now, { sends: await allSends(ctx) });
   // What is on its way is also taken up by the scheduled task.
   if (erased.busy) await forgetDeliveries(ctx, records, subscribers, null, now);
