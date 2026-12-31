@@ -71,7 +71,7 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
    * `deliveries`: while true, delivery records cannot be read. `beforeCut`: run as one is about to be
    * cut down. `sendReads` counts the pages of sends read.
    */
-  const fault = { deliveries: false, beforeCut: null, sendReads: 0 };
+  const fault = { deliveries: false, beforeCut: null, sendReads: 0, expiry: null };
   const wrap = (collection, override) =>
     new Proxy(collection, {
       get: (target, key) => override(target, key) ?? (typeof target[key] === "function" ? target[key].bind(target) : target[key]),
@@ -82,6 +82,12 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
       ...ctx.storage,
       deliveries: wrap(ctx.storage.deliveries, (target, key) => {
         if (fault.deliveries && key === "getMany") return async () => { throw new Error("storage is down"); };
+        if (fault.expiry && key === "count") {
+          return async (where) => {
+            if (where.campaign === fault.expiry) throw new Error("storage is down");
+            return target.count(where);
+          };
+        }
         if (fault.beforeCut && key === "compareAndSet") {
           return async (id, revision, data) => {
             if (data.cut) await fault.beforeCut();
@@ -1088,4 +1094,146 @@ test("the download shows a queued cleanup, and erasing removes it", async () => 
   assert.equal((await s.person("erase", ONE)).toast.message, "Erased.");
   assert.deepEqual(await s.queued(), []);
   assert.deepEqual((await s.download(ONE)).deletionsWaiting, []);
+});
+
+const DAY = 24 * 60 * 60_000;
+const records = async (s, campaign) => s.deliveries.count({ campaign });
+/** The Sent, Failed and Outcome not known shown for the latest send. */
+const shownCounts = async (s) => {
+  const { blocks } = await s.admin({ type: "page_load", page: "/roundup" });
+  const { fields } = blocks.find(({ type }) => type === "fields");
+  return fields.slice(-3).map(({ value }) => value);
+};
+
+test("records of a finished send are deleted after 30 days, a limited number a run, and its counts stay", async () => {
+  const s = await site();
+  await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  const { id: campaign, data } = await s.send();
+  assert.equal(data.finishedAt, new Date(s.clock.now).toISOString());
+  for (let i = 0; i < 600; i++) await s.deliveries.put(`${campaign}/old-${i}`, { campaign, state: i < 2 ? "failed" : "sent" });
+  s.clock.now += 30 * DAY - 1;
+  await s.run();
+  assert.equal(await records(s, campaign), 601);
+  s.clock.now += 1;
+  await s.run();
+  assert.equal(await records(s, campaign), 101);
+  assert.deepEqual(await shownCounts(s), ["599", "2", "0"]);
+  await s.run();
+  assert.equal(await records(s, campaign), 0);
+  assert.deepEqual(await shownCounts(s), ["599", "2", "0"]);
+  assert.equal((await s.send()).data.recordsDue, undefined);
+  assert.equal((await s.send()).data.status, "sent");
+  assert.equal(await s.approveValue(), undefined, "it cannot be approved again");
+});
+
+test("a send that has not finished keeps its records however old, so nobody is sent it twice", async () => {
+  for (const status of ["paused", "cancelled"]) {
+    const s = await site({ options: { sendBatchSize: 1 } });
+    const id = await s.subscribe(ONE);
+    await s.subscribe("two@example.org");
+    await s.approve();
+    await s.run();
+    const { id: campaign, data } = await s.send();
+    await s.sends.put(campaign, { ...data, status });
+    await s.unsubscribe(id);
+    s.clock.now += 365 * DAY;
+    await s.run();
+    await s.run();
+    const [kept] = await deliveryFor(s, id);
+    assert.deepEqual(kept.data, { campaign, state: "sent", cut: true }, status);
+  }
+});
+
+test("expiry waits for queued cleanups, and one that fails is put back without holding up the next", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  const { id: campaign, data } = await s.send();
+  await s.sends.put("weekly.next", { ...data, recordsDue: data.recordsDue + 1 });
+  await s.deliveries.put(`weekly.next/${id}`, { campaign: "weekly.next", state: "sent" });
+  s.clock.now += 31 * DAY;
+  await s.cleanups.put(`${id}/extra`, { subscriber: id, newsletter: "extra", before: new Date(0).toISOString(), due: 0 });
+  await s.run();
+  assert.equal(await records(s, campaign), 1, "the cleanup went first");
+  s.fault.expiry = campaign;
+  await s.run();
+  assert.equal((await s.sends.get(campaign)).recordsDue, s.clock.now + 60 * 60_000);
+  assert.ok(s.logs.some((line) => line.includes("expired delivery records could not be deleted")));
+  await s.run();
+  assert.equal(await records(s, "weekly.next"), 0);
+  s.fault.expiry = null;
+  s.clock.now += 60 * 60_000;
+  await s.run();
+  assert.equal(await records(s, campaign), 0);
+});
+
+test("records are not deleted for a send that is not finished, even one marked as due", async () => {
+  for (const status of ["sending", "paused", "cancelled"]) {
+    const s = await site();
+    await s.subscribe(ONE);
+    await s.approve();
+    await s.drain();
+    const { id: campaign, data } = await s.send();
+    // Leased, so that the one still "sending" is left to expiry and not worked.
+    await s.sends.put(campaign, { ...data, status, recordsDue: s.clock.now, leaseUntil: s.clock.now + DAY });
+    await s.run();
+    assert.equal(await records(s, campaign), 1, status);
+  }
+});
+
+test("a send that is cancelled or paused is never given a time for its records to be deleted", async () => {
+  const unfinished = async (s, status, what) => {
+    const { data } = await s.send();
+    assert.equal(data.status, status, what);
+    assert.equal(data.recordsDue, undefined, what);
+    assert.equal(data.finishedAt, undefined, what);
+  };
+  const started = async (options) => {
+    const s = await site(options);
+    await s.subscribe(ONE);
+    await s.subscribe("two@example.org");
+    await s.approve();
+    return s;
+  };
+
+  let s = await started({ options: { sendBatchSize: 1 } });
+  await s.run();
+  const { id } = await s.send();
+  await s.sends.put(id, { ...(await s.sends.get(id)), status: "paused" });
+  await s.press("cancel", { id });
+  await unfinished(s, "cancelled", "cancelled after it was paused");
+
+  s = await started({ options: { sendBatchSize: 1 } });
+  await s.run();
+  await s.press("cancel", { id: (await s.send()).id });
+  await unfinished(s, "cancelled", "cancelled while sending");
+
+  s = await started();
+  await s.access.set("fromName", "Someone else");
+  await s.run();
+  await unfinished(s, "paused", "the sender changed");
+
+  s = await site();
+  await s.subscribeMany(5);
+  await s.approve();
+  s.fake.failing = true;
+  await s.run();
+  await unfinished(s, "paused", "failures in a row");
+
+  s = await site();
+  await s.subscribe(ONE, undefined, { email: "not a sealed address" });
+  await s.approve();
+  await s.run();
+  await unfinished(s, "paused", "a record that cannot be read, at the end of the list");
+
+  s = await site();
+  const reader = await s.subscribe(ONE);
+  await s.approve();
+  await dieHolding(s, reader);
+  s.clock.now += 2 * 60_000;
+  await s.run();
+  await unfinished(s, "paused", "a run that stopped part way");
 });

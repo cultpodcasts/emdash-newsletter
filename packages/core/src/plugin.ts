@@ -17,7 +17,7 @@ import { MCP_TOOLS, mcpRoutes } from "./mcp.js";
 import { suppressionsAdmin, SUPPRESSIONS_PAGE } from "./suppressions.js";
 import { CLEANUP_INDEXES, runCleanups } from "./person.js";
 import { subscribersAdmin, SUBSCRIBERS_PAGE } from "./subscribers-page.js";
-import { DELIVERY_INDEXES, runSend, SEND_INDEXES, SEND_TASK } from "./send.js";
+import { DELIVERY_INDEXES, expireDeliveries, runSend, SEND_INDEXES, SEND_TASK } from "./send.js";
 import {
   confirm,
   errorName,
@@ -258,9 +258,9 @@ export function createNewsletterPlugin(
           }
           if (event.name === SEND_TASK) {
             const batch = await runSend(ctx, config);
-            // Only when there was no send to work, so that the two do not share a host's limits: a
-            // batch that sends nothing can still have made many queries.
-            if (!batch) await runCleanups(ctx, config.now());
+            // One kind of work a run, so that none share a host's limits: a batch that sends nothing
+            // can still have made many queries.
+            if (!batch && !(await runCleanups(ctx, config.now()))) await expireDeliveries(ctx, config.now());
           }
         },
       },

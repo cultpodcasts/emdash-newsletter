@@ -12,6 +12,7 @@
 import type { PluginContext, StorageCollection } from "emdash";
 import { sha256 } from "./crypto.js";
 import type { ResolvedOptions } from "./options.js";
+import { DELIVERY_KEPT_DAYS } from "./send.js";
 import { chosenTransport, type SignupConfig } from "./signup.js";
 import { DAY_MS, HOUR_MS, MAX_PENDING_MS } from "./subscribers.js";
 import type { SubscriberFacts } from "./subscriber-provider.js";
@@ -147,6 +148,7 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
           "If you unsubscribe from all newsletters, or we remove you, we delete your address and the rest of your mailing list entry, and keep the code calculated from your address, a label for the secret key used and a note not to email you. We keep these without a set time limit, and email you again only if someone signs your address up again: then we send a confirmation email, and you stay unsubscribed unless you confirm.",
           "When you unsubscribe, we also delete our records of which finished newsletters were sent to you, for the newsletters you left; this may not happen at once. For a newsletter still being sent, paused or cancelled, we keep which one it was and whether it reached you, without the time, so that you are not sent it twice. That record is deleted if the sending later finishes, and can otherwise be kept without a set time limit.",
           "If your address is reported as unable to receive email, or a message as spam, we delete your address and keep the code, with the reason. The report itself does not delete our records of which newsletters were sent to you; you can ask us to erase them.",
+          `We delete the records of who a newsletter was sent to ${DELIVERY_KEPT_DAYS} days after it has finished sending; this may not happen at once. While it is still being sent, or if its sending is paused or cancelled, they are kept with no set time limit.`,
           "We keep a copy of each newsletter we send. These copies contain no subscriber's address.",
           backups.filter(Boolean).join(" "),
         ),

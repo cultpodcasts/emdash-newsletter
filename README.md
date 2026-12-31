@@ -360,11 +360,19 @@ Unsubscribing also deletes the person's [delivery records](#privacy-behaviour) f
 
 | Round-up | What happens to their delivery record |
 |----------|---------------------------------------|
-| Sent | Deleted. The counts shown for that send drop by one |
+| Sent | Deleted. The counts shown for that send drop by one, unless they [are already kept](#after-30-days) |
 | Sending, paused or cancelled | Kept, cut to which send and how it ended (no time, no error), because it can still run and must not reach them twice, even if they sign up again. Deleted if the send later finishes |
 | An email that may be on its way | Left, and dealt with by a later run of the send task |
 
 The unsubscribe is recorded first and does not depend on this. The request itself looks at every send and changes at most 10 records; the rest, and whatever failed, is queued for the send task (`* * * * *`). That task works through the queue only in runs that find no send to work, so **while a send is going out it waits until the send finishes or pauses**, and takes a long history 50 sends at a time. EmDash may run it in the same invocation as the purge, so on a host with a low query limit a run can still fail; what failed is tried again an hour later. Where the task does not run (no Cron Trigger, see [batches and limits](#batches-and-limits)), what is left stays. Records of people who unsubscribed before this was added are not looked for; [erasing](#one-persons-data) removes them.
+
+### After 30 days
+
+Every delivery record of a round-up is deleted **30 days after it has finished sending** (status "Finished"), whether or not anyone has unsubscribed. The counts of sent, failed and outcome not known are saved on the send first, so the Round-up page still shows them; they name nobody. A finished send can never be approved or run again, so deleting its records cannot send anyone a second copy.
+
+A round-up that is sending, paused or cancelled has not finished. **The records of a cancelled or paused send are kept with no set time limit**, with their times unless that person [unsubscribes](#delivery-records) or is [erased](#one-persons-data).
+
+The send task does this in runs that find no send to work and no queued unsubscribe, for one send at a time and at most 500 records a run. So it waits while a send is going out, and needs the task (see [batches and limits](#batches-and-limits)): without it nothing is deleted by age. A round-up that finished under an earlier build of this plugin has no finishing time recorded, and its records are not deleted by age.
 
 ### Unsubscribing resets the email limits
 
@@ -410,13 +418,13 @@ In the admin, open **Plugins**, then **Subscribers**. It shows how many are conf
 
 **View** or **Look up** on the Subscribers page offers two buttons for one address, whether or not the list still holds it. Only a signed-in admin can use them. Check that the request is really from that person first. Both are logged with the user's id, not the address.
 
-**Show their data** shows, as JSON to copy into a file (EmDash's admin offers a plugin no file download): the list record (dates, status, consents, what is waiting, times of recent emails), whether and why it is not emailed, each round-up recorded as sent or tried to them, with the outcome and time, and any unsubscribe whose delivery records are still queued. It leaves out the confirmation token and its hashes. A long answer is split into parts.
+**Show their data** shows, as JSON to copy into a file (EmDash's admin offers a plugin no file download): the list record (dates, status, consents, what is waiting, times of recent emails), whether and why it is not emailed, each round-up recorded as sent or tried to them (not those whose records [have been deleted](#after-30-days)), with the outcome and time, and any unsubscribe whose delivery records are still queued. It leaves out the confirmation token and its hashes. A long answer is split into parts.
 
 **Erase their data** does what [Remove from the list](#subscriber-list) does, then erases all their delivery records, including after a bounce or complaint:
 
 | Round-up | What happens to their delivery record |
 |----------|---------------------------------------|
-| Sent | Deleted. The counts shown for that send drop by one |
+| Sent | Deleted. The counts shown for that send drop by one, unless they [are already kept](#after-30-days) |
 | Sending, paused or cancelled | Kept, cut to which send and how it ended (no time, no error), because it can still run and must not reach them twice |
 | An email that may be on its way | Left, and the admin is told to erase again in a few minutes. The send task also takes it up |
 
@@ -515,7 +523,7 @@ privacy: {
 **Before publishing it, check what the text takes for granted:**
 
 - the [scheduled purge](#scheduled-purge) runs, or unconfirmed signups may outlast the 7 days it states;
-- the send task runs, or some delivery records [stay after unsubscribing](#delivery-records);
+- the send task runs, or some delivery records [stay after unsubscribing](#delivery-records) and none are deleted [after 30 days](#after-30-days), though the text says they are;
 - the email service has been set up to post [bounce and complaint reports](#bounces-and-complaints): the text mentions them once their setting is filled in;
 - with a transport of your own, what it says about tracking.
 
@@ -537,7 +545,7 @@ The `subscribers` collection holds one document per address:
 
 After [unsubscribing from everything](#unsubscribing) the document holds only `status: "unsubscribed"` and which key was used, plus `reason` after a [bounce or complaint](#bounces-and-complaints), and `optedOut` if they had also unsubscribed. While [signing up again](#signing-up-again) it also holds what a waiting signup does, including the encrypted address.
 
-For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. [Unsubscribing](#delivery-records) and [erasing one person's data](#one-persons-data) delete them, as far as is safe. While some are still to be dealt with, the `cleanups` collection holds the keyed hash, the newsletter, when they unsubscribed and how far through the sends it has got.
+For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. [Unsubscribing](#delivery-records) and [erasing one person's data](#one-persons-data) delete them, as far as is safe, and all of a finished send's are deleted [after 30 days](#after-30-days), leaving its counts in `sends`. While some are still to be dealt with, the `cleanups` collection holds the keyed hash, the newsletter, when they unsubscribed and how far through the sends it has got.
 
 The `counters` collection holds one hourly total, and `policies` each version of the [privacy text](#privacy-policy-text). The plugin stores no names, IP addresses or open or click tracking.
 
