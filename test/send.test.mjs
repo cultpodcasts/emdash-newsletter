@@ -1197,7 +1197,9 @@ test("a cancelled send is given a time for its records to be deleted, and a paus
     assert.equal(data.status, status, what);
     // cultpodcasts/freedomtimes#324: 30 days after cancelling.
     const due = status === "cancelled" ? s.clock.now + 30 * DAY : undefined;
-    assert.equal(data.recordsDue, due, what);
+    assert.equal(data.cancelledDue, due, what);
+    // An earlier build's queue, which only a finished send may be in.
+    assert.equal(data.recordsDue, undefined, what);
     assert.equal(data.cancelledAt, status === "cancelled" ? s.clock.now : undefined, what);
     assert.equal(data.finishedAt, undefined, what);
   };
@@ -1297,7 +1299,7 @@ test("30 days after cancelling, the send is closed before any record is deleted,
   assert.deepEqual(await shownCounts(s), ["601", "0", "0"]);
   await s.run();
   assert.equal(await records(s, campaign), 0);
-  assert.equal((await s.send()).data.recordsDue, undefined);
+  assert.equal((await s.send()).data.cancelledDue, undefined);
   assert.deepEqual(await shownCounts(s), ["601", "0", "0"]);
   assert.match((await s.press("approve", value)).toast.message, refusedForAge);
   await s.run();
@@ -1367,12 +1369,12 @@ test("a batch still with the service when its send is closed leaves no record be
 test("a send cancelled by an earlier build gets its 30 days when the task first sees it", async () => {
   const s = await cancelledPartWay();
   const { id: campaign, data } = await s.send();
-  const { cancelledAt: _, recordsDue: __, ...old } = data;
+  const { cancelledAt: _, cancelledDue: __, ...old } = data;
   await s.sends.put(campaign, old);
   s.clock.now += 365 * DAY;
   await s.run();
   assert.equal((await s.send()).data.cancelledAt, s.clock.now);
-  assert.equal((await s.send()).data.recordsDue, s.clock.now + 30 * DAY);
+  assert.equal((await s.send()).data.cancelledDue, s.clock.now + 30 * DAY);
   s.clock.now += 30 * DAY - 1;
   await s.run();
   assert.equal(await records(s, campaign), 1);
@@ -1391,5 +1393,35 @@ test("unsubscribing deletes, not cuts down, the record of a closed send", async 
   // Closed, with its records not all deleted yet.
   await s.sends.put(campaign, { ...data, status: "closed" });
   await s.unsubscribe(id);
+  assert.equal(await records(s, campaign), 0);
+});
+
+test("older cancelled sends are dated a few a run, until all are", async () => {
+  const s = await cancelledPartWay();
+  const { cancelledAt: _, cancelledDue: __, ...old } = (await s.send()).data;
+  for (let i = 0; i < 11; i++) {
+    await s.sends.put(`weekly.older-${i}`, { ...old, approvedAt: new Date(s.clock.now + i).toISOString() });
+  }
+  const dated = async () => (await s.sends.query({ limit: 100 })).items.filter(({ data }) => data.cancelledAt !== undefined);
+  // The one cancelled by this build is dated already.
+  for (const expected of [6, 11, 12]) {
+    await s.run();
+    assert.equal((await dated()).length, expected);
+  }
+});
+
+test("a cancelled send does not hold up an earlier build's deleting of finished ones", async () => {
+  const s = await cancelledPartWay();
+  const { id: campaign, data } = await s.send();
+  s.clock.now += 30 * DAY;
+  await s.sends.put("weekly.done", { ...data, status: "sent", cancelledAt: undefined, cancelledDue: undefined, recordsDue: s.clock.now });
+  // As an earlier build looks for what is due: the oldest only, and it stops there unless it is "sent".
+  const next = async () =>
+    (await s.sends.query({ where: { recordsDue: { lte: s.clock.now } }, orderBy: { recordsDue: "asc" }, limit: 1 })).items[0]?.id;
+  assert.equal(await next(), "weekly.done", "while cancelled");
+  await s.run();
+  await s.run();
+  assert.equal((await s.sends.get(campaign)).status, "closed");
+  assert.equal((await s.sends.get(campaign)).recordsDue, undefined);
   assert.equal(await records(s, campaign), 0);
 });

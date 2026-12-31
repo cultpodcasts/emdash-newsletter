@@ -54,7 +54,7 @@ const EXPIRY_RETRY_MS = 60 * 60_000;
 /** Sends cancelled by an earlier build that are given their 30 days in one run. */
 const TIMED_PER_RUN = 5;
 
-export const SEND_INDEXES = ["status", "approvedAt", "recordsDue"];
+export const SEND_INDEXES = ["status", "approvedAt", "recordsDue", "cancelledDue"];
 export const DELIVERY_INDEXES = ["campaign", "state", ["campaign", "state"], ["campaign", "cut"]];
 
 /** Everything an email is made from, apart from the recipient's own unsubscribe links. */
@@ -106,11 +106,16 @@ export interface Send {
   finishedAt?: string;
   /**
    * When it was cancelled. Absent on one cancelled by an earlier build, until the send task first
-   * sees it. Apart from `recordsDue`, which is put back when deleting fails.
+   * sees it. Apart from `cancelledDue`, which is put back when deleting fails.
    */
   cancelledAt?: number;
-  /** When the delivery records of a "sent" or cancelled send are to be deleted; absent once they have been. */
+  /** When the delivery records of a "sent" send are to be deleted; absent once they have been. */
   recordsDue?: number;
+  /**
+   * The same for a cancelled send. Its own field: an earlier build takes the oldest `recordsDue` and
+   * stops there unless it is "sent", so after a rollback this one would hold up all the others.
+   */
+  cancelledDue?: number;
   /** What the records added up to when they began to be deleted. Names nobody. */
   counts?: Counts;
 }
@@ -255,7 +260,7 @@ export async function approve(
 }
 
 /** What a cancelled send is given: 30 days, and no place in the list, as it is never resumed. */
-const cancelledNow = (now: number) => ({ cancelledAt: now, recordsDue: now + DELIVERY_KEPT_MS, cursor: null });
+const cancelledNow = (now: number) => ({ cancelledAt: now, cancelledDue: now + DELIVERY_KEPT_MS, cursor: null });
 
 /** Cancels, or resumes a paused send. False if it is not in a state that allows it. */
 export async function changeSend(
@@ -490,12 +495,19 @@ export async function expireDeliveries(ctx: PluginContext, records: DeliveryReco
   const { deliveries } = records;
   await timeCancelledSends(ctx, records, now);
   try {
-    const due = await sends.query({ where: { recordsDue: { lte: now } }, orderBy: { recordsDue: "asc" }, limit: 1 });
-    const id = due.items[0]?.id;
-    const current = id ? await sends.getVersioned(id) : null;
+    const oldest = async (field: "recordsDue" | "cancelledDue") => {
+      const { items } = await sends.query({ where: { [field]: { lte: now } }, orderBy: { [field]: "asc" }, limit: 1 });
+      return items[0] && { id: items[0].id, field, at: items[0].data[field]! };
+    };
+    const due = (await Promise.all([oldest("recordsDue"), oldest("cancelledDue")]))
+      .filter((found) => !!found)
+      .sort((a, b) => a.at - b.at)[0];
+    if (!due) return;
+    const { id, field } = due;
+    const current = await sends.getVersioned(id);
     // Only one finished, or cancelled 30 days ago: any other can still run, and its records are what
     // stop a second copy.
-    if (!id || !current || !(current.value.status === "sent" || isPastApproval(current.value, now))) return;
+    if (!current || !(current.value.status === "sent" || isPastApproval(current.value, now))) return;
     let { value: send, revision } = current;
     const save = async (changed: Send) => {
       const written = await sends.compareAndSet(id, revision, changed);
@@ -507,7 +519,7 @@ export async function expireDeliveries(ctx: PluginContext, records: DeliveryReco
       // the date is kept for when it is.
       if (send.recordsApart && !(await records.apart())) {
         ctx.log.warn("newsletter delivery records are due in a subscriber database that is not in use");
-        await save({ ...send, recordsDue: now + EXPIRY_RETRY_MS });
+        await save({ ...send, [field]: now + EXPIRY_RETRY_MS });
         return;
       }
       await records.sweepPositions(now);
@@ -523,14 +535,14 @@ export async function expireDeliveries(ctx: PluginContext, records: DeliveryReco
         const { items } = await deliveries.query({ where: { campaign: id }, limit: 100 });
         if (items.length) await deliveries.deleteMany(items.map((item) => item.id));
         if (items.length < 100) {
-          const { recordsDue: _, ...done } = send;
+          const { [field]: _, ...done } = send;
           await save(done);
           return;
         }
       }
     } catch (error) {
       // Put back, so that one that keeps failing does not hold up the others.
-      await save({ ...send, recordsDue: now + EXPIRY_RETRY_MS });
+      await save({ ...send, [field]: now + EXPIRY_RETRY_MS });
       throw error;
     }
   } catch (error) {
