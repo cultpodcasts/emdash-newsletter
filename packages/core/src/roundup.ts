@@ -14,7 +14,10 @@ import {
   digestOf,
   ensureSendScheduled,
   getSend,
+  isPastApproval,
   recentSends,
+  refusalOf,
+  DELIVERY_KEPT_DAYS,
   render,
   runSend,
   sendId,
@@ -75,6 +78,7 @@ const STATUS: Record<Send["status"], string> = {
   sending: "Sending",
   paused: "Paused",
   cancelled: "Cancelled",
+  closed: "Cancelled, cannot be sent again",
   sent: "Finished",
 };
 
@@ -100,7 +104,7 @@ async function sendBlocks(ctx: RouteContext, config: SignupConfig): Promise<Bloc
               style: "danger",
               confirm: {
                 title: "Cancel this send?",
-                text: "Nobody else is sent it. Emails already sent cannot be taken back.",
+                text: `Nobody else is sent it. Emails already sent cannot be taken back. The post can be approved again for this newsletter for ${DELIVERY_KEPT_DAYS} days, and after that never.`,
                 confirm: "Cancel send",
                 deny: "Keep sending",
                 style: "danger",
@@ -115,7 +119,7 @@ async function sendBlocks(ctx: RouteContext, config: SignupConfig): Promise<Bloc
         fields: [
           { label: "Post", value: send.approved.title },
           { label: "Newsletter", value: send.approved.newsletterName },
-          { label: "Status", value: STATUS[send.status] },
+          { label: "Status", value: STATUS[isPastApproval(send, config.now()) ? "closed" : send.status] },
           { label: "Approved", value: `${send.approvedAt.slice(0, 16).replace("T", " ")} UTC` },
           { label: "Sent", value: shown("sent") },
           { label: "Failed, not retried", value: shown("failed") },
@@ -248,18 +252,24 @@ export async function previewRoundup(ctx: RouteContext, config: SignupConfig, ch
   const composed = await compose(ctx, config, choice);
   const { draft } = composed;
   const existing = await getSend(ctx, sendId(draft.newsletter, draft.post));
-  const approvable = !existing || existing.status === "cancelled";
+  const now = config.now();
+  const refusal = refusalOf(existing, now);
+  const approvable = !refusal;
+  const past = !!existing && isPastApproval(existing, now);
   return {
     ...composed,
     status: existing?.status ?? null,
     approvable,
-    blockers: approvable ? await blockers(ctx, config, draft, composed) : [],
+    /** Set where a cancelled send's 30 days are over, which is said in place of "already approved". */
+    closed: past ? refusal : null,
+    // One already sending or sent needs no reason; one closed by age does.
+    blockers: approvable ? await blockers(ctx, config, draft, composed) : past ? [refusal] : [],
     recipients: await config.store(ctx).count({ status: "active" }),
   };
 }
 
 async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Response> {
-  const { casl, addressForRoundups, draft, message, headers, content, approvable, blockers: reasons, recipients } = await previewRoundup(ctx, config, choice);
+  const { casl, addressForRoundups, draft, message, headers, content, approvable, closed, blockers: reasons, recipients } = await previewRoundup(ctx, config, choice);
   const { articleUrl, postalAddress, contact } = draft;
   const testAddress = await ctx.settings.get<string>("testAddress");
   const warnings: Block[] = [];
@@ -298,7 +308,11 @@ async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<s
       ...warnings,
       ...(approvable
         ? reasons.map((reason) => banner("Cannot be sent to subscribers yet", reason))
-        : [banner("Already approved", "This post has been approved for this newsletter. See the Round-up page.", "default")]),
+        : [
+            closed
+              ? banner("Cannot be sent again", closed)
+              : banner("Already approved", "This post has been approved for this newsletter. See the Round-up page.", "default"),
+          ]),
       { type: "context", text: "Below is the plain-text version. To see the HTML version, send a test and open it." },
       { type: "code", code: softWrap(message.text) },
       {
@@ -375,9 +389,8 @@ async function approveSend(ctx: RouteContext, config: SignupConfig, choice: Reco
   if (reason) throw new Refused(reason);
   // Before the send is recorded, so that nothing is approved that will never be picked up.
   const scheduled = await ensureSendScheduled(ctx);
-  if (!(await approve(ctx, config.records(ctx), draft, ctx.user?.id ?? null, config.now()))) {
-    throw new Refused("This post has already been approved for this newsletter.");
-  }
+  const refusal = await approve(ctx, config.records(ctx), draft, ctx.user?.id ?? null, config.now());
+  if (refusal) throw new Refused(refusal);
   return scheduled
     ? { type: "success", message: "Approved. Sending runs in batches, every minute." }
     : { type: "error", message: "Approved, but it could not be scheduled. Use Send next batch now." };
@@ -393,7 +406,8 @@ async function manageSend(ctx: RouteContext, config: SignupConfig, action: strin
       : { type: "error", message: "Nothing to do: a batch may already be running." };
   }
   if (action === "resume") await ensureSendScheduled(ctx);
-  if (!(await changeSend(ctx, id, action === "cancel" ? "cancelled" : "sending"))) {
+  const to = action === "cancel" ? "cancelled" : "sending";
+  if (!(await changeSend(ctx, config.records(ctx), id, to, config.now()))) {
     throw new Refused("That send can no longer be changed.");
   }
   return { type: "success", message: action === "cancel" ? "Send cancelled." : "Sending resumed." };

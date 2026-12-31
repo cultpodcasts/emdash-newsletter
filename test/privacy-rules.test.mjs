@@ -500,6 +500,22 @@ test("R9 (#316, #317) records in a separate subscriber database are deleted 30 d
   assert.equal((await s.documents("sends"))[0].data.counts.sent, 1);
 });
 
+test("R10 (#324) a cancelled send's records are deleted after 30 days, and it can then never be sent again", async () => {
+  const s = await startSite({ options: { sendBatchSize: 1 } });
+  await s.subscribe(READER);
+  await s.subscribe(OTHER);
+  const { post, id } = await s.approveRoundup();
+  await s.sendBatch();
+  await s.admin("/roundup", "cancel", { id });
+  s.clock.now += 30 * DAY;
+  await s.sendBatch();
+  assert.deepEqual(await s.documents("deliveries"), []);
+  const preview = await s.admin("/roundup", "preview", { post, newsletter: "weekly" }, { type: "form_submit" });
+  assert.match(JSON.stringify(preview.blocks), /cancelled more than 30 days ago/);
+  assert.doesNotMatch(JSON.stringify(preview.blocks), /"action_id":"approve"/);
+  assert.equal(s.emails().filter((m) => m.subject === "This week").length, 1);
+});
+
 // Rights ----------------------------------------------------------------------------------------
 
 test("A1 one person's data can be exported: consent, what was sent and whether they are emailed, and no secrets", async () => {

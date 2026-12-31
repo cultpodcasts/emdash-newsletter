@@ -613,8 +613,29 @@ test("plugin on libSQL: approving a cancelled send again leaves no position behi
   assert.equal(await positionsIn(store), 1);
   const [{ id }] = (await s.sends.query({})).items;
   await s.admin({ type: "block_action", action_id: "cancel", value: { id } });
+  assert.equal(await positionsIn(store), 0, "a cancelled send holds no place in the list");
   await s.approve();
   assert.equal(await positionsIn(store), 0);
+});
+
+test("plugin on libSQL: a cancelled send's records there are deleted after 30 days, one from an earlier build too", async () => {
+  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const s = await site(store, { sendBatchSize: 1 });
+  for (const email of READERS) await s.subscribe(email);
+  s.clock.now += 60_000;
+  await s.approve();
+  await s.run("send-roundup");
+  // As an earlier build left it: its place in the list kept, and no time of cancelling.
+  const [{ id, data }] = (await s.sends.query({})).items;
+  await s.sends.put(id, { ...data, status: "cancelled", leaseUntil: 0 });
+  await s.run("send-roundup");
+  assert.equal(await positionsIn(store), 0);
+  assert.equal(await store.records.deliveries.count(), 1);
+  s.clock.now += 30 * 24 * 60 * 60_000;
+  await s.run("send-roundup");
+  assert.equal(await store.records.deliveries.count(), 0);
+  assert.equal((await s.send()).status, "closed");
+  assert.equal((await s.send()).counts.sent, 1);
 });
 
 test("plugin on libSQL: erasure and expiry delete a position that no send holds", async () => {

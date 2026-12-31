@@ -15,7 +15,10 @@
  * - Delivery records are kept where the list is (delivery-records.ts). None is looked for or made until
  *   all are there.
  * - A send that is "sent" can never run again, so its delivery records are deleted 30 days after it
- *   finished, and only its counts are kept. No other send's records are deleted by age.
+ *   finished, and only its counts are kept.
+ * - A cancelled send can be approved again for 30 days. Then it is made "closed", which can never be
+ *   approved, and only after that are its records deleted in the same way. No other send's records
+ *   are deleted by age.
  *
  * The lease on a send only stops two runners working it at once; nothing above depends on it.
  */
@@ -36,7 +39,10 @@ export const LEASE_MS = 2 * 60_000;
 const PAUSE_AFTER_FAILURES = 5;
 /** Runs in a row that sent nothing, for a reason that may pass, before the send is paused. */
 const PAUSE_AFTER_STALLS = 10;
-/** How long after a send finishes its delivery records are kept (cultpodcasts/freedomtimes#301). */
+/**
+ * How long after a send finishes, or is cancelled, its delivery records are kept
+ * (cultpodcasts/freedomtimes#301, #324).
+ */
 export const DELIVERY_KEPT_DAYS = 30;
 const DELIVERY_KEPT_MS = DELIVERY_KEPT_DAYS * 24 * 60 * 60_000;
 /**
@@ -45,6 +51,8 @@ const DELIVERY_KEPT_MS = DELIVERY_KEPT_DAYS * 24 * 60 * 60_000;
  */
 const EXPIRY_PAGES = 5;
 const EXPIRY_RETRY_MS = 60 * 60_000;
+/** Sends cancelled by an earlier build that are given their 30 days in one run. */
+const TIMED_PER_RUN = 5;
 
 export const SEND_INDEXES = ["status", "approvedAt", "recordsDue"];
 export const DELIVERY_INDEXES = ["campaign", "state", ["campaign", "state"], ["campaign", "cut"]];
@@ -74,7 +82,8 @@ export interface Draft {
 export const digestOf = (draft: Draft) => sha256(JSON.stringify(draft));
 
 export interface Send {
-  status: "sending" | "paused" | "cancelled" | "sent";
+  /** "closed" is a cancelled send whose 30 days are over: it can never be approved again. */
+  status: "sending" | "paused" | "cancelled" | "closed" | "sent";
   approved: Draft;
   digest: string;
   approvedAt: string;
@@ -95,7 +104,12 @@ export interface Send {
   /** Why it is paused or not moving. Names settings and error kinds only. */
   problem: string | null;
   finishedAt?: string;
-  /** When the delivery records of a "sent" send are to be deleted; absent once they have been. */
+  /**
+   * When it was cancelled. Absent on one cancelled by an earlier build, until the send task first
+   * sees it. Apart from `recordsDue`, which is put back when deleting fails.
+   */
+  cancelledAt?: number;
+  /** When the delivery records of a "sent" or cancelled send are to be deleted; absent once they have been. */
   recordsDue?: number;
   /** What the records added up to when they began to be deleted. Names nobody. */
   counts?: Counts;
@@ -187,10 +201,26 @@ export async function ensureSendScheduled(ctx: PluginContext): Promise<boolean> 
   }
 }
 
+/** Whether nothing can send this again, so that nothing is lost by deleting its delivery records. */
+export const neverRunsAgain = (status: Send["status"]) => status === "sent" || status === "closed";
+
+/** A cancelled send whose 30 days are over, whether or not the task has closed it yet. */
+export const isPastApproval = ({ status, cancelledAt }: Send, now: number) =>
+  status === "closed" || (status === "cancelled" && cancelledAt !== undefined && now >= cancelledAt + DELIVERY_KEPT_MS);
+
+/** Why a post with this send cannot be approved for its newsletter. Null if it can. */
+export function refusalOf(send: Send | null, now: number): string | null {
+  if (!send) return null;
+  if (isPastApproval(send, now)) {
+    return `Its send was cancelled more than ${DELIVERY_KEPT_DAYS} days ago, so this post cannot be sent to this newsletter again.`;
+  }
+  return send.status === "cancelled" ? null : "This post has already been approved for this newsletter.";
+}
+
 /**
- * Records the approval of a draft, to be sent to those subscribed now. False if this post is already
- * being sent, or has been sent, to this newsletter. A cancelled send can be approved again; whoever
- * it reached is not sent it twice.
+ * Records the approval of a draft, to be sent to those subscribed now. Gives why it was not, if this
+ * post is already being sent, or has been sent, to this newsletter. A cancelled send can be approved
+ * again for 30 days; whoever it reached is not sent it twice.
  */
 export async function approve(
   ctx: PluginContext,
@@ -198,10 +228,11 @@ export async function approve(
   draft: Draft,
   approvedBy: string | null,
   now: number,
-): Promise<boolean> {
+): Promise<string | null> {
   const id = sendId(draft.newsletter, draft.post);
   const current = await sendsOf(ctx).getVersioned(id);
-  if (current && current.value.status !== "cancelled") return false;
+  const refusal = refusalOf(current?.value ?? null, now);
+  if (refusal) return refusal;
   const written = await sendsOf(ctx).compareAndSet(id, current?.revision ?? null, {
     status: "sending",
     approved: draft,
@@ -216,13 +247,24 @@ export async function approve(
     // What the cancelled one claimed is still where it was.
     ...(current?.value.recordsApart ? { recordsApart: true as const } : {}),
   });
+  // Changed meanwhile: approved by someone else, or closed by the send task.
+  if (!written.applied) return refusalOf(await sendsOf(ctx).get(id), now) ?? "The send changed meanwhile. Try again.";
   // Nothing holds the cancelled send's place in the list any more, and it names a subscriber.
-  if (written.applied && current) await records.dropPosition(current.value.cursor);
-  return written.applied;
+  if (current) await records.dropPosition(current.value.cursor);
+  return null;
 }
 
+/** What a cancelled send is given: 30 days, and no place in the list, as it is never resumed. */
+const cancelledNow = (now: number) => ({ cancelledAt: now, recordsDue: now + DELIVERY_KEPT_MS, cursor: null });
+
 /** Cancels, or resumes a paused send. False if it is not in a state that allows it. */
-export async function changeSend(ctx: PluginContext, id: string, to: "cancelled" | "sending"): Promise<boolean> {
+export async function changeSend(
+  ctx: PluginContext,
+  records: DeliveryRecords,
+  id: string,
+  to: "cancelled" | "sending",
+  now: number,
+): Promise<boolean> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const current = await sendsOf(ctx).getVersioned(id);
     const from = current?.value.status;
@@ -236,8 +278,13 @@ export async function changeSend(ctx: PluginContext, id: string, to: "cancelled"
       failures: 0,
       // `unread` stays with the cursor: whoever could not be read behind it has yet to be tried again.
       problem: null,
+      ...(to === "cancelled" ? cancelledNow(now) : {}),
     });
-    if (written.applied) return true;
+    if (written.applied) {
+      // It names a subscriber.
+      if (to === "cancelled") await records.dropPosition(current.value.cursor);
+      return true;
+    }
   }
   return false;
 }
@@ -416,18 +463,39 @@ async function deleteCutRecords(ctx: PluginContext, records: DeliveryRecords, id
 }
 
 /**
- * Deletes the delivery records of one send that finished long enough ago, a limited number at a time:
- * what is left is taken by later runs. Never throws.
+ * A send cancelled by an earlier build has no record of when, so its 30 days start when it is first
+ * seen here. All its records are still there: nothing deleted them by age. Never throws.
+ */
+async function timeCancelledSends(ctx: PluginContext, records: DeliveryRecords, now: number): Promise<void> {
+  const sends = sendsOf(ctx);
+  try {
+    const { items } = await sends.query({ where: { status: "cancelled" }, orderBy: { approvedAt: "asc" }, limit: 100 });
+    for (const { id } of items.filter(({ data }) => data.cancelledAt === undefined).slice(0, TIMED_PER_RUN)) {
+      const current = await sends.getVersioned(id);
+      if (current?.value.status !== "cancelled" || current.value.cancelledAt !== undefined) continue;
+      const written = await sends.compareAndSet(id, current.revision, { ...current.value, ...cancelledNow(now) });
+      if (written.applied) await records.dropPosition(current.value.cursor);
+    }
+  } catch (error) {
+    ctx.log.error("newsletter cancelled sends could not be given a date", { error: errorName(error) });
+  }
+}
+
+/**
+ * Deletes the delivery records of one send that finished, or was cancelled, long enough ago, a
+ * limited number at a time: what is left is taken by later runs. Never throws.
  */
 export async function expireDeliveries(ctx: PluginContext, records: DeliveryRecords, now: number): Promise<void> {
   const sends = sendsOf(ctx);
   const { deliveries } = records;
+  await timeCancelledSends(ctx, records, now);
   try {
     const due = await sends.query({ where: { recordsDue: { lte: now } }, orderBy: { recordsDue: "asc" }, limit: 1 });
     const id = due.items[0]?.id;
     const current = id ? await sends.getVersioned(id) : null;
-    // Only a finished send: any other can still run, and its records are what stop a second copy.
-    if (!id || !current || current.value.status !== "sent") return;
+    // Only one finished, or cancelled 30 days ago: any other can still run, and its records are what
+    // stop a second copy.
+    if (!id || !current || !(current.value.status === "sent" || isPastApproval(current.value, now))) return;
     let { value: send, revision } = current;
     const save = async (changed: Send) => {
       const written = await sends.compareAndSet(id, revision, changed);
@@ -443,8 +511,14 @@ export async function expireDeliveries(ctx: PluginContext, records: DeliveryReco
         return;
       }
       await records.sweepPositions(now);
-      // Before the first is deleted, so that the Round-up page still says how it went.
-      if (!send.counts && !(await save({ ...send, counts: await countDeliveries(records, id) }))) return;
+      // Before the first is deleted: the counts, so that the Round-up page still says how it went, and
+      // for a cancelled send that it can never be approved again. An approval made meanwhile wins,
+      // and then nothing is deleted.
+      if (!send.counts || send.status === "cancelled") {
+        const counts = send.counts ?? (await countDeliveries(records, id));
+        const closed = send.status === "cancelled" ? { status: "closed" as const, cursor: null } : {};
+        if (!(await save({ ...send, ...closed, counts }))) return;
+      }
       for (let page = 0; page < EXPIRY_PAGES; page++) {
         const { items } = await deliveries.query({ where: { campaign: id }, limit: 100 });
         if (items.length) await deliveries.deleteMany(items.map((item) => item.id));

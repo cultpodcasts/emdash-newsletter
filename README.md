@@ -288,7 +288,7 @@ export const createPlugin = (options: NewsletterOptions) => {
 - **Taking `subscriberStore` away** leaves the external list behind, **including who unsubscribed or bounced**, and the delivery records, and nothing warns of that.
 - **Before restoring the external database from a backup, cancel every unfinished send and do not approve it again.** The restored delivery records do not show who was sent it since the backup.
 - **Do not go back to an earlier build of this plugin while a send is unfinished**: it looks for delivery records only in the site's storage, so it can send people the same round-up again. Cancel every unfinished send first and do not approve it again.
-- **Restoring your site's database to when a send was unfinished can send it twice** if its delivery records have [expired](#after-30-days) since: they are no longer restored with the send. Stop the send task before such a restore, then cancel every send shown as unfinished that had in fact finished, and do not approve it again.
+- **Restoring your site's database to when a send was unfinished can send it twice** if its delivery records have [expired](#after-30-days) since: they are no longer restored with the send. Stop the send task before such a restore, then cancel every send shown as unfinished that had in fact finished, and do not approve it again. The same goes for a send that had been cancelled more than 30 days before: if it is restored as unfinished or without its cancelling time, do not approve it again.
 - **While the external database is not in use** (`subscriberStore` taken away, or subscribers in both), the delivery records in it are not expired or counted; a finished send keeps its due date for when it is back.
 - **A write that lands after the timeout** (or whose answer is lost) leaves a signup recorded although no email was sent. The visitor sees an error. The record is not marked as sent, so trying again a minute or more later sends the same link. Within that minute it cannot be told from a simultaneous request whose email is on its way, so it is answered "check your email". The attempt counts towards the daily limit.
 - **Backups, export and uninstall** of the external database are yours: EmDash's do not cover it.
@@ -312,12 +312,12 @@ Approving is offered when the transport can send newsletters, the sender is set,
 - **Approval is for the email you previewed.** It carries a fingerprint of the subject, both bodies, the links, the postal address, the contact, the sender and the transport. If any of those would now differ, it is refused and you preview again.
 - **What was approved is kept and sent**, so editing the post afterwards changes nothing. If the transport or sender setting changes during a send, the send pauses.
 - **Who gets it:** those who had confirmed that newsletter when it was approved and are still subscribed when their email is about to go.
-- **One send per post and newsletter.** Approving again is refused, unless the send was cancelled; then whoever it already reached is skipped.
+- **One send per post and newsletter.** Approving again is refused, unless the send was cancelled **less than 30 days ago**; then whoever it already reached is skipped. After 30 days that post can never be sent to that newsletter again, as its [delivery records are deleted](#after-30-days).
 - **No subscriber is sent it twice.** Before each email a delivery record is created for that subscriber, only if absent, so repeated, resumed or simultaneous runs cannot both send. The price: an email whose outcome is unknown, or that failed, **is never tried again**. The Round-up page counts both.
 - The exception is a refusal that is certainly not about the recipient (sending too fast, quota used up, or the key, account, sender or set-up refused), which SES and Postmark report: that email is tried again later.
 - **An email that cannot be made** has not gone, so it is not counted as failed. If it cannot be built, the send pauses at once. If a subscriber's record cannot be read, the others are sent it, and the send then pauses instead of finishing. **Resume** tries again, and pauses again for as long as a record stays unreadable; **Cancel send** gives up on them.
 - **A run that stops part way**, leaving an email whose outcome is unknown, pauses the send at the next run, once its two-minute lease has ended. That email is still not tried again; **Resume** sends the rest.
-- A send pauses after 5 failures in a row, or 10 runs in a row that could send nothing. **Resume** carries on. **Cancel send** stops it before the next email; one already on its way cannot be taken back.
+- A send pauses after 5 failures in a row, or 10 runs in a row that could send nothing. **Resume** carries on. **Cancel send** stops it before the next email; one already on its way cannot be taken back. A cancelled send cannot be resumed, only approved again within 30 days.
 
 Not handled: if instances run with different first keys while you [change the key](#changing-the-key), one address can get two records and so two emails.
 
@@ -366,16 +366,19 @@ Unsubscribing also deletes the person's [delivery records](#privacy-behaviour) f
 | Round-up | What happens to their delivery record |
 |----------|---------------------------------------|
 | Sent | Deleted. The counts shown for that send drop by one, unless they [are already kept](#after-30-days) |
-| Sending, paused or cancelled | Kept, cut to which send and how it ended (no time, no error), because it can still run and must not reach them twice, even if they sign up again. Deleted if the send later finishes |
+| Sending, paused, or cancelled less than 30 days ago | Kept, cut to which send and how it ended (no time, no error), because it can still run and must not reach them twice, even if they sign up again. Deleted if the send later finishes, or [30 days after](#after-30-days) it is cancelled |
+| Cancelled more than 30 days ago | Deleted once the send task has marked the send as never to be approved again; until then as above |
 | An email that may be on its way | Left, and dealt with by a later run of the send task |
 
 The unsubscribe is recorded first and does not depend on this. The request itself looks at every send and changes at most 10 records; the rest, and whatever failed, is queued for the send task (`* * * * *`). That task works through the queue only in runs that find no send to work, so **while a send is going out it waits until the send finishes or pauses**, and takes a long history 50 sends at a time. EmDash may run it in the same invocation as the purge, so on a host with a low query limit a run can still fail; what failed is tried again an hour later. Where the task does not run (no Cron Trigger, see [batches and limits](#batches-and-limits)), what is left stays. Records of people who unsubscribed before this was added are not looked for; [erasing](#one-persons-data) removes them.
 
 ### After 30 days
 
-Every delivery record of a round-up is deleted **30 days after it has finished sending** (status "Finished"), whether or not anyone has unsubscribed. The counts of sent, failed and outcome not known are saved on the send first, so the Round-up page still shows them; they name nobody. A finished send can never be approved or run again, so deleting its records cannot send anyone a second copy.
+Every delivery record of a round-up is deleted **30 days after it has finished sending** (status "Finished") or **30 days after it is cancelled**, whether or not anyone has unsubscribed. The counts of sent, failed and outcome not known are saved on the send first, so the Round-up page still shows them; they name nobody. A finished send can never be approved or run again, so deleting its records cannot send anyone a second copy.
 
-A round-up that is sending, paused or cancelled has not finished. **The records of a cancelled or paused send are kept with no set time limit**, with their times unless that person [unsubscribes](#delivery-records) or is [erased](#one-persons-data).
+A cancelled send can be approved again for 30 days. After that approving that post for that newsletter is refused, the preview says why, and the send task marks the send ("Cancelled, cannot be sent again") before it deletes the first record. A send cancelled under an earlier build of this plugin has no cancelling time recorded: its 30 days start when the send task first sees it.
+
+A round-up that is sending or paused has not finished. **The records of a paused send are kept with no set time limit**, with their times unless that person [unsubscribes](#delivery-records) or is [erased](#one-persons-data).
 
 The send task does this in runs that find no send to work and no queued unsubscribe, for one send at a time and at most 500 records a run. So it waits while a send is going out, and needs the task (see [batches and limits](#batches-and-limits)): without it nothing is deleted by age. A round-up that finished under an earlier build of this plugin has no finishing time recorded, and its records are not deleted by age.
 
@@ -430,7 +433,8 @@ In the admin, open **Plugins**, then **Subscribers**. It shows how many are conf
 | Round-up | What happens to their delivery record |
 |----------|---------------------------------------|
 | Sent | Deleted. The counts shown for that send drop by one, unless they [are already kept](#after-30-days) |
-| Sending, paused or cancelled | Kept, cut to which send and how it ended (no time, no error), because it can still run and must not reach them twice |
+| Sending, paused, or cancelled less than 30 days ago | Kept, cut to which send and how it ended (no time, no error), because it can still run and must not reach them twice |
+| Cancelled more than 30 days ago | Deleted once the send task has marked the send as never to be approved again; until then as above |
 | An email that may be on its way | Left, and the admin is told to erase again in a few minutes. The send task also takes it up |
 
 Once nothing is on its way, it also removes what earlier unsubscribes [queued](#delivery-records). It can be run again at any time, such as after a send finishes. It cannot be undone, and it never emails anyone.
