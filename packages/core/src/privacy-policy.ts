@@ -117,7 +117,9 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
           ...(separate
             ? [
                 separate.dataLocation && `The mailing list database is held in ${separate.dataLocation}.`,
-                "The records of which newsletters were sent to you are kept in this website's own database.",
+                separate.holdsRecords
+                  ? "The records of which newsletters were sent to you are kept in the same database as the mailing list."
+                  : "The records of which newsletters were sent to you are kept in this website's own database.",
                 privacy.dataLocation && `This website's database is held in ${privacy.dataLocation}.`,
               ]
             : [privacy.dataLocation && `That database is held in ${privacy.dataLocation}.`]),

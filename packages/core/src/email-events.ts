@@ -67,7 +67,7 @@ export async function emailEvents(ctx: RouteContext, config: SignupConfig) {
       await subscribers.suppress(email, type);
       ctx.log.info("newsletter address suppressed", { transport: transport.id, type });
       // A bounce or complaint is not them unsubscribing, so their delivery records stay.
-      if (type === "unsubscribe") await forgetAddress(ctx, subscribers, email, config.now());
+      if (type === "unsubscribe") await forgetAddress(ctx, config.records(ctx), subscribers, email, config.now());
     }
     return answer(200);
   } catch (error) {

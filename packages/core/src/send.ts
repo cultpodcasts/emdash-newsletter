@@ -12,6 +12,8 @@
  * - A claim is given back only for an email that certainly did not go. While another run may still
  *   give one back, the batch is not moved past it.
  * - The subscriber is read again just before sending, so someone who has unsubscribed is left out.
+ * - Delivery records are kept where the list is (delivery-records.ts). None is looked for or made until
+ *   all are there.
  * - A send that is "sent" can never run again, so its delivery records are deleted 30 days after it
  *   finished, and only its counts are kept. No other send's records are deleted by age.
  *
@@ -19,6 +21,7 @@
  */
 import type { PluginContext, StorageCollection } from "emdash";
 import { sha256 } from "./crypto.js";
+import type { DeliveryRecords } from "./delivery-records.js";
 import { roundupMessage } from "./roundup-message.js";
 import { errorName, loadMailer, type SignupConfig } from "./signup.js";
 import type { Subscriber, SubscriberDocument } from "./subscribers.js";
@@ -77,8 +80,13 @@ export interface Send {
   approvedAt: string;
   /** The EmDash user who approved, or whose API token did. */
   approvedBy: string | null;
-  /** Where the next batch starts in the subscriber list. */
+  /**
+   * Where the next batch starts in the subscriber list. With a separate subscriber database it is a
+   * reference to the position kept there, as the position itself names a subscriber.
+   */
   cursor: string | null;
+  /** Set when delivery records of this send are in a separate subscriber database. */
+  recordsApart?: true;
   leaseUntil: number;
   stalls: number;
   failures: number;
@@ -111,7 +119,6 @@ export interface Delivery {
 }
 
 const sendsOf = (ctx: PluginContext) => ctx.storage["sends"] as StorageCollection<Send>;
-const deliveriesOf = (ctx: PluginContext) => ctx.storage["deliveries"] as StorageCollection<Delivery>;
 
 export const sendId = (newsletter: string, post: string) => `${newsletter}.${post}`;
 
@@ -140,20 +147,33 @@ export async function render(draft: Draft, vault: Vault, subscriber: string) {
 
 export const getSend = (ctx: PluginContext, id: string) => sendsOf(ctx).get(id);
 
-async function countDeliveries(ctx: PluginContext, campaign: string): Promise<Counts> {
-  const count = (state: Delivery["state"]) => deliveriesOf(ctx).count({ campaign, state });
+async function countDeliveries(records: DeliveryRecords, campaign: string): Promise<Counts> {
+  const count = (state: Delivery["state"]) => records.deliveries.count({ campaign, state });
   const [sent, failed, unknown] = await Promise.all([count("sent"), count("failed"), count("sending")]);
   return { sent, failed, unknown };
 }
 
-export async function recentSends(ctx: PluginContext, limit: number) {
+/** `counts` is null where they cannot be had just now, so that the sends can still be managed. */
+export async function recentSends(ctx: PluginContext, records: DeliveryRecords, limit: number, now: number) {
   const { items } = await sendsOf(ctx).query({ orderBy: { approvedAt: "desc" }, limit });
+  const settled = await records.settled(now);
   return Promise.all(
-    items.map(async ({ id, data }) => ({ id, send: data, ...(data.counts ?? (await countDeliveries(ctx, id))) })),
+    items.map(async ({ id, data }) => {
+      let counts = data.counts ?? null;
+      // Not counted as none where they are in a database that is not in use.
+      if (!counts && settled && (!data.recordsApart || (await records.apart()))) {
+        try {
+          counts = await countDeliveries(records, id);
+        } catch (error) {
+          ctx.log.error("newsletter delivery records could not be counted", { error: errorName(error) });
+        }
+      }
+      return { id, send: data, counts };
+    }),
   );
 }
 
-/** Creates the sending task. It stays: a run with nothing to do is three queries. */
+/** Creates the sending task. It stays: a run with nothing to do is a few queries. */
 export async function ensureSendScheduled(ctx: PluginContext): Promise<boolean> {
   try {
     if (!ctx.cron) return false;
@@ -172,7 +192,13 @@ export async function ensureSendScheduled(ctx: PluginContext): Promise<boolean> 
  * being sent, or has been sent, to this newsletter. A cancelled send can be approved again; whoever
  * it reached is not sent it twice.
  */
-export async function approve(ctx: PluginContext, draft: Draft, approvedBy: string | null, now: number): Promise<boolean> {
+export async function approve(
+  ctx: PluginContext,
+  records: DeliveryRecords,
+  draft: Draft,
+  approvedBy: string | null,
+  now: number,
+): Promise<boolean> {
   const id = sendId(draft.newsletter, draft.post);
   const current = await sendsOf(ctx).getVersioned(id);
   if (current && current.value.status !== "cancelled") return false;
@@ -187,7 +213,11 @@ export async function approve(ctx: PluginContext, draft: Draft, approvedBy: stri
     stalls: 0,
     failures: 0,
     problem: null,
+    // What the cancelled one claimed is still where it was.
+    ...(current?.value.recordsApart ? { recordsApart: true as const } : {}),
   });
+  // Nothing holds the cancelled send's place in the list any more, and it names a subscriber.
+  if (written.applied && current) await records.dropPosition(current.value.cursor);
   return written.applied;
 }
 
@@ -242,9 +272,10 @@ async function sendPage(
   send: Send,
   mailer: Extract<Awaited<ReturnType<typeof loadMailer>>, { ok: true }>,
   ids: string[],
+  records: DeliveryRecords,
 ): Promise<Outcome> {
   const subscribers = config.store(ctx);
-  const deliveries = deliveriesOf(ctx);
+  const { deliveries } = records;
   const outcome: Outcome = {
     sent: 0,
     failed: 0,
@@ -350,9 +381,9 @@ async function sendPage(
  * How many claims the run whose lease was left to expire made and never settled. A run that ends,
  * in any way it can act on, gives its lease back.
  */
-async function abandonedClaims(ctx: PluginContext, id: string, leaseUntil: number): Promise<number> {
+async function abandonedClaims(records: DeliveryRecords, id: string, leaseUntil: number): Promise<number> {
   const since = new Date(leaseUntil - LEASE_MS).toISOString();
-  const { items } = await deliveriesOf(ctx).query({ where: { campaign: id, state: "sending" }, limit: 100 });
+  const { items } = await records.deliveries.query({ where: { campaign: id, state: "sending" }, limit: 100 });
   return items.filter(({ data }) => (data.at ?? "") >= since).length;
 }
 
@@ -369,8 +400,8 @@ const finishedNow = (now: number): Partial<Send> => ({
 });
 
 /** Once a send can never run again, the records cut down while it could are of no more use. */
-async function deleteCutRecords(ctx: PluginContext, id: string): Promise<void> {
-  const deliveries = deliveriesOf(ctx);
+async function deleteCutRecords(ctx: PluginContext, records: DeliveryRecords, id: string): Promise<void> {
+  const { deliveries } = records;
   try {
     let found: number;
     do {
@@ -388,9 +419,9 @@ async function deleteCutRecords(ctx: PluginContext, id: string): Promise<void> {
  * Deletes the delivery records of one send that finished long enough ago, a limited number at a time:
  * what is left is taken by later runs. Never throws.
  */
-export async function expireDeliveries(ctx: PluginContext, now: number): Promise<void> {
+export async function expireDeliveries(ctx: PluginContext, records: DeliveryRecords, now: number): Promise<void> {
   const sends = sendsOf(ctx);
-  const deliveries = deliveriesOf(ctx);
+  const { deliveries } = records;
   try {
     const due = await sends.query({ where: { recordsDue: { lte: now } }, orderBy: { recordsDue: "asc" }, limit: 1 });
     const id = due.items[0]?.id;
@@ -404,8 +435,16 @@ export async function expireDeliveries(ctx: PluginContext, now: number): Promise
       return written.applied;
     };
     try {
+      // They are in the separate database, which is not in use: nothing to count or delete here, and
+      // the date is kept for when it is.
+      if (send.recordsApart && !(await records.apart())) {
+        ctx.log.warn("newsletter delivery records are due in a subscriber database that is not in use");
+        await save({ ...send, recordsDue: now + EXPIRY_RETRY_MS });
+        return;
+      }
+      await records.sweepPositions(now);
       // Before the first is deleted, so that the Round-up page still says how it went.
-      if (!send.counts && !(await save({ ...send, counts: await countDeliveries(ctx, id) }))) return;
+      if (!send.counts && !(await save({ ...send, counts: await countDeliveries(records, id) }))) return;
       for (let page = 0; page < EXPIRY_PAGES; page++) {
         const { items } = await deliveries.query({ where: { campaign: id }, limit: 100 });
         if (items.length) await deliveries.deleteMany(items.map((item) => item.id));
@@ -429,15 +468,51 @@ export async function expireDeliveries(ctx: PluginContext, now: number): Promise
  * Sends the next batch of one send: the one named, or else the oldest waiting. Null if there was
  * nothing to do, including when another run has it.
  */
-export async function runSend(ctx: PluginContext, config: SignupConfig, only?: string): Promise<Batch | null> {
+export async function runSend(
+  ctx: PluginContext,
+  config: SignupConfig,
+  only?: string,
+  movePages?: number,
+): Promise<Batch | null> {
   const now = config.now();
   const id = only ?? (await nextSend(ctx, now));
   if (!id) return null;
   const sends = sendsOf(ctx);
-  const current = await sends.getVersioned(id);
-  if (!current || current.value.status !== "sending" || current.value.leaseUntil > now) return null;
+  const waiting = async () => {
+    const found = await sends.getVersioned(id);
+    return found?.value.status === "sending" && found.value.leaseUntil <= now ? found : null;
+  };
+  if (!(await waiting())) return null;
+  const records = config.records(ctx);
+  // Before any claim is looked for or made: one not moved yet would be missed, and the email sent again.
+  const settled = await records.settled(now, movePages);
+  // Read again, as moving may have written to it.
+  const current = await waiting();
+  if (!current) return null;
+  const stalledFrom = (before: Send, problem: string) => {
+    const stalls = before.stalls + 1;
+    return { stalls, problem, ...(stalls >= PAUSE_AFTER_STALLS ? { status: "paused" as const } : {}) };
+  };
+  if (!settled) {
+    // Said on the send. Only a move that fails counts towards pausing it: a long one is getting on.
+    const changes = records.failure
+      ? stalledFrom(current.value, `delivery records could not be moved to the subscriber database (${records.failure})`)
+      : { stalls: 0, problem: "delivery records are still being moved to the subscriber database; sending starts when all are there" };
+    await sends.compareAndSet(id, current.revision, { ...current.value, ...changes });
+    return { sent: 0, failed: 0 };
+  }
   // Before the lease is taken again, so that if this fails it is looked for again.
-  const lost = current.value.leaseUntil ? await abandonedClaims(ctx, id, current.value.leaseUntil) : 0;
+  let lost: number;
+  try {
+    lost = current.value.leaseUntil ? await abandonedClaims(records, id, current.value.leaseUntil) : 0;
+  } catch (error) {
+    const name = errorName(error);
+    ctx.log.error("newsletter delivery records could not be read", { error: name });
+    // The old lease stays on it, so that the claims are still looked for.
+    const problem = `the delivery records could not be read (${name})`;
+    await sends.compareAndSet(id, current.revision, { ...current.value, ...stalledFrom(current.value, problem) });
+    return { sent: 0, failed: 0 };
+  }
   if (lost) {
     const problem =
       `a run stopped part way, leaving ${lost} email(s) that may or may not have gone and will not be tried again. ` +
@@ -451,15 +526,17 @@ export async function runSend(ctx: PluginContext, config: SignupConfig, only?: s
     });
     return paused.applied ? { sent: 0, failed: 0 } : null;
   }
-  const send: Send = { ...current.value, leaseUntil: now + LEASE_MS };
+  const send: Send = {
+    ...current.value,
+    leaseUntil: now + LEASE_MS,
+    // Before the first claim is made.
+    ...((await records.apart()) ? { recordsApart: true as const } : {}),
+  };
   const lease = await sends.compareAndSet(id, current.revision, send);
   if (!lease.applied) return null;
   /** Lost if the send was cancelled meanwhile; the delivery documents still stop repeats. */
   const finish = (changes: Partial<Send>) => sends.compareAndSet(id, lease.revision, { ...send, leaseUntil: 0, ...changes });
-  const stalled = (problem: string) => {
-    const stalls = send.stalls + 1;
-    return { stalls, problem, ...(stalls >= PAUSE_AFTER_STALLS ? { status: "paused" as const } : {}) };
-  };
+  const stalled = (problem: string) => stalledFrom(send, problem);
 
   const mailer = await loadMailer(ctx, config);
   if (!mailer.ok) {
@@ -480,10 +557,11 @@ export async function runSend(ctx: PluginContext, config: SignupConfig, only?: s
 
   let page;
   try {
+    const from = await records.position(send.cursor);
     page = await config.store(ctx).query({
       where: { status: "active" },
       limit: config.options.sendBatchSize,
-      ...(send.cursor ? { cursor: send.cursor } : {}),
+      ...(from ? { cursor: from } : {}),
     });
   } catch (error) {
     const name = errorName(error);
@@ -493,10 +571,19 @@ export async function runSend(ctx: PluginContext, config: SignupConfig, only?: s
   }
   // The page only says whom to look at; a subscriber is not due unless they were then too.
   const ids = page.items.filter(({ data }) => isDue(data, send)).map((item) => item.id);
-  const outcome = await sendPage(ctx, config, id, send, mailer, ids);
+  const outcome = await sendPage(ctx, config, id, send, mailer, ids, records);
   const progress = outcome.sent + outcome.failed > 0;
   const unread = !!send.unread || outcome.unread;
   const listEnd = outcome.complete && !page.hasMore;
+  let next = send.cursor;
+  if (outcome.complete) {
+    try {
+      next = await records.savePosition(page.cursor ?? null);
+    } catch (error) {
+      // The page is looked at again, where the claims on it stop a second copy.
+      outcome.problem = `the place in the list could not be saved (${errorName(error)})`;
+    }
+  }
   const finished = await finish({
     failures: outcome.failures,
     stalls: 0,
@@ -504,7 +591,7 @@ export async function runSend(ctx: PluginContext, config: SignupConfig, only?: s
     problem: outcome.problem ?? (unread ? "a subscriber's record could not be read; the send will not finish without them" : null),
     ...(!progress && outcome.problem ? stalled(outcome.problem) : {}),
     ...(outcome.pause ? { status: "paused" } : {}),
-    ...(outcome.complete ? { cursor: page.cursor ?? null } : {}),
+    cursor: next,
     ...(listEnd && !unread ? finishedNow(config.now()) : {}),
     // Not "sent": whoever could not be read has no claim, so another pass of the list tries them.
     ...(listEnd && unread
@@ -518,6 +605,9 @@ export async function runSend(ctx: PluginContext, config: SignupConfig, only?: s
         }
       : {}),
   });
-  if (listEnd && !unread && finished.applied) await deleteCutRecords(ctx, id);
+  // Whichever of the two the send does not hold.
+  const held = finished.applied ? (listEnd && unread ? null : next) : send.cursor;
+  for (const saved of new Set([send.cursor, next])) if (saved !== held) await records.dropPosition(saved);
+  if (listEnd && !unread && finished.applied) await deleteCutRecords(ctx, records, id);
   return { sent: outcome.sent, failed: outcome.failed };
 }

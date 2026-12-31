@@ -1,6 +1,7 @@
 import { PluginRouteError, type PluginContext, type RouteContext } from "emdash";
 import { alreadySubscribedMessage, confirmationMessage, type MessageBody, type MessageContext } from "./messages.js";
 import type { ResolvedOptions } from "./options.js";
+import type { DeliveryRecords } from "./delivery-records.js";
 import { forgetDeliveries } from "./person.js";
 import { currentPolicy } from "./privacy-policy.js";
 import type { EmailTransport, OutgoingEmail } from "./transport.js";
@@ -22,6 +23,8 @@ export interface SignupConfig {
   transports: EmailTransport[];
   /** The subscriber records themselves, for the send: the site's storage, or the external database. */
   store: (ctx: PluginContext) => SubscriberStore;
+  /** Delivery records and queued cleanups: wherever the list is. */
+  records: (ctx: PluginContext) => DeliveryRecords;
   /** What the privacy text says of who holds the list. */
   subscriberFacts: (ctx: PluginContext) => Promise<SubscriberFacts>;
   /** Who holds the list. `request` replaces the clock and gives the keys that signup needs. */
@@ -308,7 +311,8 @@ export async function unsubscribe(
   const newsletter = all ? null : target.newsletter;
   const result = await config.subscribers(ctx).unsubscribe(target.subscriber, newsletter);
   // With no newsletter left they have unsubscribed from everything, whichever link it was.
-  await forgetDeliveries(ctx, [target.subscriber], result === "unsubscribed-all" ? null : newsletter, config.now());
+  const left = result === "unsubscribed-all" ? null : newsletter;
+  await forgetDeliveries(ctx, config.records(ctx), [target.subscriber], left, config.now());
   return result;
 }
 

@@ -223,7 +223,17 @@ async function site(subscriberStore, options) {
   };
   const sends = new PluginStorageRepository(db, PLUGIN_ID, "sends", plugin.storage.sends.indexes);
   const send = async () => (await sends.query({})).items[0].data;
-  return { fake, clock, logs, post, invoke, signup, subscribe, admin, approve, send, run, own, policy };
+  const records = (name) => new PluginStorageRepository(db, PLUGIN_ID, name, plugin.storage[name].indexes);
+  /** A signed-in admin, as the Subscribers page asks for. */
+  const person = async (action_id, address) =>
+    (
+      await manager.invokeRoute(PLUGIN_ID, "admin", {
+        request: new Request(`${SITE}/_emdash/api/plugins/${PLUGIN_ID}/admin`, { method: "POST", headers: { "x-emdash-request": "1" } }),
+        user: { id: "admin-1", email: "admin@example.com", name: "Admin", role: 50, createdAt: new Date().toISOString() },
+        body: { page: "/subscribers", type: "block_action", action_id, value: { address } },
+      })
+    ).data;
+  return { fake, clock, logs, post, invoke, signup, subscribe, admin, approve, send, run, own, policy, records, person, sends };
 }
 
 test("plugin on libSQL: signups are kept there, and a round-up run twice at once reaches each reader once", async () => {
@@ -398,4 +408,252 @@ test("plugin on libSQL: the privacy text describes the separate database, and on
   assert.match(told, /The mailing list database is held in Frankfurt\./);
   assert.match(told, /Backups of the mailing list database are kept for one day\./);
 
+});
+
+const TABLES = { deliveries: "newsletter_deliveries", cleanups: "newsletter_cleanups" };
+const idOf = async (email) => (await openVaults())[0].idFor(email);
+const sentTo = (s, email) => s.fake.sent.filter(({ message }) => message.to === email && message.subject === "Weekly summary").length;
+
+/** A send approved and part done, with its records then put where the earlier build kept them. */
+async function upgraded({ store, options, readers }) {
+  const s = await site(store, options);
+  for (const email of readers) await s.subscribe(email);
+  s.clock.now += 60_000;
+  s.fake.sent.length = 0;
+  await s.approve();
+  await s.run("send-roundup");
+  const { items } = await store.records.deliveries.query({ limit: 100 });
+  for (const { id, data } of items) await s.records("deliveries").put(id, data);
+  await store.records.deliveries.deleteMany(items.map(({ id }) => id));
+  const [{ id, data }] = (await s.sends.query({})).items;
+  delete data.recordsApart; // Which the earlier build did not write.
+  await s.sends.put(id, data);
+  // A send that finished in that run holds no position.
+  if (data.cursor) {
+    const reference = data.cursor.slice("ref:".length);
+    const { position } = (await store.records.positions.getVersioned(reference)).value;
+    await s.sends.put(id, { ...data, cursor: position });
+    await store.records.positions.deleteMany([reference]);
+  }
+  return { ...s, id };
+}
+
+const READERS = ["one@example.org", "two@example.org", "three@example.org"];
+
+test("plugin on libSQL: records left in the site's storage are moved, and nobody is sent a round-up twice", async () => {
+  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const s = await upgraded({ store, options: { sendBatchSize: 1 }, readers: READERS });
+  assert.equal(s.fake.sent.length, 1);
+  assert.doesNotMatch((await s.send()).cursor, /^ref:/, "as the earlier build left it");
+  const first = s.fake.sent[0].message.to;
+  // Claims from a send of the earlier build: one for a reader not yet reached by it.
+  const second = READERS.find((email) => email !== first);
+  await s.records("deliveries").put(`${s.id}/${await idOf(second)}`, { campaign: s.id, state: "sent", at: "2030-01-01T00:00:00.000Z" });
+  // More than one run moves, all ahead of the two claims.
+  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, state: "sent" });
+  await s.records("cleanups").put("gone/_all", { subscriber: "gone", newsletter: null, before: "2029-01-01", due: s.clock.now + 1e9 });
+
+  await s.run("send-roundup");
+  assert.equal(s.fake.sent.length, 1, "nothing is sent while records are still to be moved");
+  assert.ok((await s.records("deliveries").count()) > 0);
+  for (let n = 0; n < 8; n++) await s.run("send-roundup");
+  assert.equal((await s.send()).status, "sent");
+  assert.equal(sentTo(s, first), 1);
+  assert.equal(sentTo(s, second), 0, "its claim was moved before anything was sent");
+  assert.equal(s.fake.sent.length, 2);
+  assert.equal(await s.records("deliveries").count(), 0);
+  assert.equal(await s.records("cleanups").count(), 0);
+  assert.equal(await store.records.cleanups.count(), 1);
+  assert.equal(await store.records.deliveries.count({ campaign: s.id }), 3);
+});
+
+test("plugin on libSQL: while records are being moved, an unsubscribe waits its turn and erasure says so", async () => {
+  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const s = await upgraded({ store, options: {}, readers: READERS.slice(0, 2) });
+  assert.equal((await s.send()).status, "sent");
+  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, state: "sent" });
+  const [leaver, eraser] = READERS;
+  const header = s.fake.sent.find(({ message }) => message.to === leaver).message.headers["List-Unsubscribe"];
+  assert.ok((await s.invoke("unsubscribe", undefined, "POST", new URL(header.slice(1, -1)).search)).success);
+  const queued = async () => (await store.records.cleanups.query({})).items.map(({ data }) => data.subscriber);
+  assert.deepEqual(await queued(), [await idOf(leaver)]);
+
+  assert.match((await s.person("erase", eraser)).toast.message, /still being moved/);
+  assert.match(JSON.stringify((await s.person("download", eraser)).blocks), /still being moved/);
+
+  for (let n = 0; n < 6; n++) await s.run("send-roundup");
+  assert.equal((await s.send()).recordsApart, true, "marked as its records moved");
+  assert.deepEqual(await queued(), []);
+  assert.equal(await s.records("deliveries").count(), 0);
+  for (const email of [leaver, eraser]) {
+    assert.equal((await store.records.deliveries.getVersioned(`${s.id}/${await idOf(email)}`)), null, email);
+  }
+});
+
+test("plugin on libSQL: with the delivery records unreachable a send stalls and says why, and can still be cancelled", async () => {
+  const store = libsqlSubscriberStore(connect(fileUrl()));
+  let down = false;
+  const gone = (records) =>
+    Object.fromEntries(
+      Object.entries(records).map(([name, work]) => [name, (...args) => (down ? Promise.reject(new Error("secret")) : work(...args))]),
+    );
+  const s = await site({ ...store, records: { ...store.records, deliveries: gone(store.records.deliveries) } });
+  await s.subscribe(EMAIL);
+  s.clock.now += 60_000;
+  s.fake.sent.length = 0;
+  await s.approve();
+  down = true;
+  // The first run stops at the claim, and leaves its lease to run out.
+  await s.run("send-roundup").catch(() => {});
+  for (let n = 0; n < 10; n++) {
+    s.clock.now += 3 * 60_000;
+    await s.run("send-roundup");
+  }
+  assert.equal((await s.send()).status, "paused");
+  assert.match((await s.send()).problem, /delivery records could not be read/);
+  assert.equal(s.fake.sent.length, 0);
+  const page = JSON.stringify(await s.admin({ type: "page_load", page: "/roundup" }));
+  assert.match(page, /Cannot be counted just now/);
+  assert.match(page, /Cancel send/);
+  assert.ok(!s.logs.join("\n").includes("secret"));
+});
+
+test("libSQL: a database from before delivery records gets their tables, and after that one statement finds them", async () => {
+  const url = fileUrl();
+  const client = connect(url);
+  const statements = [];
+  const counted = () => libsqlSubscriberStore({ execute: (statement) => (statements.push(statement.sql), client.execute(statement)) });
+  await counted().count();
+  for (const table of ["newsletter_deliveries", "newsletter_cleanups", "newsletter_send_positions"]) {
+    await client.execute(`DROP TABLE ${table}`);
+  }
+  await counted().records.deliveries.count();
+  statements.length = 0;
+  await counted().records.deliveries.count();
+  assert.equal(statements.length, 2, statements.join("\n"));
+});
+
+test("plugin on libSQL: a store that cannot hold delivery records is refused", () => {
+  const { records: _, ...old } = libsqlSubscriberStore(connect());
+  assert.throws(() => createNewsletterPlugin({}, { subscriberStore: old }), /cannot hold delivery records/);
+});
+
+/** Positions held in the subscriber database. */
+const positionsIn = async (store) => (await store.records.positions.query({ limit: 100 })).items.length;
+
+test("plugin on libSQL: while moving fails, the waiting send says why and pauses", async () => {
+  const store = libsqlSubscriberStore(connect(fileUrl()));
+  let down = false;
+  const deliveries = {
+    ...store.records.deliveries,
+    insertMany: (items) => (down ? Promise.reject(new Error("gone")) : store.records.deliveries.insertMany(items)),
+  };
+  const s = await upgraded({
+    store: { ...store, records: { ...store.records, deliveries } },
+    options: { sendBatchSize: 1 },
+    readers: READERS,
+  });
+  down = true;
+  await s.run("send-roundup");
+  assert.match((await s.send()).problem, /could not be moved to the subscriber database/);
+  assert.equal((await s.send()).status, "sending");
+  for (let n = 0; n < 9; n++) await s.run("send-roundup");
+  assert.equal((await s.send()).status, "paused");
+  assert.equal(s.fake.sent.length, 1);
+});
+
+test("plugin on libSQL: a long move is said on the send and does not pause it", async () => {
+  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const s = await upgraded({ store, options: { sendBatchSize: 1 }, readers: READERS });
+  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, state: "sent" });
+  await s.run("send-roundup");
+  const { status, stalls, problem } = await s.send();
+  assert.deepEqual([status, stalls], ["sending", 0]);
+  assert.match(problem, /still being moved/);
+});
+
+test("plugin on libSQL: of two movers one waits, so an erased record is not put back", async () => {
+  const store = libsqlSubscriberStore(connect(fileUrl()));
+  let hold = null;
+  let reached;
+  const deliveries = {
+    ...store.records.deliveries,
+    async insertMany(items) {
+      const waiting = hold;
+      hold = null;
+      if (waiting) {
+        reached();
+        await waiting;
+      }
+      return store.records.deliveries.insertMany(items);
+    },
+  };
+  const s = await upgraded({ store: { ...store, records: { ...store.records, deliveries } }, options: {}, readers: [EMAIL] });
+  const key = `${s.id}/${await idOf(EMAIL)}`;
+  let release;
+  hold = new Promise((resolve) => (release = resolve));
+  const atInsert = new Promise((resolve) => (reached = resolve));
+  const first = s.run("send-roundup");
+  await atInsert;
+  assert.match((await s.person("erase", EMAIL)).toast.message, /still being moved/);
+  release();
+  await first;
+  assert.doesNotMatch((await s.person("erase", EMAIL)).toast.message, /still being moved/);
+  assert.equal(await store.records.deliveries.getVersioned(key), null);
+  assert.equal(await s.records("deliveries").count(), 0);
+});
+
+test("plugin on libSQL: approving a cancelled send again leaves no position behind", async () => {
+  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const s = await site(store, { sendBatchSize: 1 });
+  for (const email of READERS) await s.subscribe(email);
+  s.clock.now += 60_000;
+  await s.approve();
+  await s.run("send-roundup");
+  assert.equal(await positionsIn(store), 1);
+  const [{ id }] = (await s.sends.query({})).items;
+  await s.admin({ type: "block_action", action_id: "cancel", value: { id } });
+  await s.approve();
+  assert.equal(await positionsIn(store), 0);
+});
+
+test("plugin on libSQL: erasure and expiry delete a position that no send holds", async () => {
+  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const s = await site(store);
+  await s.subscribe(EMAIL);
+  s.clock.now += 60_000;
+  await s.approve();
+  await s.run("send-roundup");
+  const orphan = async () => store.records.positions.compareAndSet(crypto.randomUUID(), null, { position: "left" });
+  await orphan();
+  await s.person("erase", "someone@example.org");
+  assert.equal(await positionsIn(store), 0, "erasure");
+  await orphan();
+  s.clock.now += 31 * 24 * 60 * 60_000;
+  await s.run("send-roundup");
+  assert.equal(await positionsIn(store), 0, "expiry");
+});
+
+test("plugin on libSQL: while the subscriber database is not in use, a send's due date and counts are left", async () => {
+  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const s = await site(store);
+  await s.subscribe(EMAIL);
+  s.clock.now += 60_000;
+  await s.approve();
+  await s.run("send-roundup");
+  assert.equal((await s.send()).status, "sent");
+  // Both now hold subscribers, so neither list is used and the records looked at are the site's.
+  await s.own.put("a".repeat(64), { status: "unsubscribed", keyId: "k" });
+  s.clock.now += 31 * 24 * 60 * 60_000;
+  await s.run("send-roundup");
+  const { recordsDue, counts } = await s.send();
+  assert.ok(recordsDue > s.clock.now, "kept, and put back");
+  assert.equal(counts, undefined);
+  assert.match(JSON.stringify(await s.admin({ type: "page_load", page: "/roundup" })), /Cannot be counted just now/);
+  await s.own.delete("a".repeat(64));
+  s.clock.now = recordsDue;
+  await s.run("send-roundup");
+  assert.equal((await s.send()).counts.sent, 1);
+  assert.equal((await s.send()).recordsDue, undefined);
+  assert.equal(await store.records.deliveries.count(), 0);
 });

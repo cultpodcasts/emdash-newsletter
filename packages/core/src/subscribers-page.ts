@@ -10,6 +10,7 @@
  */
 import type { RouteContext } from "emdash";
 import { banner, record, type Block } from "./blocks.js";
+import type { DeliveryRecords } from "./delivery-records.js";
 import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
 import type { ResolvedOptions } from "./options.js";
 import { cleanupsWaiting, eraseAll, forgetAddress, roundupsSentTo, type Erased } from "./person.js";
@@ -143,20 +144,31 @@ function personButtons(address: string): Block[] {
 /** Everything held about one person, as JSON to copy: EmDash's admin offers a plugin no file download. */
 async function download(
   ctx: RouteContext,
+  records: DeliveryRecords,
   subscribers: SubscriberProvider,
   address: string,
   now: number,
 ): Promise<Response> {
   const [stored, notEmailed] = await Promise.all([subscribers.stored(address), subscribers.suppression(address)]);
   const references = stored.map(({ subscriber }) => subscriber);
+  if (!(await records.settled(now))) {
+    // Some would be left out, and it would not say so.
+    return {
+      blocks: [
+        HEADER,
+        banner("Not ready", "Delivery records are still being moved to the subscriber database. Try again in a few minutes."),
+        BACK,
+      ],
+    };
+  }
   const data = JSON.stringify(
     {
       address,
       exportedAt: new Date(now).toISOString(),
       notEmailed,
       list: stored.flatMap(({ record }) => (record ? [record] : [])),
-      roundups: await roundupsSentTo(ctx, references),
-      deletionsWaiting: await cleanupsWaiting(ctx, references),
+      roundups: await roundupsSentTo(ctx, records, references),
+      deletionsWaiting: await cleanupsWaiting(records, references),
     },
     null,
     2,
@@ -180,6 +192,7 @@ async function download(
 
 async function erase(
   ctx: RouteContext,
+  records: DeliveryRecords,
   subscribers: SubscriberProvider,
   options: ResolvedOptions,
   address: string,
@@ -190,11 +203,15 @@ async function erase(
   const held = (await subscribers.held(address)).length > 0;
   if (held) await subscribers.suppress(address, "unsubscribe");
   const references = (await subscribers.stored(address)).map(({ subscriber }) => subscriber);
-  const erased: Erased = await eraseAll(ctx, references, now);
-  const { deleted, kept, busy } = erased;
+  const erased: Erased = await eraseAll(ctx, records, references, now);
+  const { deleted, kept, busy, moving } = erased;
   // Never the address, or its hash.
   if (held || deleted || kept) ctx.log.info("newsletter subscriber data erased", { user: ctx.user?.id ?? null });
   const page = await detail(subscribers, options, address);
+  if (moving) {
+    const message = "Partly erased: delivery records are still being moved. Erase again in a few minutes.";
+    return { ...page, toast: { type: "error", message } };
+  }
   if (busy) {
     return {
       ...page,
@@ -283,11 +300,13 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
         return { blocks: [HEADER, banner("Subscribers", "Enter a valid email address.", "error"), BACK] };
       }
       if (action === "download") {
-        const page = await download(ctx, subscribers, address, config.now());
+        const page = await download(ctx, config.records(ctx), subscribers, address, config.now());
         ctx.log.info("newsletter subscriber data shown", { user: ctx.user?.id ?? null });
         return page;
       }
-      if (action === "erase") return await erase(ctx, subscribers, config.options, address, config.now());
+      if (action === "erase") {
+        return await erase(ctx, config.records(ctx), subscribers, config.options, address, config.now());
+      }
       if (action !== "remove") return await detail(subscribers, config.options, address);
       // Only what is held is removed: this must not record an address nobody signed up with.
       const held = (await subscribers.held(address)).length > 0;
@@ -295,7 +314,7 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
         await subscribers.suppress(address, "unsubscribe");
         // Never the address, or its hash.
         ctx.log.info("newsletter subscriber removed", { user: ctx.user?.id ?? null });
-        await forgetAddress(ctx, subscribers, address, config.now());
+        await forgetAddress(ctx, config.records(ctx), subscribers, address, config.now());
       }
       return {
         ...(await list(subscribers, config.options)),

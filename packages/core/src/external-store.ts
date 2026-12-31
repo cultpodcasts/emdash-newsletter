@@ -1,7 +1,7 @@
 /**
  * A subscriber store outside the site's database, such as Turso, that the site passes to the plugin
  * in place of its own storage. The built-in provider runs on it unchanged, so it keeps the same
- * rules. This adds what only applies to a separate database: when it cannot be reached the answer is
+ * rules. Delivery records go with the list (delivery-records.ts). This adds what only applies to a separate database: when it cannot be reached the answer is
  * "unavailable", never the site's own storage instead; and while that storage still holds
  * subscribers it is not used, so that their unsubscribes and reports are not forgotten.
  *
@@ -11,11 +11,14 @@
  * may still stand in the other.
  */
 import type { PluginContext } from "emdash";
+import { separateRecords, type ExternalRecords } from "./delivery-records.js";
 import { errorName } from "./signup.js";
 import { unavailable, type SubscriberFacts } from "./subscriber-provider.js";
 import { storeFor, type SubscriberStore } from "./subscribers.js";
 
 export interface ExternalSubscriberStore extends SubscriberStore {
+  /** Delivery records and the rest that is kept about a subscriber, in the same database. */
+  readonly records: ExternalRecords;
   /** What the privacy text says about this database. Each sentence has to be true of it. */
   readonly privacyFacts: {
     /** A whole sentence, in the site's voice. */
@@ -81,6 +84,8 @@ export function externalList(ctx: PluginContext, external: ExternalSubscriberSto
   return {
     remote,
     requireExternal,
+    /** Delivery records, queued cleanups and places in the list: wherever the list is. */
+    deliveryRecords: () => separateRecords(ctx, external.records, heldHere, call),
     /** For unsubscribing, reports, the admin and the purge: wherever the list is. */
     records: through(() => (chosen ??= choose())),
     /** For the send. */
@@ -91,7 +96,7 @@ export function externalList(ctx: PluginContext, external: ExternalSubscriberSto
     /** What the privacy text says of where the list is. `builtIn` is what is said of the site's own. */
     async privacyFacts(builtIn: SubscriberFacts): Promise<SubscriberFacts> {
       const { heldIn, ...separate } = external.privacyFacts;
-      if (!(await heldHere())) return { heldIn, separate };
+      if (!(await heldHere())) return { heldIn, separate: { ...separate, holdsRecords: true } };
       try {
         if ((await external.count()) === 0) return builtIn;
       } catch {
