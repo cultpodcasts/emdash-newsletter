@@ -370,7 +370,7 @@ The unsubscribe is recorded first and does not depend on this. The request itsel
 
 Every delivery record of a round-up is deleted **30 days after it has finished sending** (status "Finished"), whether or not anyone has unsubscribed. The counts of sent, failed and outcome not known are saved on the send first, so the Round-up page still shows them; they name nobody. A finished send can never be approved or run again, so deleting its records cannot send anyone a second copy.
 
-A round-up that is sending, paused or cancelled has not finished, and its records are kept with no time limit.
+A round-up that is sending, paused or cancelled has not finished. **The records of a cancelled or paused send are kept with no set time limit**, with their times unless that person [unsubscribes](#delivery-records) or is [erased](#one-persons-data).
 
 The send task does this in runs that find no send to work and no queued unsubscribe, for one send at a time and at most 500 records a run. So it waits while a send is going out, and needs the task (see [batches and limits](#batches-and-limits)): without it nothing is deleted by age. A round-up that finished under an earlier build of this plugin has no finishing time recorded, and its records are not deleted by age.
 
@@ -424,7 +424,7 @@ In the admin, open **Plugins**, then **Subscribers**. It shows how many are conf
 
 | Round-up | What happens to their delivery record |
 |----------|---------------------------------------|
-| Sent | Deleted. The counts shown for that send drop by one |
+| Sent | Deleted. The counts shown for that send drop by one, unless they [are already kept](#after-30-days) |
 | Sending, paused or cancelled | Kept, cut to which send and how it ended (no time, no error), because it can still run and must not reach them twice |
 | An email that may be on its way | Left, and the admin is told to erase again in a few minutes. The send task also takes it up |
 

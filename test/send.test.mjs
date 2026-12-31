@@ -1169,3 +1169,71 @@ test("expiry waits for queued cleanups, and one that fails is put back without h
   await s.run();
   assert.equal(await records(s, campaign), 0);
 });
+
+test("records are not deleted for a send that is not finished, even one marked as due", async () => {
+  for (const status of ["sending", "paused", "cancelled"]) {
+    const s = await site();
+    await s.subscribe(ONE);
+    await s.approve();
+    await s.drain();
+    const { id: campaign, data } = await s.send();
+    // Leased, so that the one still "sending" is left to expiry and not worked.
+    await s.sends.put(campaign, { ...data, status, recordsDue: s.clock.now, leaseUntil: s.clock.now + DAY });
+    await s.run();
+    assert.equal(await records(s, campaign), 1, status);
+  }
+});
+
+test("a send that is cancelled or paused is never given a time for its records to be deleted", async () => {
+  const unfinished = async (s, status, what) => {
+    const { data } = await s.send();
+    assert.equal(data.status, status, what);
+    assert.equal(data.recordsDue, undefined, what);
+    assert.equal(data.finishedAt, undefined, what);
+  };
+  const started = async (options) => {
+    const s = await site(options);
+    await s.subscribe(ONE);
+    await s.subscribe("two@example.org");
+    await s.approve();
+    return s;
+  };
+
+  let s = await started({ options: { sendBatchSize: 1 } });
+  await s.run();
+  const { id } = await s.send();
+  await s.sends.put(id, { ...(await s.sends.get(id)), status: "paused" });
+  await s.press("cancel", { id });
+  await unfinished(s, "cancelled", "cancelled after it was paused");
+
+  s = await started({ options: { sendBatchSize: 1 } });
+  await s.run();
+  await s.press("cancel", { id: (await s.send()).id });
+  await unfinished(s, "cancelled", "cancelled while sending");
+
+  s = await started();
+  await s.access.set("fromName", "Someone else");
+  await s.run();
+  await unfinished(s, "paused", "the sender changed");
+
+  s = await site();
+  await s.subscribeMany(5);
+  await s.approve();
+  s.fake.failing = true;
+  await s.run();
+  await unfinished(s, "paused", "failures in a row");
+
+  s = await site();
+  await s.subscribe(ONE, undefined, { email: "not a sealed address" });
+  await s.approve();
+  await s.run();
+  await unfinished(s, "paused", "a record that cannot be read, at the end of the list");
+
+  s = await site();
+  const reader = await s.subscribe(ONE);
+  await s.approve();
+  await dieHolding(s, reader);
+  s.clock.now += 2 * 60_000;
+  await s.run();
+  await unfinished(s, "paused", "a run that stopped part way");
+});
