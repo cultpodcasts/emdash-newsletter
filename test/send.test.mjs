@@ -26,7 +26,7 @@ const block = (text) => ({
   markDefs: [],
   children: [{ _type: "span", _key: crypto.randomUUID(), text, marks: [] }],
 });
-const SETTINGS = { fromAddress: "news@example.com", testAddress: "editor@example.org", postalAddress: "1 Example Street" };
+const SETTINGS = { fromAddress: "news@example.com", testAddress: "editor@example.org", postalAddress: "1 Example Street", contactDetails: "hello@example.com" };
 const WEEKLY = { confirmedAt: "2030-01-01T00:00:00.000Z" };
 
 async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, sendBudgetMs, cronMissing = false } = {}) {
@@ -265,7 +265,8 @@ test("each confirmed subscriber is sent HTML and text, with their own unsubscrib
     assert.ok(part.includes(`?unsubscribe=u1.${id}.weekly.`), "this newsletter");
     assert.ok(part.includes(`?unsubscribe=u1.${id}._all.`), "all newsletters");
     assert.ok(part.includes("The first words"));
-    assert.ok(part.includes("1 Example Street"));
+    // CASL, SOR/2012-36 section 2: who sent it, a mailing address and a way to make contact.
+    assert.ok(part.includes("Sent by Example News, 1 Example Street. Contact: hello@example.com"), part);
   }
   assert.ok(message.headers["List-Unsubscribe"].includes(`u1.${id}.weekly.`));
   assert.equal(message.headers["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click");
@@ -325,9 +326,10 @@ test("what was approved is what goes out, even if the post is edited afterwards"
 test("approval is not offered without a postal address, https, or a newsletter transport", async () => {
   for (const given of [
     { settings: { fromAddress: "news@example.com" } },
+    { settings: { ...SETTINGS, contactDetails: "" } },
     { siteUrl: "http://news.example.com" },
     { transport: createFakeTransport({ newsletters: false }) },
-    { settings: { postalAddress: "1 Example Street" } },
+    { settings: { postalAddress: "1 Example Street", contactDetails: "hello@example.com" } },
   ]) {
     const s = await site(given);
     const response = await s.preview();

@@ -19,6 +19,7 @@ import { format } from "node:util";
 import { after } from "node:test";
 import { createNewsletterPlugin, PLUGIN_ID } from "@cultpodcasts/emdash-newsletter";
 import { GET as newsletterPage } from "@cultpodcasts/emdash-newsletter/page";
+import { newsletterSignupNotice } from "@cultpodcasts/emdash-newsletter/signup-notice";
 import { postmarkTransport } from "@cultpodcasts/emdash-newsletter-postmark";
 import { resendTransport } from "@cultpodcasts/emdash-newsletter-resend";
 import { sesTransport } from "@cultpodcasts/emdash-newsletter-ses";
@@ -36,6 +37,7 @@ export const HOUR = 60 * MINUTE;
 export const DAY = 24 * HOUR;
 export const START = Date.parse("2030-01-01T00:00:00Z");
 export const POSTAL_ADDRESS = "1 Example Street, Exampletown";
+export const CONTACT = "hello@example.com";
 export const ADMIN_EMAIL = "admin@example.com";
 export const TEST_ADDRESS = "editor@example.org";
 export const PROVIDERS = ["ses", "postmark", "resend"];
@@ -342,6 +344,7 @@ export async function startSite({ provider = "ses", options = {}, settings = {},
     fromName: "Example News",
     testAddress: TEST_ADDRESS,
     postalAddress: POSTAL_ADDRESS,
+    contactDetails: CONTACT,
     ...Object.assign({}, ...Object.values(PROVIDER_SETTINGS)),
     ...settings,
   };
@@ -401,16 +404,20 @@ export async function startSite({ provider = "ses", options = {}, settings = {},
       await browserPost("signup-form", [["email", email], ...newsletters.map((id) => ["newsletter", id]), ...extra]),
     );
 
+  /** What EmDash gives a page of the site: the public plugin routes, called in-process. */
+  const locals = {
+    emdash: {
+      handlePublicPluginApiRoute: async (pluginId, method, path, asked) =>
+        emdash.getPluginRouteMeta(pluginId, path)?.public === true
+          ? emdash.handlePluginApiRoute(pluginId, method, path, asked)
+          : { success: false, error: { code: "NOT_FOUND", message: "Plugin route not found" } },
+    },
+  };
+  /** What a page showing the signup form is given. */
+  const signupNotice = () => newsletterSignupNotice(locals, new URL(SITE));
+
   /** Opening a link of the site's newsletter page, as a browser does. */
   const open = async (link) => {
-    const locals = {
-      emdash: {
-        handlePublicPluginApiRoute: async (pluginId, method, path, asked) =>
-          emdash.getPluginRouteMeta(pluginId, path)?.public === true
-            ? emdash.handlePluginApiRoute(pluginId, method, path, asked)
-            : { success: false, error: { code: "NOT_FOUND", message: "Plugin route not found" } },
-      },
-    };
     const response = await newsletterPage({ url: new URL(link), locals });
     const html = await response.text();
     const buttons = [...html.matchAll(/<form method="post" action="([^"]+)">(.*?)<\/form>/g)].map(([, action, inner]) => ({
@@ -566,6 +573,7 @@ export async function startSite({ provider = "ses", options = {}, settings = {},
     request,
     browserPost,
     signupForm,
+    signupNotice,
     open,
     press,
     emails,

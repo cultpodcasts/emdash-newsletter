@@ -44,6 +44,8 @@ async function site() {
   await manager.activate(PLUGIN_ID);
   const access = createSettingsAccess(new OptionsRepository(db), PLUGIN_ID, plugin.admin.settingsSchema);
   await access.set("fromAddress", "news@example.com");
+  await access.set("postalAddress", "1 Example Street");
+  await access.set("contactDetails", "hello@example.com");
 
   const store = new PluginStorageRepository(db, PLUGIN_ID, "subscribers", plugin.storage.subscribers.indexes);
   const invoke = async (route, body) => {
