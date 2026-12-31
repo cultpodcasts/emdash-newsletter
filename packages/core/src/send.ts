@@ -12,6 +12,8 @@
  * - A claim is given back only for an email that certainly did not go. While another run may still
  *   give one back, the batch is not moved past it.
  * - The subscriber is read again just before sending, so someone who has unsubscribed is left out.
+ * - A send that is "sent" can never run again, so its delivery records are deleted 30 days after it
+ *   finished, and only its counts are kept. No other send's records are deleted by age.
  *
  * The lease on a send only stops two runners working it at once; nothing above depends on it.
  */
@@ -31,8 +33,17 @@ export const LEASE_MS = 2 * 60_000;
 const PAUSE_AFTER_FAILURES = 5;
 /** Runs in a row that sent nothing, for a reason that may pass, before the send is paused. */
 const PAUSE_AFTER_STALLS = 10;
+/** How long after a send finishes its delivery records are kept (cultpodcasts/freedomtimes#301). */
+export const DELIVERY_KEPT_DAYS = 30;
+const DELIVERY_KEPT_MS = DELIVERY_KEPT_DAYS * 24 * 60 * 60_000;
+/**
+ * Pages of 100 expired records deleted in one run: about 25 queries with what goes round them, where
+ * a host may allow one request only about 50 (Cloudflare's free plan).
+ */
+const EXPIRY_PAGES = 5;
+const EXPIRY_RETRY_MS = 60 * 60_000;
 
-export const SEND_INDEXES = ["status", "approvedAt"];
+export const SEND_INDEXES = ["status", "approvedAt", "recordsDue"];
 export const DELIVERY_INDEXES = ["campaign", "state", ["campaign", "state"], ["campaign", "cut"]];
 
 /** Everything an email is made from, apart from the recipient's own unsubscribe links. */
@@ -73,6 +84,17 @@ export interface Send {
   unread?: boolean;
   /** Why it is paused or not moving. Names settings and error kinds only. */
   problem: string | null;
+  finishedAt?: string;
+  /** When the delivery records of a "sent" send are to be deleted; absent once they have been. */
+  recordsDue?: number;
+  /** What the records added up to when they began to be deleted. Names nobody. */
+  counts?: Counts;
+}
+
+export interface Counts {
+  sent: number;
+  failed: number;
+  unknown: number;
 }
 
 /** "sending" left behind means the outcome is not known. */
@@ -116,18 +138,20 @@ export async function render(draft: Draft, vault: Vault, subscriber: string) {
 
 export const getSend = (ctx: PluginContext, id: string) => sendsOf(ctx).get(id);
 
+async function countDeliveries(ctx: PluginContext, campaign: string): Promise<Counts> {
+  const count = (state: Delivery["state"]) => deliveriesOf(ctx).count({ campaign, state });
+  const [sent, failed, unknown] = await Promise.all([count("sent"), count("failed"), count("sending")]);
+  return { sent, failed, unknown };
+}
+
 export async function recentSends(ctx: PluginContext, limit: number) {
   const { items } = await sendsOf(ctx).query({ orderBy: { approvedAt: "desc" }, limit });
   return Promise.all(
-    items.map(async ({ id, data }) => {
-      const count = (state: Delivery["state"]) => deliveriesOf(ctx).count({ campaign: id, state });
-      const [sent, failed, unknown] = await Promise.all([count("sent"), count("failed"), count("sending")]);
-      return { id, send: data, sent, failed, unknown };
-    }),
+    items.map(async ({ id, data }) => ({ id, send: data, ...(data.counts ?? (await countDeliveries(ctx, id))) })),
   );
 }
 
-/** Creates the sending task. It stays: a run with nothing to do is two queries. */
+/** Creates the sending task. It stays: a run with nothing to do is three queries. */
 export async function ensureSendScheduled(ctx: PluginContext): Promise<boolean> {
   try {
     if (!ctx.cron) return false;
@@ -336,6 +360,12 @@ async function nextSend(ctx: PluginContext, now: number): Promise<string | undef
   return items.find(({ data }) => data.leaseUntil <= now)?.id;
 }
 
+const finishedNow = (now: number): Partial<Send> => ({
+  status: "sent",
+  finishedAt: new Date(now).toISOString(),
+  recordsDue: now + DELIVERY_KEPT_MS,
+});
+
 /** Once a send can never run again, the records cut down while it could are of no more use. */
 async function deleteCutRecords(ctx: PluginContext, id: string): Promise<void> {
   const deliveries = deliveriesOf(ctx);
@@ -349,6 +379,47 @@ async function deleteCutRecords(ctx: PluginContext, id: string): Promise<void> {
   } catch (error) {
     // They hold no time, and the send has finished either way.
     ctx.log.error("newsletter delivery records could not be deleted", { error: errorName(error) });
+  }
+}
+
+/**
+ * Deletes the delivery records of one send that finished long enough ago, a limited number at a time:
+ * what is left is taken by later runs. Never throws.
+ */
+export async function expireDeliveries(ctx: PluginContext, now: number): Promise<void> {
+  const sends = sendsOf(ctx);
+  const deliveries = deliveriesOf(ctx);
+  try {
+    const due = await sends.query({ where: { recordsDue: { lte: now } }, orderBy: { recordsDue: "asc" }, limit: 1 });
+    const id = due.items[0]?.id;
+    const current = id ? await sends.getVersioned(id) : null;
+    // Only a finished send: any other can still run, and its records are what stop a second copy.
+    if (!id || !current || current.value.status !== "sent") return;
+    let { value: send, revision } = current;
+    const save = async (changed: Send) => {
+      const written = await sends.compareAndSet(id, revision, changed);
+      if (written.applied) [send, revision] = [changed, written.revision];
+      return written.applied;
+    };
+    try {
+      // Before the first is deleted, so that the Round-up page still says how it went.
+      if (!send.counts && !(await save({ ...send, counts: await countDeliveries(ctx, id) }))) return;
+      for (let page = 0; page < EXPIRY_PAGES; page++) {
+        const { items } = await deliveries.query({ where: { campaign: id }, limit: 100 });
+        if (items.length) await deliveries.deleteMany(items.map((item) => item.id));
+        if (items.length < 100) {
+          const { recordsDue: _, ...done } = send;
+          await save(done);
+          return;
+        }
+      }
+    } catch (error) {
+      // Put back, so that one that keeps failing does not hold up the others.
+      await save({ ...send, recordsDue: now + EXPIRY_RETRY_MS });
+      throw error;
+    }
+  } catch (error) {
+    ctx.log.error("newsletter expired delivery records could not be deleted", { error: errorName(error) });
   }
 }
 
@@ -432,7 +503,7 @@ export async function runSend(ctx: PluginContext, config: SignupConfig, only?: s
     ...(!progress && outcome.problem ? stalled(outcome.problem) : {}),
     ...(outcome.pause ? { status: "paused" } : {}),
     ...(outcome.complete ? { cursor: page.cursor ?? null } : {}),
-    ...(listEnd && !unread ? { status: "sent" } : {}),
+    ...(listEnd && !unread ? finishedNow(config.now()) : {}),
     // Not "sent": whoever could not be read has no claim, so another pass of the list tries them.
     ...(listEnd && unread
       ? {

@@ -27,7 +27,6 @@ import {
 const READER = "reader@example.org";
 const OTHER = "other@example.org";
 /** The tickets of the rules not yet met. */
-const RETENTION = 316;
 const SEPARATE = 317;
 const NOTICE = 318;
 
@@ -418,18 +417,29 @@ test("R6 (#303, #301) for a round-up still going, only which one and how it ende
   assert.deepEqual(await deliveriesFor(s, first.to), [], "deleted once the send has finished");
 });
 
-knownFailure(RETENTION, "R7 (#301) delivery records are deleted 30 days after a send finishes", async () => {
+test("R7 (#301) delivery records are deleted 30 days after a send finishes, and nobody is sent it again", async () => {
   const s = await startSite();
   await s.subscribe(READER);
-  await s.sendRoundup();
-  assert.equal((await deliveriesFor(s, READER)).length, 1);
-  s.clock.now += 31 * DAY;
+  const { post, id } = await s.approveRoundup();
+  await s.sendBatch();
+  assert.equal(await s.sendStatus(id), "sent");
   // Both of the plugin's tasks, more than once, as they would have run many times by then.
-  for (let i = 0; i < 3; i++) {
-    await s.purge();
-    await s.sendBatch();
-  }
-  return async () => assert.deepEqual(await deliveriesFor(s, READER), []);
+  const tasks = async () => {
+    for (let i = 0; i < 3; i++) {
+      await s.purge();
+      await s.sendBatch();
+    }
+  };
+  s.clock.now += 30 * DAY - 1;
+  await tasks();
+  assert.equal((await deliveriesFor(s, READER)).length, 1, "not before");
+  s.clock.now += 1;
+  await tasks();
+  assert.deepEqual(await s.documents("deliveries"), []);
+
+  assert.equal((await s.admin("/roundup", "approve", { post, newsletter: "weekly" })).toast.type, "error");
+  await s.sendBatch();
+  assert.equal(s.emails(READER).filter((m) => m.subject === "This week").length, 1);
 });
 
 knownFailure(SEPARATE, "R8 (#301, #243) with a separate subscriber database, the site's database holds nothing about a subscriber", async () => {

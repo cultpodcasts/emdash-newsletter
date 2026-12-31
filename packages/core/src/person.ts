@@ -278,8 +278,8 @@ export async function forgetAddress(
   }
 }
 
-/** Takes up what unsubscribe requests left. Never throws. */
-export async function runCleanups(ctx: PluginContext, now: number): Promise<void> {
+/** Takes up what unsubscribe requests left. Never throws. True if there was any to take up. */
+export async function runCleanups(ctx: PluginContext, now: number): Promise<boolean> {
   try {
     const cleanups = cleanupsIn(ctx);
     const { items } = await cleanups.query({ where: { due: { lte: now } }, orderBy: { due: "asc" }, limit: RUN_CLEANUPS });
@@ -301,7 +301,9 @@ export async function runCleanups(ctx: PluginContext, now: number): Promise<void
         await cleanups.compareAndSet(id, current.revision, { ...current.value, due: now + RETRY_AFTER_ERROR_MS });
       }
     }
+    return items.length > 0;
   } catch (error) {
     failed(ctx, error);
+    return false;
   }
 }

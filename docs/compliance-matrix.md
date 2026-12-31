@@ -32,7 +32,7 @@ A rule marked **not met** is a test that is expected to fail, with its ticket.
 | GDPR art. 5(1)(c) | Only what is needed: no names, IP addresses or tracking | M1, M2 | Met in the plugin's storage. Tracking is checked for Amazon SES and Postmark only; for Resend it is a domain setting (below). Server logs are outside it |
 | GDPR art. 5(1)(e) | Unconfirmed signups and used links are not kept | R1, R2 | Met where the scheduled task runs |
 | Decisions #303, #301 | Unsubscribing deletes delivery records; unfinished sends keep a short note | R3, R6 | Met |
-| Decision #301 | Delivery records deleted 30 days after a send finishes | R7 | **Not met**, [#316](https://github.com/cultpodcasts/freedomtimes/issues/316) |
+| Decision #301 | Delivery records deleted 30 days after a send finishes | R7 | Met where the scheduled task runs ([#316](https://github.com/cultpodcasts/freedomtimes/issues/316)). A send that never finishes keeps its records |
 | Decision #301 (with #243) | Subscriber data, delivery records included, held apart from article data | R8 | **Not met**, [#317](https://github.com/cultpodcasts/freedomtimes/issues/317) |
 | GDPR art. 25, 32 | Addresses encrypted at rest; none in logs | S1, S2 | Met. The key's safekeeping is not testable here |
 | GDPR art. 32; #43, #299 | Only signed-in admins see addresses; API tokens and MCP tools get counts | S3, S4, S5 | Met, within the [limits of an admin token](../README.md#what-an-api-token-can-see) |
