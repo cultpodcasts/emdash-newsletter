@@ -4,9 +4,9 @@
  * forgotten when they unsubscribe.
  *
  * A delivery record is also what stops a round-up being sent to the same person twice (send.ts), so
- * removing it must not let that happen. A send that is "sent" can never run again, and its records
- * are deleted. Any other can still run, or be approved again, and for it the record stays, cut down
- * to which send and how it ended.
+ * removing it must not let that happen. A send that is "sent" or "closed" can never run again, and its
+ * records are deleted. Any other can still run, or be approved again, and for it the record stays, cut
+ * down to which send and how it ended.
  *
  * Unsubscribing does this for them, without being able to fail: a little is done with the request,
  * and what is left, including an email that may be on its way, is queued for the scheduled task.
@@ -14,7 +14,7 @@
  */
 import type { PluginContext, StorageCollection } from "emdash";
 import type { DeliveryRecords } from "./delivery-records.js";
-import { LEASE_MS, type Delivery, type Send } from "./send.js";
+import { LEASE_MS, neverRunsAgain, type Delivery, type Send } from "./send.js";
 import { errorName } from "./signup.js";
 import type { SubscriberProvider } from "./subscriber-provider.js";
 
@@ -120,7 +120,7 @@ export interface Erased {
 
 /** What is to be done with one record. */
 function fate(send: SendRef, { state, at, error }: Delivery, now: number): "delete" | "cut" | "busy" | "done" {
-  if (send.status === "sent") return "delete";
+  if (neverRunsAgain(send.status)) return "delete";
   // A claim a run may still settle, or has yet to be noticed as abandoned, is read by its time.
   if (state === "sending" && at && (send.leaseUntil !== 0 || now - Date.parse(at) < LEASE_MS)) return "busy";
   return at || error ? "cut" : "done";
@@ -175,7 +175,7 @@ export async function eraseDeliveries(
 }
 
 /**
- * A send can finish while its record is being cut down, after it has deleted the cut records it
+ * A send can finish, or be closed, while its record is being cut down, after it has deleted the cut records it
  * found (send.ts), so it is looked at again. Returns how many were deleted.
  */
 async function deleteIfSent(
@@ -188,7 +188,12 @@ async function deleteIfSent(
   for (let start = 0; start < cut.length; start += PAGE_SIZE) {
     const batch = cut.slice(start, start + PAGE_SIZE);
     const now = await sends.getMany([...new Set(batch.map(({ campaign }) => campaign))]);
-    const keys = batch.filter(({ campaign }) => now.get(campaign)?.status === "sent").map(({ key }) => key);
+    const keys = batch
+      .filter(({ campaign }) => {
+        const status = now.get(campaign)?.status;
+        return status && neverRunsAgain(status);
+      })
+      .map(({ key }) => key);
     // It can never run again, so there is nothing a delete could undo.
     if (keys.length) await records.deliveries.deleteMany(keys);
     gone += keys.length;

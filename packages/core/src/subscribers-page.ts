@@ -14,6 +14,7 @@ import type { DeliveryRecords } from "./delivery-records.js";
 import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
 import type { ResolvedOptions } from "./options.js";
 import { cleanupsWaiting, eraseAll, forgetAddress, roundupsSentTo, type Erased } from "./person.js";
+import { DELIVERY_KEPT_DAYS } from "./send.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
 import type { Counts, Held, SubscriberProvider } from "./subscriber-provider.js";
 import { openVaults } from "./vault.js";
@@ -132,7 +133,7 @@ function personButtons(address: string): Block[] {
       style: "danger",
       confirm: {
         title: "Erase this person's data?",
-        text: `${address} is removed from the list as if they had unsubscribed from everything, keeping a keyed hash so they are not emailed. Delivery records of round-ups that finished sending are deleted. For one still sending, paused or cancelled, which round-up and how it ended stay, so it is not sent twice. Database backups and the email service's own records are not touched. You cannot undo this.`,
+        text: `${address} is removed from the list as if they had unsubscribed from everything, keeping a keyed hash so they are not emailed. Delivery records of round-ups that finished sending are deleted, as are those of a cancelled one once the send task has closed it, ${DELIVERY_KEPT_DAYS} days or more after it was cancelled. For any other still sending, paused or cancelled, which round-up and how it ended stay, so it is not sent twice. Database backups and the email service's own records are not touched. You cannot undo this.`,
         confirm: "Erase",
         deny: "Keep",
         style: "danger",

@@ -69,9 +69,10 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
   });
   /**
    * `deliveries`: while true, delivery records cannot be read. `beforeCut`: run as one is about to be
-   * cut down. `sendReads` counts the pages of sends read.
+   * cut down. `sendReads` counts the pages of sends read. `beforeSendWrite`: run as a send is about to
+   * be written, with what is to be written.
    */
-  const fault = { deliveries: false, beforeCut: null, sendReads: 0, expiry: null };
+  const fault = { deliveries: false, beforeCut: null, sendReads: 0, expiry: null, beforeSendWrite: null };
   const wrap = (collection, override) =>
     new Proxy(collection, {
       get: (target, key) => override(target, key) ?? (typeof target[key] === "function" ? target[key].bind(target) : target[key]),
@@ -97,6 +98,12 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
       }),
       sends: wrap(ctx.storage.sends, (target, key) => {
         if (key === "query") return async (options) => (fault.sendReads++, target.query(options));
+        if (fault.beforeSendWrite && key === "compareAndSet") {
+          return async (id, revision, data) => {
+            await fault.beforeSendWrite?.(data);
+            return target.compareAndSet(id, revision, data);
+          };
+        }
       }),
     },
   });
@@ -1128,8 +1135,8 @@ test("records of a finished send are deleted after 30 days, a limited number a r
   assert.equal(await s.approveValue(), undefined, "it cannot be approved again");
 });
 
-test("a send that has not finished keeps its records however old, so nobody is sent it twice", async () => {
-  for (const status of ["paused", "cancelled"]) {
+test("a send that is paused keeps its records however old, so nobody is sent it twice", async () => {
+  for (const status of ["paused"]) {
     const s = await site({ options: { sendBatchSize: 1 } });
     const id = await s.subscribe(ONE);
     await s.subscribe("two@example.org");
@@ -1184,11 +1191,16 @@ test("records are not deleted for a send that is not finished, even one marked a
   }
 });
 
-test("a send that is cancelled or paused is never given a time for its records to be deleted", async () => {
+test("a cancelled send is given a time for its records to be deleted, and a paused one never is", async () => {
   const unfinished = async (s, status, what) => {
     const { data } = await s.send();
     assert.equal(data.status, status, what);
+    // cultpodcasts/freedomtimes#324: 30 days after cancelling.
+    const due = status === "cancelled" ? s.clock.now + 30 * DAY : undefined;
+    assert.equal(data.cancelledDue, due, what);
+    // An earlier build's queue, which only a finished send may be in.
     assert.equal(data.recordsDue, undefined, what);
+    assert.equal(data.cancelledAt, status === "cancelled" ? s.clock.now : undefined, what);
     assert.equal(data.finishedAt, undefined, what);
   };
   const started = async (options) => {
@@ -1236,4 +1248,180 @@ test("a send that is cancelled or paused is never given a time for its records t
   s.clock.now += 2 * 60_000;
   await s.run();
   await unfinished(s, "paused", "a run that stopped part way");
+});
+
+/* Cancelled sends (cultpodcasts/freedomtimes#324). */
+
+/** One of two sent, then cancelled. */
+async function cancelledPartWay(options) {
+  const s = await site({ options: { sendBatchSize: 1 }, ...options });
+  await s.subscribe(ONE);
+  await s.subscribe("two@example.org");
+  await s.approve();
+  await s.run();
+  await s.press("cancel", { id: (await s.send()).id });
+  return s;
+}
+
+const refusedForAge = /cancelled more than 30 days ago/;
+
+test("a cancelled send can be approved again for 30 days, and not from then on, task or no task", async () => {
+  let s = await cancelledPartWay();
+  s.clock.now += 30 * DAY - 1;
+  await s.run();
+  assert.equal((await s.send()).data.status, "cancelled");
+  assert.equal((await s.approve()).toast.type, "success");
+  await s.drain();
+  assert.deepEqual(s.recipients(), ["one@example.org", "two@example.org"]);
+
+  s = await cancelledPartWay();
+  const value = await s.approveValue();
+  s.clock.now += 30 * DAY;
+  const preview = await s.preview();
+  assert.equal(s.buttons(preview).some((b) => b.action_id === "approve"), false);
+  assert.match(JSON.stringify(preview.blocks), refusedForAge);
+  assert.match((await s.press("approve", value)).toast.message, refusedForAge);
+  const page = JSON.stringify(await s.admin({ type: "page_load", page: "/roundup" }));
+  assert.match(page, /Cancelled, cannot be sent again/);
+  assert.equal((await s.send()).data.status, "cancelled");
+});
+
+test("30 days after cancelling, the send is closed before any record is deleted, over several runs", async () => {
+  const s = await cancelledPartWay();
+  const { id: campaign } = await s.send();
+  for (let i = 0; i < 600; i++) await s.deliveries.put(`${campaign}/old-${i}`, { campaign, state: "sent" });
+  const value = await s.approveValue();
+  s.clock.now += 30 * DAY;
+  await s.run();
+  assert.equal((await s.send()).data.status, "closed");
+  assert.equal(await records(s, campaign), 101);
+  assert.match((await s.press("approve", value)).toast.message, refusedForAge);
+  assert.deepEqual(await shownCounts(s), ["601", "0", "0"]);
+  await s.run();
+  assert.equal(await records(s, campaign), 0);
+  assert.equal((await s.send()).data.cancelledDue, undefined);
+  assert.deepEqual(await shownCounts(s), ["601", "0", "0"]);
+  assert.match((await s.press("approve", value)).toast.message, refusedForAge);
+  await s.run();
+  assert.equal(s.fake.sent.length, 1);
+});
+
+test("an approval and the closing of a cancelled send at once: only one of them happens", async () => {
+  // Closed between the approval reading the send and writing it.
+  let s = await cancelledPartWay();
+  let { id: campaign } = await s.send();
+  let value = await s.approveValue();
+  s.clock.now += 30 * DAY - 1;
+  s.fault.beforeSendWrite = async (data) => {
+    if (data.status !== "sending") return;
+    s.fault.beforeSendWrite = null;
+    s.clock.now += 1;
+    await s.run();
+  };
+  assert.match((await s.press("approve", value)).toast.message, refusedForAge);
+  assert.equal((await s.send()).data.status, "closed");
+  assert.equal(await records(s, campaign), 0);
+
+  // Approved, just in time, between the task reading the send and closing it.
+  s = await cancelledPartWay();
+  ({ id: campaign } = await s.send());
+  value = await s.approveValue();
+  s.clock.now += 30 * DAY;
+  let approved;
+  s.fault.beforeSendWrite = async (data) => {
+    if (data.status !== "closed") return;
+    s.fault.beforeSendWrite = null;
+    s.clock.now -= 1;
+    approved = await s.press("approve", value);
+    s.clock.now += 1;
+  };
+  await s.run();
+  assert.equal(approved.toast.type, "success");
+  assert.equal((await s.send()).data.status, "sending");
+  assert.equal(await records(s, campaign), 1, "nothing was deleted");
+  await s.drain();
+  assert.deepEqual(s.recipients(), ["one@example.org", "two@example.org"]);
+});
+
+test("a batch still with the service when its send is closed leaves no record behind", async () => {
+  let s;
+  const transport = createFakeTransport({
+    async send(message) {
+      transport.sent.push({ message });
+      const { id } = await s.send();
+      await s.press("cancel", { id });
+      s.clock.now += 30 * DAY;
+      await s.run();
+      assert.equal(await records(s, id), 0);
+      return {};
+    },
+  });
+  s = await site({ transport });
+  await s.subscribeMany(2);
+  await s.approve();
+  await s.run();
+  assert.equal(transport.sent.length, 1);
+  assert.equal((await s.send()).data.status, "closed");
+  assert.deepEqual(await s.states(), []);
+  assert.ok(!s.logs.some((line) => line.startsWith("error")), s.logs.join());
+});
+
+test("a send cancelled by an earlier build gets its 30 days when the task first sees it", async () => {
+  const s = await cancelledPartWay();
+  const { id: campaign, data } = await s.send();
+  const { cancelledAt: _, cancelledDue: __, ...old } = data;
+  await s.sends.put(campaign, old);
+  s.clock.now += 365 * DAY;
+  await s.run();
+  assert.equal((await s.send()).data.cancelledAt, s.clock.now);
+  assert.equal((await s.send()).data.cancelledDue, s.clock.now + 30 * DAY);
+  s.clock.now += 30 * DAY - 1;
+  await s.run();
+  assert.equal(await records(s, campaign), 1);
+  assert.ok(await s.approveValue(), "still offered");
+  s.clock.now += 1;
+  await s.run();
+  assert.equal(await records(s, campaign), 0);
+  assert.equal((await s.send()).data.status, "closed");
+});
+
+test("unsubscribing deletes, not cuts down, the record of a closed send", async () => {
+  const s = await cancelledPartWay();
+  const { id: campaign } = await s.send();
+  const id = (await s.deliveries.query({ limit: 1 })).items[0].id.split("/")[1];
+  const data = (await s.send()).data;
+  // Closed, with its records not all deleted yet.
+  await s.sends.put(campaign, { ...data, status: "closed" });
+  await s.unsubscribe(id);
+  assert.equal(await records(s, campaign), 0);
+});
+
+test("older cancelled sends are dated a few a run, until all are", async () => {
+  const s = await cancelledPartWay();
+  const { cancelledAt: _, cancelledDue: __, ...old } = (await s.send()).data;
+  for (let i = 0; i < 11; i++) {
+    await s.sends.put(`weekly.older-${i}`, { ...old, approvedAt: new Date(s.clock.now + i).toISOString() });
+  }
+  const dated = async () => (await s.sends.query({ limit: 100 })).items.filter(({ data }) => data.cancelledAt !== undefined);
+  // The one cancelled by this build is dated already.
+  for (const expected of [6, 11, 12]) {
+    await s.run();
+    assert.equal((await dated()).length, expected);
+  }
+});
+
+test("a cancelled send does not hold up an earlier build's deleting of finished ones", async () => {
+  const s = await cancelledPartWay();
+  const { id: campaign, data } = await s.send();
+  s.clock.now += 30 * DAY;
+  await s.sends.put("weekly.done", { ...data, status: "sent", cancelledAt: undefined, cancelledDue: undefined, recordsDue: s.clock.now });
+  // As an earlier build looks for what is due: the oldest only, and it stops there unless it is "sent".
+  const next = async () =>
+    (await s.sends.query({ where: { recordsDue: { lte: s.clock.now } }, orderBy: { recordsDue: "asc" }, limit: 1 })).items[0]?.id;
+  assert.equal(await next(), "weekly.done", "while cancelled");
+  await s.run();
+  await s.run();
+  assert.equal((await s.sends.get(campaign)).status, "closed");
+  assert.equal((await s.sends.get(campaign)).recordsDue, undefined);
+  assert.equal(await records(s, campaign), 0);
 });
