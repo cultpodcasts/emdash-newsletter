@@ -71,12 +71,15 @@ const column = (field: string) => {
 
 type Where = Parameters<ExternalSubscriberStore["count"]>[0];
 
-/** Equality, `{ in }` and `{ lte }`, which is what the plugin asks. */
-function conditions(where: Where = {}): { sql: string[]; args: Value[] } {
+/**
+ * Equality, `{ in }` and `{ lte }`, which is what the plugin asks. In SQL, a `+` before a column stops
+ * an index being used for it; `ordered` does that to the status.
+ */
+function conditions(where: Where = {}, ordered = false): { sql: string[]; args: Value[] } {
   const sql: string[] = [];
   const args: Value[] = [];
   for (const [field, condition] of Object.entries(where)) {
-    const name = column(field);
+    const name = (ordered && field === "status" ? "+" : "") + column(field);
     if (typeof condition === "string" || typeof condition === "number") {
       sql.push(`${name} = ?`);
       args.push(condition);
@@ -174,22 +177,29 @@ export function libsqlSubscriberStore(
       return { applied: rowsAffected === 1 };
     },
 
+    // A page reads no more than it has to: Turso counts the rows read.
     async query({ where, orderBy = {}, limit = 50, cursor } = {}) {
-      const { sql, args } = conditions(where);
       const order = Object.entries(orderBy);
       const [field, direction] = order[0] ?? [];
       if (order.length > 1) throw new Error("newsletter-sql: one field to order by");
-      // By id when no order is asked for. With the id, a position stays good while records change.
-      const key = field ? `COALESCE(${column(field)}, '')` : "''";
+      const key = field ? column(field) : null;
+      // In order (the admin's list), the order's index is read along, not the status's, which would
+      // need every match sorted. A record without the field is left out.
+      const { sql, args } = conditions(where, key !== null);
+      if (key) sql.push(`${key} IS NOT NULL`);
+      // By id when no order is asked for. A lookup by another field uses that field's index, so the
+      // `+`: reading along the ids would read the whole table.
+      const id = !key && Object.keys(where ?? {}).some((name) => name !== "status") ? "+id" : "id";
       const [way, after] = direction === "desc" ? ["DESC", "<"] : ["ASC", ">"];
+      // With the id, a position stays good while records change.
       if (cursor) {
-        const [value, id] = JSON.parse(atob(cursor)) as [Value, string];
-        sql.push(`(${key} ${after} ? OR (${key} = ? AND id ${after} ?))`);
-        args.push(value, value, id);
+        const [value, last] = JSON.parse(atob(cursor)) as [Value, string];
+        sql.push(key ? `(${key}, id) ${after} (?, ?)` : `${id} ${after} ?`);
+        args.push(...(key ? [value, last] : [last]));
       }
       const size = Math.max(1, Math.min(limit, 100));
       const { rows } = await execute(
-        `SELECT id, data, ${key} AS position FROM ${TABLE}${clause(sql)} ORDER BY ${field ? `${key} ${way}, ` : ""}id ${way} LIMIT ?`,
+        `SELECT id, data, ${key ?? "''"} AS position FROM ${TABLE}${clause(sql)} ORDER BY ${key ? `${key} ${way}, ` : ""}${id} ${way} LIMIT ?`,
         [...args, size + 1],
       );
       const items = rows
