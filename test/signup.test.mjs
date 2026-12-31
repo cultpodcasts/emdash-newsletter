@@ -875,9 +875,12 @@ test("the unsubscribe page changes nothing until a button is pressed", async () 
   const page = await unsubscribePage(s, tokens[0]);
   assert.equal(page.status, 200);
   assert.ok(page.html.includes(`unsubscribe?token=${tokens[0]}&amp;from=page"><button type="submit">Unsubscribe from Weekly round-up<`));
-  assert.ok(page.html.includes(`&amp;from=page&amp;all=1"><button type="submit">Unsubscribe from all newsletters<`));
+  // Only what the chosen link names (cultpodcasts/freedomtimes#325).
+  assert.equal(page.html.match(/<button/g).length, 1);
+  assert.ok(!page.html.includes("all newsletters") && !page.html.includes("all=1"));
   const all = await unsubscribePage(s, tokens[1]);
   assert.equal(all.html.match(/<button/g).length, 1);
+  assert.ok(all.html.includes(`unsubscribe?token=${tokens[1]}&amp;from=page"><button type="submit">Unsubscribe from all newsletters<`));
   // A mail scanner opening the List-Unsubscribe address is sent to the same page.
   assert.deepEqual(await s.unsubscribeRoute(`token=${tokens[0]}`, "GET"), {
     status: 303,
@@ -891,7 +894,7 @@ test("the buttons unsubscribe from one newsletter, then all", async () => {
   const { tokens } = await subscriberWithLinks(s);
   assert.deepEqual(await s.unsubscribeRoute(`token=${tokens[0]}&from=page`), {
     status: 303,
-    location: "/newsletter?result=unsubscribed",
+    location: "/newsletter?result=unsubscribed&newsletter=weekly",
   });
   assert.deepEqual(Object.keys((await s.find(EMAIL)).subscriptions), ["extra"]);
 

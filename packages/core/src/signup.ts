@@ -298,22 +298,23 @@ export async function unsubscribeTarget(ctx: PluginContext, token: unknown): Pro
 /**
  * Ends what a signed link names, or all of the subscriber's newsletters if `all` is set. Needs only
  * the key: no transport or other setting can stop someone unsubscribing. Their delivery records for
- * what they left are forgotten afterwards (person.ts).
+ * what they left are forgotten afterwards (person.ts). `chosen` is the one newsletter that was asked
+ * for, or null for all of them, whatever the result was.
  */
 export async function unsubscribe(
   ctx: RouteContext,
   config: SignupConfig,
   token: unknown,
   all: boolean,
-): Promise<Unsubscription | "invalid-unsubscribe"> {
+): Promise<{ result: Unsubscription | "invalid-unsubscribe"; chosen: string | null }> {
   const target = await unsubscribeTarget(ctx, token);
-  if (!target) return "invalid-unsubscribe";
+  if (!target) return { result: "invalid-unsubscribe", chosen: null };
   const newsletter = all ? null : target.newsletter;
   const result = await config.subscribers(ctx).unsubscribe(target.subscriber, newsletter);
   // With no newsletter left they have unsubscribed from everything, whichever link it was.
   const left = result === "unsubscribed-all" ? null : newsletter;
   await forgetDeliveries(ctx, config.records(ctx), [target.subscriber], left, config.now());
-  return result;
+  return { result, chosen: newsletter };
 }
 
 /** True for a used link that can still be recognised. Changes nothing. */
