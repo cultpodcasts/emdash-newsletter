@@ -10,7 +10,7 @@ It can [preview a round-up, send a test and, once approved, send it to subscribe
 |-----------|---------------|
 | Several newsletters | |
 | Signup by HTML form or JSON | Export to a file, import and bulk actions |
-| Confirmation by email, consent records | A stated retention period for database backups and sent copies |
+| Confirmation by email, consent records | A time limit for the copies of sent newsletters |
 | [Unsubscribing](#unsubscribing) by signed link | |
 | Deletion of unconfirmed signups | |
 | [Subscriber list in the admin](#subscriber-list): see one person's record, remove them | |
@@ -439,6 +439,8 @@ In the admin, open **Plugins**, then **Subscribers**. It shows how many are conf
 
 Once nothing is on its way, it also removes what earlier unsubscribes [queued](#delivery-records). It can be run again at any time, such as after a send finishes. It cannot be undone, and it never emails anyone.
 
+**Show their data** also gives, as `retention`, how long things are kept, in the words of the [privacy text](#privacy-policy-text) at that time (Swiss FADP art. 25). It is not a whole answer to an access request: who you are, what you use the data for and who receives it are in your privacy policy.
+
 Neither covers:
 
 - **The keyed hash** that stops the address being emailed, with any bounce or complaint noted on it. It stays.
@@ -497,15 +499,16 @@ Add a per-visitor control in front of `POST /_emdash/api/plugins/emdash-newslett
 
 ## Privacy policy text
 
-The plugin writes the newsletter's part of your privacy policy from the current options and settings: what is kept, who holds the list, which email service sends, how long things are kept, and what erasure leaves. **It is a draft of facts, not legal advice: have it reviewed.** It has no legal basis for processing, statement about international transfers, list of legal rights or way to complain to a regulator; those belong to your policy.
+The plugin writes the newsletter's part of your privacy policy from the current options and settings: what is kept, who holds the list, which email service sends, how long things are kept, what erasure leaves and how to ask. **It is a draft of facts, not legal advice: have it reviewed.** It has no legal basis for processing, list of legal rights or way to complain to a regulator; those belong to your policy. It names countries data is sent to only if you give them.
 
-It comes as sections of headings, paragraphs and lists, with no numbering or styling, to set inside your own privacy page. In an Astro page rendered on request:
+It comes as sections of headings, paragraphs and lists, with no numbering or styling, to set inside your own privacy page. A paragraph may have a `link` (`{ url, label }`): **show it after the paragraph's text**. One does, to the UK Information Commissioner's Office on suppression lists. In an Astro page rendered on request:
 
 ```ts
 import { newsletterPrivacyPolicy } from "@cultpodcasts/emdash-newsletter/privacy";
 
 const policy = await newsletterPrivacyPolicy(Astro.locals, Astro.url);
 // null, or { version, updatedAt, sections: [{ id, heading, blocks }] }
+// a block is { type: "paragraph", text, link? } or { type: "list", items }
 ```
 
 The same is at `GET /_emdash/api/plugins/emdash-newsletter/privacy-policy`, which is public. Do not copy the text into a page by hand: it would not follow the settings.
@@ -521,6 +524,8 @@ privacy: {
   dataLocation: "…",      // "That database is held in …."
   backupRetention: "…",   // "Backups are kept for …."
   contact: "privacy@example.org",
+  transferCountries: "…",   // "Your personal information is sent to …."
+  transferSafeguards: "…",  // "It is protected there by …." Only with transferCountries.
   emailServices: {
     // By transport id, so that changing service does not carry a claim over.
     ses: { location: "…", retention: "…" },
@@ -534,7 +539,10 @@ privacy: {
 - the [scheduled purge](#scheduled-purge) runs, or unconfirmed signups may outlast the 7 days it states;
 - the send task runs, or some delivery records [stay after unsubscribing](#delivery-records) and none are deleted [after 30 days](#after-30-days), though the text says they are;
 - the email service has been set up to post [bounce and complaint reports](#bounces-and-complaints): the text mentions them once their setting is filled in;
-- with a transport of your own, what it says about tracking.
+- with a transport of your own, what it says about tracking;
+- you check that each request for a copy or erasure is from the person, through the address they signed up with. The text says you do; the plugin cannot do it for you;
+- `contact` is an email address if requests are to come by email: only then does the text say to write by email from that address. With a web form, or none, it says only how you check;
+- **for Switzerland** (FADP art. 19(4)), `transferCountries` and, where needed, `transferSafeguards` are filled in. Without them the text names no country.
 
 A transport can declare facts with `privacyFacts(settings)`, given its settings except secrets: `{ region?, tracking?: "off" }`. SES declares both, Postmark tracking; Resend has no per-message tracking switch, so declares nothing.
 
