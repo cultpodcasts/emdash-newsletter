@@ -18,7 +18,10 @@ import { DAY_MS, HOUR_MS, MAX_PENDING_MS } from "./subscribers.js";
 import type { SubscriberFacts } from "./subscriber-provider.js";
 import type { EmailTransport, TransportPrivacyFacts } from "./transport.js";
 
-export type PolicyBlock = { type: "paragraph"; text: string } | { type: "list"; items: string[] };
+export type PolicyBlock =
+  /** `link`, if there, goes straight after the text. */
+  | { type: "paragraph"; text: string; link?: { url: string; label: string } }
+  | { type: "list"; items: string[] };
 
 export interface PolicySection {
   /** Stable, for anchors and for a site that places sections one by one. */
@@ -41,8 +44,13 @@ export type PolicyDocument = { sections: PolicySection[]; createdAt: string } | 
 export const POLICY_INDEXES: string[] = [];
 const CURRENT = "current";
 export const VERSION_PATTERN = /^[a-f0-9]{16}$/;
+/** What the UK regulator says about keeping a note of who is not to be emailed (cultpodcasts/freedomtimes#318). */
+const SUPPRESSION_GUIDANCE = {
+  url: "https://ico.org.uk/for-organisations/direct-marketing-and-privacy-and-electronic-communications/direct-marketing-guidance/respect-peoples-preferences",
+  label: "ICO guidance: Respect people's preferences",
+};
 
-const paragraph = (...sentences: (string | false | undefined)[]): PolicyBlock => ({
+const paragraph = (...sentences: (string | false | undefined)[]): Extract<PolicyBlock, { type: "paragraph" }> => ({
   type: "paragraph",
   text: sentences.filter(Boolean).join(" "),
 });
@@ -124,6 +132,15 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
               ]
             : [privacy.dataLocation && `That database is held in ${privacy.dataLocation}.`]),
         ),
+        // Only what the site says: the code cannot know where its services send what they hold.
+        ...(privacy.transferCountries
+          ? [
+              paragraph(
+                `Your personal information is sent to ${privacy.transferCountries}.`,
+                privacy.transferSafeguards && `It is protected there by ${privacy.transferSafeguards}.`,
+              ),
+            ]
+          : []),
         ...(email
           ? [
               paragraph(
@@ -151,9 +168,16 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
           `When you unsubscribe, we also delete our records of which finished newsletters were sent to you, for the newsletters you left; this may not happen at once. For a newsletter still being sent, or whose sending is paused or was cancelled, we keep which one it was and whether it reached you, without the time, so that you are not sent it twice. That record is deleted if the sending later finishes, or ${DELIVERY_KEPT_DAYS} days or more after it is cancelled. While the sending is paused it can be kept without a set time limit.`,
           "If your address is reported as unable to receive email, or a message as spam, we delete your address and keep the code, with the reason. The report itself does not delete our records of which newsletters were sent to you; you can ask us to erase them.",
           `We delete the records of who a newsletter was sent to ${DELIVERY_KEPT_DAYS} days after it has finished sending, or after its sending is cancelled; this may not happen at once. While it is still being sent, or if its sending is paused, they are kept with no set time limit.`,
-          "We keep a copy of each newsletter we send. These copies contain no subscriber's address.",
+          "We keep a copy of each newsletter we send, with no set time limit. These copies contain no subscriber's address.",
           backups.filter(Boolean).join(" "),
         ),
+        {
+          ...paragraph(
+            "What we keep of an address that has unsubscribed, or been erased or removed, so that we do not email it, is a minimal suppression record: the code calculated from the address and the notes described above, not the address itself.",
+            "The UK Information Commissioner's Office says that such a record should hold only what is needed, and that there is no automatic right to be removed from a suppression list.",
+          ),
+          link: SUPPRESSION_GUIDANCE,
+        },
       ],
     },
     {
@@ -164,6 +188,7 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
           "Each newsletter we send has links to unsubscribe from it or from all of our newsletters. You do not need to sign in.",
           "You can also ask us for a copy of the information we hold about your address, or ask us to erase it.",
           privacy.contact && `To ask, contact ${privacy.contact}.`,
+          "Make your request by email from the address you signed up with: we use that address to check that the request is yours.",
         ),
         paragraph("Erasing your information does not remove:"),
         list(
@@ -175,6 +200,13 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
       ],
     },
   ];
+}
+
+/** How long things are kept, as the text says it, for one person's copy of their data (Swiss FADP art. 25). */
+export async function retentionStatements(ctx: PluginContext, config: SignupConfig): Promise<string[]> {
+  const sections = policySections(await factsFor(ctx, config));
+  const { blocks } = sections.find(({ id }) => id === "newsletter-retention")!;
+  return blocks.flatMap((block) => (block.type === "list" ? block.items : [block.text]));
 }
 
 async function factsFor(ctx: PluginContext, config: SignupConfig): Promise<PolicyFacts> {

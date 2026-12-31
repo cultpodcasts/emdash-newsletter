@@ -13,6 +13,7 @@ import { banner, record, type Block } from "./blocks.js";
 import type { DeliveryRecords } from "./delivery-records.js";
 import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
 import type { ResolvedOptions } from "./options.js";
+import { retentionStatements } from "./privacy-policy.js";
 import { cleanupsWaiting, eraseAll, forgetAddress, roundupsSentTo, type Erased } from "./person.js";
 import { DELIVERY_KEPT_DAYS } from "./send.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
@@ -145,6 +146,7 @@ function personButtons(address: string): Block[] {
 /** Everything held about one person, as JSON to copy: EmDash's admin offers a plugin no file download. */
 async function download(
   ctx: RouteContext,
+  config: SignupConfig,
   records: DeliveryRecords,
   subscribers: SubscriberProvider,
   address: string,
@@ -170,6 +172,7 @@ async function download(
       list: stored.flatMap(({ record }) => (record ? [record] : [])),
       roundups: await roundupsSentTo(ctx, records, references),
       deletionsWaiting: await cleanupsWaiting(records, references),
+      retention: await retentionStatements(ctx, config),
     },
     null,
     2,
@@ -182,7 +185,7 @@ async function download(
       {
         type: "context",
         text:
-          "Everything this site's list and delivery records hold about them. Copy it into a file to send to them, having checked the request is theirs. Database backups and the email service's records are not included." +
+          "Everything this site's list and delivery records hold about them. Copy it into a file to send to them, having checked the request is theirs through that address. Database backups and the email service's records are not included." +
           (parts.length > 1 ? ` It is in ${parts.length} parts: join them in order.` : ""),
       },
       ...parts.map((code): Block => ({ type: "code", code, language: "jsonc" })),
@@ -301,7 +304,7 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
         return { blocks: [HEADER, banner("Subscribers", "Enter a valid email address.", "error"), BACK] };
       }
       if (action === "download") {
-        const page = await download(ctx, config.records(ctx), subscribers, address, config.now());
+        const page = await download(ctx, config, config.records(ctx), subscribers, address, config.now());
         ctx.log.info("newsletter subscriber data shown", { user: ctx.user?.id ?? null });
         return page;
       }

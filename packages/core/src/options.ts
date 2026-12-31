@@ -20,6 +20,10 @@ export interface PrivacyOptions {
   backupRetention?: string;
   /** How to ask for a copy or erasure, completing "To ask, contact …". */
   contact?: string;
+  /** The countries personal data is sent to, completing "Your personal information is sent to …". */
+  transferCountries?: string;
+  /** What protects it there, completing "It is protected there by …". Said only with `transferCountries`. */
+  transferSafeguards?: string;
   /** What has been checked about each email service, by transport id. */
   emailServices?: Record<string, EmailServicePrivacy>;
 }

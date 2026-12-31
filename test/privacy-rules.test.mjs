@@ -2,8 +2,6 @@
 // fake email world (email-world.mjs). docs/compliance-matrix.md says which regulation asks for what,
 // and what no test here can check. A rule's number in that document starts the test's name.
 //
-// A rule that the code does not yet meet is a `knownFailure`, with its ticket: its set-up must work,
-// and the rule itself must fail. When it starts to pass, the test fails, to have the marker removed.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -27,20 +25,6 @@ import {
 
 const READER = "reader@example.org";
 const OTHER = "other@example.org";
-/** The tickets of the rules not yet met. */
-const NOTICE = 318;
-
-function knownFailure(ticket, name, arrange) {
-  test(`${name} [expected to fail: cultpodcasts/freedomtimes#${ticket}]`, async () => {
-    const rule = await arrange();
-    await assert.rejects(
-      async () => rule(),
-      { name: "AssertionError" },
-      `this rule is now met: make it a plain test and close cultpodcasts/freedomtimes#${ticket}`,
-    );
-  });
-}
-
 const addressId = async (email) => (await openVaults())[0].idFor(email);
 const deliveriesFor = async (s, email) => {
   const id = await addressId(email);
@@ -523,7 +507,12 @@ test("A1 one person's data can be exported: consent, what was sent and whether t
   await s.subscribe(READER);
   await s.sendRoundup();
   const data = await s.exportData(READER);
-  assert.deepEqual(Object.keys(data).sort(), ["address", "deletionsWaiting", "exportedAt", "list", "notEmailed", "roundups"]);
+  assert.deepEqual(Object.keys(data).sort(), ["address", "deletionsWaiting", "exportedAt", "list", "notEmailed", "retention", "roundups"]);
+  // How long it is kept goes with the copy (Swiss FADP art. 25, #318), as the privacy text says it.
+  const { sections } = await privacyPolicy(s);
+  const { blocks } = sections.find(({ id }) => id === "newsletter-retention");
+  assert.deepEqual(data.retention, blocks.flatMap((b) => b.text ?? b.items));
+  assert.match(data.retention.join("\n"), /30 days after it has finished sending/);
   assert.ok(data.list[0].subscriptions.weekly.confirmedAt);
   assert.equal(data.roundups.length, 1);
   // Not the link's token or its hashes, which would work as the link.
@@ -679,12 +668,35 @@ for (const casl of [true, false]) {
   }
 }
 
-knownFailure(NOTICE, "N5 (#301) the privacy text says delivery records go after 30 days, and how a requester is checked", async () => {
+test("N5 (#301) the privacy text says delivery records go after 30 days, and how a requester is checked", async () => {
   const s = await startSite({ options: { privacy: { contact: "privacy@example.org" } } });
   const text = policyText(await privacyPolicy(s));
-  assert.match(text, /To ask, contact privacy@example\.org/);
-  return () => {
-    assert.match(text, /30 days after/i);
-    assert.match(text, /(subscribed (email )?address|address you (subscribed|signed up) with)/i);
-  };
+  assert.match(text, /We delete the records of who a newsletter was sent to 30 days after it has finished sending/);
+  assert.match(
+    text,
+    /To ask, contact privacy@example\.org\. Make your request by email from the address you signed up with: we use that address to check that the request is yours\./,
+  );
+});
+
+test("N12 (#318) an unsubscribed or erased address is said to be kept as a minimal suppression record, linking the ICO", async () => {
+  const s = await startSite();
+  const { sections } = await privacyPolicy(s);
+  const block = sections.flatMap(({ blocks }) => blocks).find(({ link }) => link);
+  assert.match(block.text, /unsubscribed, or been erased or removed, .* is a minimal suppression record/);
+  assert.equal(
+    block.link.url,
+    "https://ico.org.uk/for-organisations/direct-marketing-and-privacy-and-electronic-communications/direct-marketing-guidance/respect-peoples-preferences",
+  );
+});
+
+test("N13 (#318, Swiss FADP art. 19(4)) the countries data is sent to and the safeguard are named as the site gives them", async () => {
+  const bare = await startSite();
+  assert.doesNotMatch(policyText(await privacyPolicy(bare)), /is sent to Exampleland|protected there/);
+  const s = await startSite({
+    options: { privacy: { transferCountries: "Exampleland and Otherland", transferSafeguards: "standard clauses" } },
+  });
+  assert.match(
+    policyText(await privacyPolicy(s)),
+    /Your personal information is sent to Exampleland and Otherland\. It is protected there by standard clauses\./,
+  );
 });
