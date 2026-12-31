@@ -22,6 +22,7 @@ import {
   type Send,
 } from "./send.js";
 import { chosenTransport, errorName, loadMailer, normaliseEmail, type SignupConfig } from "./signup.js";
+import { loadSender } from "./sender.js";
 import { openVaults } from "./vault.js";
 
 export const ROUNDUP_PAGE = { path: "/roundup", label: "Round-up" };
@@ -196,6 +197,8 @@ async function compose(ctx: RouteContext, config: SignupConfig, choice: Record<s
   const content = renderPortableText(post.data[options.roundupField], { url: (path) => ctx.url(path), articleUrl });
   if (!content.hasText) throw new Refused(`The post has no text in its "${options.roundupField}" field.`);
 
+  const { casl, addressForRoundups, sender } = await loadSender(ctx);
+
   const draft: Draft = {
     post: post.id,
     newsletter: newsletter.id,
@@ -206,7 +209,8 @@ async function compose(ctx: RouteContext, config: SignupConfig, choice: Record<s
     title,
     articleUrl,
     privacyUrl: options.privacyUrl.startsWith("/") ? ctx.url(options.privacyUrl) : options.privacyUrl,
-    postalAddress: ((await ctx.settings.get<string>("postalAddress")) ?? "").trim(),
+    postalAddress: sender.postalAddress,
+    contact: sender.contact,
     from: {
       email: (await ctx.settings.get<string>("fromAddress")) ?? "",
       name: (await ctx.settings.get<string>("fromName")) ?? "",
@@ -214,18 +218,24 @@ async function compose(ctx: RouteContext, config: SignupConfig, choice: Record<s
     transport: (await chosenTransport(ctx, config))?.id ?? "",
     content: { html: content.html, text: content.text },
   };
-  return { draft, content, ...(await render(draft, vault, TEST_SUBSCRIBER)) };
+  return { casl, addressForRoundups, draft, content, ...(await render(draft, vault, TEST_SUBSCRIBER)) };
 }
 
 /** Why this draft cannot be sent to subscribers yet. Empty when it can. */
-async function blockers(ctx: RouteContext, config: SignupConfig, draft: Draft): Promise<string[]> {
+async function blockers(
+  ctx: RouteContext,
+  config: SignupConfig,
+  draft: Draft,
+  { casl, addressForRoundups }: { casl: boolean; addressForRoundups: boolean },
+): Promise<string[]> {
   const reasons: string[] = [];
   const mailer = await loadMailer(ctx, config);
   if (!mailer.ok) reasons.push(`Sending is not set up, ${mailer.problem}.`);
   else if (!mailer.transport.newsletters) {
     reasons.push(`${mailer.transport.name} is not set up for newsletters in this plugin. See its README.`);
   }
-  if (!draft.postalAddress) reasons.push("Add a postal address in the plugin's settings: bulk email must carry one.");
+  if (addressForRoundups && !draft.postalAddress) reasons.push("Add a postal address in the plugin's settings: bulk email must carry one.");
+  if (casl && !draft.contact) reasons.push("Add a contact email or web address in the plugin's settings: bulk email must carry one.");
   if (!draft.siteUrl.startsWith("https://")) {
     reasons.push("The site URL is not https, so the email would have no one-click unsubscribe.");
   }
@@ -242,14 +252,14 @@ export async function previewRoundup(ctx: RouteContext, config: SignupConfig, ch
     ...composed,
     status: existing?.status ?? null,
     approvable,
-    blockers: approvable ? await blockers(ctx, config, draft) : [],
+    blockers: approvable ? await blockers(ctx, config, draft, composed) : [],
     recipients: await config.store(ctx).count({ status: "active" }),
   };
 }
 
 async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Response> {
-  const { draft, message, headers, content, approvable, blockers: reasons, recipients } = await previewRoundup(ctx, config, choice);
-  const { articleUrl, postalAddress } = draft;
+  const { casl, addressForRoundups, draft, message, headers, content, approvable, blockers: reasons, recipients } = await previewRoundup(ctx, config, choice);
+  const { articleUrl, postalAddress, contact } = draft;
   const testAddress = await ctx.settings.get<string>("testAddress");
   const warnings: Block[] = [];
   if (content.omitted.length) {
@@ -258,8 +268,11 @@ async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<s
   if (new TextEncoder().encode(message.html).length > CLIPPED_OVER_BYTES) {
     warnings.push(banner("Long email", "Some mail programs cut off an email this long, hiding the unsubscribe links at its end."));
   }
-  if (!postalAddress) {
+  if (addressForRoundups && !postalAddress) {
     warnings.push(banner("No postal address", "Add one in the plugin's settings. Bulk email must carry it."));
+  }
+  if (casl && !contact) {
+    warnings.push(banner("No contact", "Add a contact email or web address in the plugin's settings. Bulk email must carry it."));
   }
   if (!headers["List-Unsubscribe"]) {
     warnings.push(banner("No one-click unsubscribe", "The site URL is not https, so the email has no one-click headers."));
@@ -352,11 +365,12 @@ export async function sendTest(
 
 /** Approves exactly what was previewed: the post and settings must still make the same email. */
 async function approveSend(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Toast> {
-  const { draft } = await compose(ctx, config, choice);
+  const composed = await compose(ctx, config, choice);
+  const { draft } = composed;
   if (choice["digest"] !== (await digestOf(draft))) {
     throw new Refused("The email has changed since that preview. Check this one, then approve it.");
   }
-  const [reason] = await blockers(ctx, config, draft);
+  const [reason] = await blockers(ctx, config, draft, composed);
   if (reason) throw new Refused(reason);
   // Before the send is recorded, so that nothing is approved that will never be picked up.
   const scheduled = await ensureSendScheduled(ctx);

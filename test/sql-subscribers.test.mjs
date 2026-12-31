@@ -197,7 +197,7 @@ async function site(subscriberStore, options) {
   manager.register(plugin);
   await manager.activate(PLUGIN_ID);
   const access = createSettingsAccess(new OptionsRepository(db), PLUGIN_ID, plugin.admin.settingsSchema);
-  const settings = { fromAddress: "news@example.com", postalAddress: "1 Example Street" };
+  const settings = { fromAddress: "news@example.com", postalAddress: "1 Example Street", contactDetails: "hello@example.com" };
   for (const [key, value] of Object.entries(settings)) await access.set(key, value);
 
   const invoke = (route, body, method = "POST", query = "") =>

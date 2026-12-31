@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createNewsletterPlugin, newsletter, PLUGIN_ID, VERSION } from "@cultpodcasts/emdash-newsletter";
 import { newsletterPages } from "@cultpodcasts/emdash-newsletter/astro";
+import { newsletterSignupNotice } from "@cultpodcasts/emdash-newsletter/signup-notice";
 import { GET } from "@cultpodcasts/emdash-newsletter/page";
 import { createFakeTransport } from "@cultpodcasts/emdash-newsletter/testing";
 import { sesTransport } from "@cultpodcasts/emdash-newsletter-ses";
@@ -41,9 +42,12 @@ function restoreKeyAfter(t) {
   });
 }
 
+// What a site has to set before anyone can sign up.
+const SENDER = { fromAddress: "news@example.com", postalAddress: "1 Example Street", contactDetails: "hello@example.com" };
+
 async function site({
   options,
-  settings = { fromAddress: "news@example.com" },
+  settings = SENDER,
   transports,
   siteUrl = SITE,
   sendTimeoutMs,
@@ -601,7 +605,7 @@ test("the admin chooses the transport, which gets its own settings with secrets 
   });
   const s = await site({
     transports: [first, second],
-    settings: { fromAddress: "news@example.com", fromName: "News", transport: "second", second_key: "made-up-value" },
+    settings: { ...SENDER, fromName: "News", transport: "second", second_key: "made-up-value" },
   });
   assert.deepEqual(s.plugin.capabilities, ["content:read", "network:request"]);
   assert.deepEqual(s.plugin.allowedHosts, ["api.example.com"]);
@@ -688,9 +692,9 @@ test("an unexpected error still sends a form user to the page", async () => {
   assert.equal(await s.signupForm([["email", EMAIL], ["newsletter", "weekly"]]), "/newsletter?result=unavailable");
 });
 
-test("the only public routes are for signup, confirming, unsubscribing, email reports and the privacy text", async () => {
+test("the only public routes are for signup, confirming, unsubscribing, email reports, the signup notice and the privacy text", async () => {
   const { plugin } = await site();
-  assert.deepEqual(Object.keys(plugin.routes).sort(), ["admin", "confirm", "email-events", "mcp-prepare", "mcp-preview", "mcp-test-send", "privacy-policy", "signup", "signup-form", "token-status", "unsubscribe", "unsubscribe-info"]);
+  assert.deepEqual(Object.keys(plugin.routes).sort(), ["admin", "confirm", "email-events", "mcp-prepare", "mcp-preview", "mcp-test-send", "privacy-policy", "signup", "signup-form", "signup-notice", "token-status", "unsubscribe", "unsubscribe-info"]);
   const { admin, "mcp-prepare": prepare, "mcp-preview": preview, "mcp-test-send": testSend, ...open } = plugin.routes;
   // The admin pages' route and those behind the MCP tools: plugins:manage, never public.
   for (const route of [admin, prepare, preview, testSend]) {
@@ -701,7 +705,7 @@ test("the only public routes are for signup, confirming, unsubscribing, email re
   for (const [name, route] of Object.entries(open)) {
     assert.equal(route.public, true);
     // Opening an unsubscribe address only redirects to the page; the privacy text is only read.
-    const methods = { unsubscribe: ["GET", "POST"], "privacy-policy": ["GET"] };
+    const methods = { unsubscribe: ["GET", "POST"], "privacy-policy": ["GET"], "signup-notice": ["GET"] };
     assert.deepEqual(route.methods, methods[name] ?? ["POST"]);
   }
 });
@@ -760,7 +764,7 @@ test("sends through Amazon SES with the settings saved in the admin, the key enc
   const s = await site({
     transports: [sesTransport()],
     settings: {
-      fromAddress: "news@example.com",
+      ...SENDER,
       ses_region: "eu-west-2",
       ses_accessKeyId: "AKIAEXAMPLE",
       ses_secretAccessKey: "not-a-real-secret-key",
@@ -800,7 +804,7 @@ test("SES settings that are missing or malformed store and count nothing; fixing
   const s = await site({
     transports: [sesTransport()],
     options: { emailsPerAddressPerDay: 1, signupsPerHour: 1 },
-    settings: { fromAddress: "news@example.com", ses_region: "eu-west-2", ses_accessKeyId: "AKIAEXAMPLE" },
+    settings: { ...SENDER, ses_region: "eu-west-2", ses_accessKeyId: "AKIAEXAMPLE" },
     http: {
       fetch: async (url) => {
         calls.push(url);
@@ -913,7 +917,8 @@ test("the buttons unsubscribe from one newsletter, then all", async () => {
 test("one-click unsubscribes without a redirect, and needs no transport or sender", async () => {
   const s = await site();
   const { tokens } = await subscriberWithLinks(s);
-  await s.access.set("fromAddress", "");
+  // Everything a signup needs: none of it may stop someone leaving.
+  for (const key of ["fromAddress", "postalAddress", "contactDetails"]) await s.access.set(key, "");
   for (let n = 0; n < 2; n++) {
     assert.deepEqual(await s.unsubscribeRoute(`token=${tokens[0]}`), { status: 200, location: null });
   }
@@ -981,4 +986,103 @@ test("a recipient the email service suppresses is answered as if the email had g
   for (let n = 0; n < 2; n++) assert.equal((await s.signup({ email: "reader@example.org" })).success, true);
   assert.ok(s.logs.some((line) => line.startsWith("warn") && line.includes("suppresses the recipient")));
   assert.ok(!s.logs.join("\n").includes("reader@example.org"));
+});
+
+// Who is asking for consent (CASL, SOR/2012-36 sections 2 and 4; cultpodcasts/freedomtimes#321).
+const SENT_BY = "Sent by Example News, 1 Example Street. Contact: hello@example.com";
+const CAN_WITHDRAW = /You can withdraw your consent at any time/;
+
+test("CASL: the signup form is given the sender's name, address, contact and the right to withdraw", async () => {
+  const s = await site({ settings: SENDER });
+  const locals = {
+    emdash: {
+      handlePublicPluginApiRoute: async (id, method, path) =>
+        id === PLUGIN_ID && method === "GET" && path === "/signup-notice" ? s.get("signup-notice", "") : { success: false },
+    },
+  };
+  const notice = await newsletterSignupNotice(locals, new URL(SITE));
+  assert.deepEqual(notice.sender, { name: "Example News", postalAddress: "1 Example Street", contact: "hello@example.com" });
+  assert.equal(notice.text[0], SENT_BY);
+  assert.match(notice.text[1], CAN_WITHDRAW);
+
+  await s.access.set("fromName", "Example Media Ltd");
+  await s.access.set("contactDetails", " https://news.example.com/contact ");
+  const [line] = (await newsletterSignupNotice(locals, new URL(SITE))).text;
+  assert.equal(line, "Sent by Example Media Ltd, 1 Example Street. Contact: https://news.example.com/contact");
+  assert.equal(await newsletterSignupNotice(undefined, new URL(SITE)), null);
+});
+
+test("CASL: the confirmation and already-subscribed emails carry the same details, in text and HTML", async () => {
+  const s = await site({ settings: { ...SENDER, postalAddress: "1 <Example> Street" } });
+  await s.signup({ email: EMAIL });
+  await s.confirm(s.token());
+  s.clock.now += HOUR;
+  await s.signup({ email: EMAIL });
+  assert.equal(s.fake.sent.length, 2);
+  for (const { message } of s.fake.sent) {
+    assert.ok(message.text.includes("Sent by Example News, 1 <Example> Street. Contact: hello@example.com"), message.text);
+    assert.match(message.text, CAN_WITHDRAW);
+    assert.ok(message.html.includes("1 &lt;Example&gt; Street. Contact: hello@example.com"), message.html);
+    assert.match(message.html, CAN_WITHDRAW);
+  }
+});
+
+test("CASL: without a postal address or a contact, there is no notice and nobody is signed up", async () => {
+  for (const [key, value, missing] of [
+    ["postalAddress", "", "postal address"],
+    ["postalAddress", "   ", "postal address"],
+    ["contactDetails", "", "contact email or web address"],
+    ["contactDetails", "ask at the desk", "contact email or web address"],
+    ["contactDetails", "javascript:alert(1)", "contact email or web address"],
+  ]) {
+    const s = await site({ settings: { ...SENDER, [key]: value } });
+    assert.equal((await s.get("signup-notice", "")).error.code, "UNAVAILABLE", value);
+    assert.equal((await s.signup({ email: EMAIL })).error.code, "UNAVAILABLE", value);
+    assert.equal(await s.signupForm([["email", EMAIL], ["newsletter", "weekly"]]), "/newsletter?result=unavailable");
+    assert.equal(s.fake.sent.length, 0);
+    assert.equal(await s.dump(), "[]");
+    assert.ok(s.logs.some((line) => line.includes(`missing: ${missing}`)), s.logs.join("\n"));
+  }
+});
+
+test("CASL switched off: signup needs no address or contact, and nothing CASL-only is said", async () => {
+  const s = await site({ settings: { fromAddress: "news@example.com", casl: false } });
+  assert.deepEqual((await s.get("signup-notice", "")).data, {
+    sender: { name: "Example News", postalAddress: "", contact: "" },
+    text: [],
+  });
+  await s.signup({ email: EMAIL });
+  await s.confirm(s.token());
+  s.clock.now += HOUR;
+  await s.signup({ email: EMAIL });
+  assert.equal(s.fake.sent.length, 2);
+  for (const { message } of s.fake.sent) {
+    for (const part of [message.text, message.html]) assert.doesNotMatch(part, /Sent by|withdraw your consent/);
+  }
+  // Set but not asked for: still left out.
+  await s.access.set("postalAddress", "1 Example Street");
+  await s.access.set("contactDetails", "hello@example.com");
+  assert.deepEqual((await s.get("signup-notice", "")).data.text, []);
+  assert.deepEqual((await s.get("signup-notice", "")).data.sender, { name: "Example News", postalAddress: "", contact: "" });
+});
+
+test("CASL is on until it is switched off, and its setting says what off means", async () => {
+  const s = await site({ settings: { fromAddress: "news@example.com" } });
+  const field = s.plugin.admin.settingsSchema.casl;
+  assert.deepEqual([field.type, field.default], ["boolean", true]);
+  assert.match(field.description, /does not meet CASL for Canadian recipients/);
+  assert.equal((await s.signup({ email: EMAIL })).error.code, "UNAVAILABLE");
+  await s.access.set("casl", true);
+  assert.equal((await s.signup({ email: EMAIL })).error.code, "UNAVAILABLE");
+  await s.access.set("casl", false);
+  assert.deepEqual((await s.signup({ email: EMAIL })).data, { ok: true });
+});
+
+test("CAN-SPAM is on until it is switched off, its setting says what off means, and signup is not changed by it", async () => {
+  const s = await site({ settings: { ...SENDER, canSpam: false, postalAddress: "" } });
+  const field = s.plugin.admin.settingsSchema.canSpam;
+  assert.deepEqual([field.type, field.default], ["boolean", true]);
+  assert.match(field.description, /does not meet CAN-SPAM for US recipients/);
+  // CASL, still on, needs the address.
+  assert.equal((await s.signup({ email: EMAIL })).error.code, "UNAVAILABLE");
 });

@@ -28,7 +28,9 @@ import {
   unsubscribeTarget,
   type SignupConfig,
 } from "./signup.js";
+import { unavailable } from "./subscriber-provider.js";
 import { builtinSubscribers } from "./builtin-subscribers.js";
+import { loadSender, senderLine, WITHDRAWAL } from "./sender.js";
 import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
 import { externalList, type ExternalSubscriberStore } from "./external-store.js";
 import { currentPolicy, POLICY_INDEXES, policyVersion } from "./privacy-policy.js";
@@ -96,16 +98,39 @@ function settingsSchema(transports: EmailTransport[]): Record<string, SettingFie
     };
   }
   schema["fromAddress"] = { type: "email", label: "From address", description: "An address your email service lets you send from." };
-  schema["fromName"] = { type: "string", label: "From name" };
+  schema["fromName"] = {
+    type: "string",
+    label: "From name",
+    description: "The name you do business under. Also names the sender on the signup form and in emails; left empty, the site's name is used there.",
+  };
   schema["testAddress"] = {
     type: "email",
     label: "Test address",
     description: "Test sends of a newsletter go to this address and nowhere else.",
   };
+  schema["casl"] = {
+    type: "boolean",
+    label: "Meet CASL (Canada's anti-spam law)",
+    description:
+      "On unless you switch it off. Off, signup needs no postal address or contact and the signup form and signup emails leave out CASL's details: your site then does not meet CASL for Canadian recipients.",
+    default: true,
+  };
+  schema["canSpam"] = {
+    type: "boolean",
+    label: "Meet CAN-SPAM (US anti-spam law)",
+    description:
+      "On unless you switch it off. Off, newsletters can be sent without a postal address (unless CASL still needs one): your site then does not meet CAN-SPAM for US recipients.",
+    default: true,
+  };
   schema["postalAddress"] = {
     type: "string",
     label: "Postal address",
-    description: "Printed at the foot of newsletters. Anti-spam laws require one in bulk email.",
+    description: "Printed in newsletters. Needed to send them while CAN-SPAM or CASL is on. With CASL on, also shown on the signup form and signup emails, and needed before anyone can sign up.",
+  };
+  schema["contactDetails"] = {
+    type: "string",
+    label: "Contact email or web address",
+    description: "Where people can reach the sender. Used and needed only with CASL on.",
   };
   for (const transport of transports) {
     for (const [key, field] of Object.entries(transport.settings ?? {})) {
@@ -333,6 +358,18 @@ export function createNewsletterPlugin(
           const found = await policyVersion(ctx, version);
           if (!found) throw new PluginRouteError("NOT_FOUND", "No such version", 404);
           return found;
+        },
+      },
+      // What the site's signup form shows about who is asking. Unavailable until it can all be said.
+      "signup-notice": {
+        public: true,
+        methods: ["GET"],
+        handler: async (ctx: RouteContext) => {
+          const { casl, sender, missing } = await loadSender(ctx);
+          if (missing.length) throw unavailable();
+          // With CASL off there is nothing the form has to say, and the form still shows.
+          if (!casl) return { sender: { ...sender, postalAddress: "" }, text: [] };
+          return { sender, text: [senderLine(sender), WITHDRAWAL] };
         },
       },
       // For the confirmation page. POST, so that the token stays out of URLs and request logs.

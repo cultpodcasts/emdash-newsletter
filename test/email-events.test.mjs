@@ -130,6 +130,8 @@ async function site({ settings = {}, respond = () => new Response(CERT) } = {}) 
   const all = {
     transport: "fake",
     fromAddress: "news@example.com",
+    postalAddress: "1 Example Street",
+    contactDetails: "hello@example.com",
     ses_topicArn: TOPIC,
     postmark_webhookSecret: PASSWORD,
     resend_webhookSecret: `whsec_${SIGNING_SECRET.toString("base64")}`,

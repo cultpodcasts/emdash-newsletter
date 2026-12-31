@@ -20,6 +20,7 @@ export type {
   WebhookRequest,
 } from "./transport.js";
 export type { Consent, ConsentRequest, SignupSource, Subscriber } from "./subscribers.js";
+export type { Sender } from "./sender.js";
 export type { Sealed } from "./vault.js";
 export type { ExternalSubscriberStore } from "./external-store.js";
 export type { SubscriberDocument, SubscriberStore } from "./subscribers.js";

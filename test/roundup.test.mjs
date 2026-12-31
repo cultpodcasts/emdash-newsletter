@@ -27,7 +27,7 @@ const BODY = [
   { _type: "image", _key: "i", asset: { _ref: "x" } },
 ];
 
-const SETTINGS = { fromAddress: "news@example.com", testAddress: TESTER, postalAddress: "1 Example Street" };
+const SETTINGS = { fromAddress: "news@example.com", testAddress: TESTER, postalAddress: "1 Example Street", contactDetails: "hello@example.com" };
 
 async function site({ settings = SETTINGS, transport, siteUrl = SITE, body = BODY } = {}) {
   const fake = transport ?? createFakeTransport();
@@ -162,7 +162,7 @@ test("a test goes to the test address only, with both versions, unsubscribe link
   for (const part of [message.text, message.html]) {
     assert.ok(part.includes("?unsubscribe=u1.test.weekly."), "this newsletter");
     assert.ok(part.includes("?unsubscribe=u1.test._all."), "all newsletters");
-    assert.ok(part.includes("1 Example Street"));
+    assert.ok(part.includes("Sent by Example News, 1 Example Street. Contact: hello@example.com"), part);
     assert.ok(part.includes("https://news.example.com/posts/week-1"));
   }
   assert.ok(message.html.includes("<strong>bold &lt;claim&gt;</strong>"));

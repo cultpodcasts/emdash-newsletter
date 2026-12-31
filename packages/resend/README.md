@@ -48,7 +48,7 @@ Permanent bounces, suppressions and complaints suppress the address. A request m
 
 As read in December 2026. Read the current terms yourself.
 
-- The [acceptable use policy](https://resend.com/legal/acceptable-use) allows mail only to people who explicitly opted in (no bought or rented lists). For bulk mail it requires an easy way to unsubscribe, honoured within 7 days, a valid postal address and company name, and a statement of why the person is being written to. **The plugin's emails do not add a postal address or company name.**
+- The [acceptable use policy](https://resend.com/legal/acceptable-use) allows mail only to people who explicitly opted in (no bought or rented lists). For bulk mail it requires an easy way to unsubscribe, honoured within 7 days, a valid postal address and company name, and a statement of why the person is being written to. **The plugin's emails name the sender with the postal address and contact from its settings; check that the name is your company's.**
 - A bounce rate under 4% and a complaint rate under 0.08%, or the account may be paused or closed.
 - Some content is banned, including gambling, pharmaceuticals and supplements, and multi-level marketing, which matters if a newsletter carries sponsored content.
 - The plugin's signup emails are transactional. So this transport does not offer to send newsletters: Resend's [guidance](https://resend.com/docs/knowledge-base/what-sending-feature-to-use) calls a newsletter marketing mail and points it at Broadcasts, which send to contacts held by Resend. This transport does not use Broadcasts, so that has to be settled first.

@@ -21,6 +21,10 @@
       "types": "./dist/page.d.ts",
       "default": "./dist/page.js"
     },
+    "./signup-notice": {
+      "types": "./dist/signup-notice.d.ts",
+      "default": "./dist/signup-notice.js"
+    },
     "./testing": {
       "types": "./dist/testing.d.ts",
       "default": "./dist/testing.js"
