@@ -562,7 +562,7 @@ test("N9 (#321) with CASL switched off, signup and approval need no contact, and
   assert.deepEqual((await s.signupNotice()).text, []);
   await s.subscribe(READER);
   for (const part of [s.lastTo(READER).text, s.lastTo(READER).html]) assert.doesNotMatch(part, /Sent by|withdraw your consent/);
-  // CAN-SPAM asks for the postal address with or without CASL.
+  // CAN-SPAM, still on, asks for the postal address.
   await assert.rejects(s.approveRoundup(), /approval is not offered/);
   await s.access.set("postalAddress", POSTAL_ADDRESS);
   const [roundup] = await s.sendRoundup();
@@ -581,6 +581,32 @@ test("N10 (CAN-SPAM) a From name of spaces does not leave a newsletter without i
   const [roundup] = await s.sendRoundup();
   for (const part of [roundup.text, roundup.html]) assert.ok(part.includes(SENDER_LINE), part);
 });
+
+for (const casl of [true, false]) {
+  for (const canSpam of [true, false]) {
+    const state = `CASL ${casl ? "on" : "off"}, CAN-SPAM ${canSpam ? "on" : "off"}`;
+    test(`N11 (#321) ${state}: a postal address is needed only by a law that is on; name and unsubscribe stay`, async () => {
+      const s = await startSite({ settings: { casl, canSpam } });
+      await s.subscribe(READER);
+      await s.access.set("postalAddress", "");
+
+      const footer = async (title, line) => {
+        const [roundup] = await s.sendRoundup({ title });
+        for (const part of [roundup.text, roundup.html]) {
+          assert.ok(part.includes(line), part);
+          assert.equal(part.includes("Contact:"), casl);
+          assert.ok(part.includes("?unsubscribe="));
+        }
+      };
+      const contact = casl ? ` Contact: ${CONTACT}` : "";
+      if (casl || canSpam) await assert.rejects(s.approveRoundup(), /approval is not offered/);
+      else await footer("No address", `Sent by Example News.${contact}`);
+
+      await s.access.set("postalAddress", POSTAL_ADDRESS);
+      await footer("With address", `Sent by Example News, ${POSTAL_ADDRESS}.${contact}`);
+    });
+  }
+}
 
 knownFailure(NOTICE, "N5 (#301) the privacy text says delivery records go after 30 days, and how a requester is checked", async () => {
   const s = await startSite({ options: { privacy: { contact: "privacy@example.org" } } });

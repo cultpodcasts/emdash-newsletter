@@ -175,12 +175,13 @@ In the admin, open **Plugins**, then the newsletter plugin's settings (`/_emdash
 | From address | Yes | Must be one your email service lets you send from. |
 | From name | No | The name you do business under. It is also the sender's name on the signup form and in emails; without it the site's name is used. **Needed if the site has no name**: with CASL on, signup is refused, and newsletters would name no sender. |
 | Meet CASL (Canada's anti-spam law) | No, on by default | Switch it off and signup needs no postal address or contact, and the signup notice and signup emails leave out CASL's details. **With it off, your site does not meet CASL for Canadian recipients.** |
+| Meet CAN-SPAM (US anti-spam law) | No, on by default | Switch it off and a newsletter can be sent without a postal address, unless CASL is on and still needs one. **With it off, your site does not meet CAN-SPAM for US recipients.** Every newsletter keeps its sender's name and unsubscribe links. |
 | Test address | For test sends | The only place a test newsletter goes. |
-| Postal address | To send; with CASL on, to sign up | A mailing address, printed in every newsletter and, with CASL on, on the signup form and signup emails. |
+| Postal address | To send while CAN-SPAM or CASL is on; with CASL on, to sign up | A mailing address, printed in every newsletter when set and, with CASL on, on the signup form and signup emails. |
 | Contact email or web address | With CASL on | An email address or an `http(s)` address where people can reach you, shown beside the postal address. Not used with CASL off. |
+| Fields of each transport | As that transport requires | Fields of type `secret` are stored encrypted by EmDash. |
 
 **Upgrading a site that already takes signups:** set the postal address and contact first (or switch CASL off), or signup is refused. A newsletter approved before the upgrade keeps its stored copy, so it is sent, or resumed, without a contact; a confirmation link sent before still confirms, from an email without these details.
-| Fields of each transport | As that transport requires | Fields of type `secret` are stored encrypted by EmDash. |
 
 ### 7. Add a signup form
 
@@ -301,7 +302,7 @@ In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest p
 
 ### Approval and sending
 
-Approving is offered when the transport can send newsletters, the sender is set, there is a postal address (and, with CASL on, a contact), and the site is on https. The admin asks once more before it goes.
+Approving is offered when the transport can send newsletters, the sender is set, there is a postal address while CAN-SPAM or CASL is on (and, with CASL on, a contact), and the site is on https. The admin asks once more before it goes.
 
 - **Approval is for the email you previewed.** It carries a fingerprint of the subject, both bodies, the links, the postal address, the contact, the sender and the transport. If any of those would now differ, it is refused and you preview again.
 - **What was approved is kept and sent**, so editing the post afterwards changes nothing. If the transport or sender setting changes during a send, the send pauses.

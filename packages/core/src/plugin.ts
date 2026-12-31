@@ -115,10 +115,17 @@ function settingsSchema(transports: EmailTransport[]): Record<string, SettingFie
       "On unless you switch it off. Off, signup needs no postal address or contact and the signup form and signup emails leave out CASL's details: your site then does not meet CASL for Canadian recipients.",
     default: true,
   };
+  schema["canSpam"] = {
+    type: "boolean",
+    label: "Meet CAN-SPAM (US anti-spam law)",
+    description:
+      "On unless you switch it off. Off, newsletters can be sent without a postal address (unless CASL still needs one): your site then does not meet CAN-SPAM for US recipients.",
+    default: true,
+  };
   schema["postalAddress"] = {
     type: "string",
     label: "Postal address",
-    description: "Printed in newsletters, which cannot be sent without it. With CASL on, also shown on the signup form and signup emails, and needed before anyone can sign up.",
+    description: "Printed in newsletters. Needed to send them while CAN-SPAM or CASL is on. With CASL on, also shown on the signup form and signup emails, and needed before anyone can sign up.",
   };
   schema["contactDetails"] = {
     type: "string",

@@ -1077,3 +1077,12 @@ test("CASL is on until it is switched off, and its setting says what off means",
   await s.access.set("casl", false);
   assert.deepEqual((await s.signup({ email: EMAIL })).data, { ok: true });
 });
+
+test("CAN-SPAM is on until it is switched off, its setting says what off means, and signup is not changed by it", async () => {
+  const s = await site({ settings: { ...SENDER, canSpam: false, postalAddress: "" } });
+  const field = s.plugin.admin.settingsSchema.canSpam;
+  assert.deepEqual([field.type, field.default], ["boolean", true]);
+  assert.match(field.description, /does not meet CAN-SPAM for US recipients/);
+  // CASL, still on, needs the address.
+  assert.equal((await s.signup({ email: EMAIL })).error.code, "UNAVAILABLE");
+});

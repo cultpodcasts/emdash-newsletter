@@ -197,7 +197,7 @@ async function compose(ctx: RouteContext, config: SignupConfig, choice: Record<s
   const content = renderPortableText(post.data[options.roundupField], { url: (path) => ctx.url(path), articleUrl });
   if (!content.hasText) throw new Refused(`The post has no text in its "${options.roundupField}" field.`);
 
-  const { casl, sender } = await loadSender(ctx);
+  const { casl, addressForRoundups, sender } = await loadSender(ctx);
 
   const draft: Draft = {
     post: post.id,
@@ -218,18 +218,23 @@ async function compose(ctx: RouteContext, config: SignupConfig, choice: Record<s
     transport: (await chosenTransport(ctx, config))?.id ?? "",
     content: { html: content.html, text: content.text },
   };
-  return { casl, draft, content, ...(await render(draft, vault, TEST_SUBSCRIBER)) };
+  return { casl, addressForRoundups, draft, content, ...(await render(draft, vault, TEST_SUBSCRIBER)) };
 }
 
 /** Why this draft cannot be sent to subscribers yet. Empty when it can. */
-async function blockers(ctx: RouteContext, config: SignupConfig, draft: Draft, casl: boolean): Promise<string[]> {
+async function blockers(
+  ctx: RouteContext,
+  config: SignupConfig,
+  draft: Draft,
+  { casl, addressForRoundups }: { casl: boolean; addressForRoundups: boolean },
+): Promise<string[]> {
   const reasons: string[] = [];
   const mailer = await loadMailer(ctx, config);
   if (!mailer.ok) reasons.push(`Sending is not set up, ${mailer.problem}.`);
   else if (!mailer.transport.newsletters) {
     reasons.push(`${mailer.transport.name} is not set up for newsletters in this plugin. See its README.`);
   }
-  if (!draft.postalAddress) reasons.push("Add a postal address in the plugin's settings: bulk email must carry one.");
+  if (addressForRoundups && !draft.postalAddress) reasons.push("Add a postal address in the plugin's settings: bulk email must carry one.");
   if (casl && !draft.contact) reasons.push("Add a contact email or web address in the plugin's settings: bulk email must carry one.");
   if (!draft.siteUrl.startsWith("https://")) {
     reasons.push("The site URL is not https, so the email would have no one-click unsubscribe.");
@@ -247,13 +252,13 @@ export async function previewRoundup(ctx: RouteContext, config: SignupConfig, ch
     ...composed,
     status: existing?.status ?? null,
     approvable,
-    blockers: approvable ? await blockers(ctx, config, draft, composed.casl) : [],
+    blockers: approvable ? await blockers(ctx, config, draft, composed) : [],
     recipients: await config.store(ctx).count({ status: "active" }),
   };
 }
 
 async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Response> {
-  const { casl, draft, message, headers, content, approvable, blockers: reasons, recipients } = await previewRoundup(ctx, config, choice);
+  const { casl, addressForRoundups, draft, message, headers, content, approvable, blockers: reasons, recipients } = await previewRoundup(ctx, config, choice);
   const { articleUrl, postalAddress, contact } = draft;
   const testAddress = await ctx.settings.get<string>("testAddress");
   const warnings: Block[] = [];
@@ -263,7 +268,7 @@ async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<s
   if (new TextEncoder().encode(message.html).length > CLIPPED_OVER_BYTES) {
     warnings.push(banner("Long email", "Some mail programs cut off an email this long, hiding the unsubscribe links at its end."));
   }
-  if (!postalAddress) {
+  if (addressForRoundups && !postalAddress) {
     warnings.push(banner("No postal address", "Add one in the plugin's settings. Bulk email must carry it."));
   }
   if (casl && !contact) {
@@ -360,11 +365,12 @@ export async function sendTest(
 
 /** Approves exactly what was previewed: the post and settings must still make the same email. */
 async function approveSend(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Toast> {
-  const { casl, draft } = await compose(ctx, config, choice);
+  const composed = await compose(ctx, config, choice);
+  const { draft } = composed;
   if (choice["digest"] !== (await digestOf(draft))) {
     throw new Refused("The email has changed since that preview. Check this one, then approve it.");
   }
-  const [reason] = await blockers(ctx, config, draft, casl);
+  const [reason] = await blockers(ctx, config, draft, composed);
   if (reason) throw new Refused(reason);
   // Before the send is recorded, so that nothing is approved that will never be picked up.
   const scheduled = await ensureSendScheduled(ctx);

@@ -4,6 +4,9 @@
  * withdrawn (SOR/2012-36, sections 2 and 4). All of it comes from the site's settings: nothing is
  * filled in for the site. The "Meet CASL" setting, on unless switched off, decides whether these are
  * required and said. Switched off, the site does not meet CASL for people in Canada.
+ *
+ * A postal address is asked for by CASL and by the US CAN-SPAM Act, each with its own switch: with
+ * both off, nothing needs one. A saved address is still printed in newsletters.
  */
 import type { PluginContext } from "emdash";
 
@@ -29,9 +32,13 @@ export const senderLine = ({ name, postalAddress, contact }: Sender) =>
   [`Sent by ${[name, postalAddress].filter(Boolean).join(", ")}.`, contact && `Contact: ${contact}`].filter(Boolean).join(" ");
 
 /** `missing` names what CASL still needs set, never a value: nothing while CASL is off. */
-export async function loadSender(ctx: PluginContext): Promise<{ casl: boolean; sender: Sender; missing: string[] }> {
-  // Only a saved "off" switches it off.
-  const casl = (await ctx.settings.get<boolean>("casl")) !== false;
+export async function loadSender(
+  ctx: PluginContext,
+): Promise<{ casl: boolean; addressForRoundups: boolean; sender: Sender; missing: string[] }> {
+  // Only a saved "off" switches a law off.
+  const on = async (key: string) => (await ctx.settings.get<boolean>(key)) !== false;
+  const casl = await on("casl");
+  const addressForRoundups = (await on("canSpam")) || casl;
   const read = async (key: string) => ((await ctx.settings.get<string>(key)) ?? "").trim();
   const sender = {
     name: (await read("fromName")) || ctx.site.name.trim(),
@@ -43,5 +50,5 @@ export async function loadSender(ctx: PluginContext): Promise<{ casl: boolean; s
     !sender.postalAddress && "postal address",
     !sender.contact && "contact email or web address",
   ].filter((item): item is string => !!item);
-  return { casl, sender, missing };
+  return { casl, addressForRoundups, sender, missing };
 }
