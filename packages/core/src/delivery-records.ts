@@ -1,0 +1,186 @@
+/**
+ * Where what is kept about a subscriber outside the list lives: delivery records, queued cleanups and
+ * a send's place in the list. It goes where the list goes: the plugin's EmDash storage, or the
+ * separate subscriber database, so that the site's database then holds nothing about a subscriber.
+ *
+ * A separate database can be given to a site that already has records in its own storage. They are
+ * moved across, and until none is left nothing is sent: a claim not moved yet would be missed, and
+ * the email sent a second time.
+ */
+import type { PluginContext, StorageCollection } from "emdash";
+import type { Cleanup } from "./person.js";
+import type { Delivery, Send } from "./send.js";
+
+type Collection<T> = Pick<
+  StorageCollection<T>,
+  "getVersioned" | "getMany" | "compareAndSet" | "compareAndDelete" | "deleteMany" | "query" | "count"
+>;
+
+/** One kind of record in a separate database, with the meaning EmDash's plugin storage gives each. */
+export type RecordCollection = Collection<object> & {
+  /** Adds those whose id is not held. One that is held is left as it is. */
+  insertMany(items: { id: string; data: object }[]): Promise<void>;
+};
+
+export interface ExternalRecords {
+  deliveries: RecordCollection;
+  cleanups: RecordCollection;
+  /** A send's place in the list, which names a subscriber. */
+  positions: RecordCollection;
+}
+
+export interface DeliveryRecords {
+  deliveries: Collection<Delivery> & { get(id: string): Promise<Delivery | null> };
+  cleanups: Collection<Cleanup>;
+  /**
+   * Moves some of what the site's own storage still holds to where the records now live. False while
+   * any is left, or if moving failed: until then they are not all to be found. Never throws.
+   */
+  settled(now: number, pages?: number): Promise<boolean>;
+  /** The place in the list that a send's `cursor` stands for. */
+  position(saved: string | null): Promise<string | null>;
+  /** Keeps a place in the list, and gives what the send is to hold as its `cursor`. */
+  savePosition(position: string | null): Promise<string | null>;
+  /** Forgets one that no send holds. Never throws. */
+  dropPosition(saved: string | null): Promise<void>;
+}
+
+/** What a send holds in place of a position kept in the separate database. It names nobody. */
+const REFERENCE = "ref:";
+const PAGE_SIZE = 100;
+
+const stored = <T>(ctx: PluginContext, name: string) => ctx.storage[name] as StorageCollection<T>;
+
+/** The site's own storage, when there is no separate database. */
+export function siteRecords(ctx: PluginContext): DeliveryRecords {
+  return {
+    deliveries: stored<Delivery>(ctx, "deliveries"),
+    cleanups: stored<Cleanup>(ctx, "cleanups"),
+    settled: async () => true,
+    // One kept in a separate database that has since been taken away: the send starts the list again,
+    // where its delivery records and approval time still decide who is owed it.
+    position: async (saved) => (saved?.startsWith(REFERENCE) ? null : saved),
+    savePosition: async (position) => position,
+    dropPosition: async () => {},
+  };
+}
+
+/** `operations` of the collection `target` gives at the time. */
+function through<T>(target: () => Promise<Collection<T>>): Collection<T> & { get(id: string): Promise<T | null> } {
+  return {
+    get: async (id) => (await (await target()).getVersioned(id))?.value ?? null,
+    getVersioned: async (id) => (await target()).getVersioned(id),
+    getMany: async (ids) => (await target()).getMany(ids),
+    compareAndSet: async (id, revision, value) => (await target()).compareAndSet(id, revision, value),
+    compareAndDelete: async (id, revision) => (await target()).compareAndDelete(id, revision),
+    deleteMany: async (ids) => (await target()).deleteMany(ids),
+    query: async (options) => (await target()).query(options),
+    count: async (where) => (await target()).count(where),
+  };
+}
+
+/** Every call to the separate database, so that a failure is reported as the list's is. */
+function guarded(collection: RecordCollection, call: <T>(work: () => Promise<T>) => Promise<T>): RecordCollection {
+  return {
+    getVersioned: (id) => call(() => collection.getVersioned(id)),
+    getMany: (ids) => call(() => collection.getMany(ids)),
+    compareAndSet: (id, revision, value) => call(() => collection.compareAndSet(id, revision, value)),
+    compareAndDelete: (id, revision) => call(() => collection.compareAndDelete(id, revision)),
+    insertMany: (items) => call(() => collection.insertMany(items)),
+    deleteMany: (ids) => call(() => collection.deleteMany(ids)),
+    query: (options) => call(() => collection.query(options)),
+    count: (where) => call(() => collection.count(where)),
+  };
+}
+
+/**
+ * The records of a site with a separate database. `heldHere` says whether the list is still in the
+ * site's own storage (external-store.ts), in which case its records stay there with it.
+ */
+export function separateRecords(
+  ctx: PluginContext,
+  external: ExternalRecords,
+  heldHere: () => Promise<boolean>,
+  call: <T>(work: () => Promise<T>) => Promise<T>,
+): DeliveryRecords {
+  const deliveries = guarded(external.deliveries, call);
+  const cleanups = guarded(external.cleanups, call);
+  const positions = guarded(external.positions, call);
+  const own = siteRecords(ctx);
+
+  const savePosition = async (position: string | null) => {
+    if (position === null || (await heldHere())) return position;
+    const id = crypto.randomUUID();
+    await positions.compareAndSet(id, null, { position });
+    return REFERENCE + id;
+  };
+
+  /** Sends that still hold a position of their own, which names a subscriber. */
+  const movePositions = async (now: number) => {
+    const sends = stored<Send>(ctx, "sends");
+    let cursor: string | undefined;
+    do {
+      const where = { status: { in: ["sending", "paused", "cancelled"] } };
+      const page = await sends.query({ where, limit: PAGE_SIZE, ...(cursor ? { cursor } : {}) });
+      for (const { id, data } of page.items) {
+        // One being worked is left: writing to it would lose the runner its own write.
+        if (!data.cursor || data.cursor.startsWith(REFERENCE) || data.leaseUntil > now) continue;
+        const current = await sends.getVersioned(id);
+        if (!current?.value.cursor || current.value.cursor.startsWith(REFERENCE)) continue;
+        await sends.compareAndSet(id, current.revision, { ...current.value, cursor: await savePosition(current.value.cursor) });
+      }
+      cursor = page.hasMore ? page.cursor : undefined;
+    } while (cursor);
+  };
+
+  return {
+    deliveries: through<Delivery>(async () =>
+      (await heldHere()) ? own.deliveries : (deliveries as unknown as Collection<Delivery>),
+    ),
+    cleanups: through<Cleanup>(async () => ((await heldHere()) ? own.cleanups : (cleanups as unknown as Collection<Cleanup>))),
+
+    async settled(now, pages = 1) {
+      try {
+        if (await heldHere()) return true;
+        await movePositions(now);
+        let left = pages;
+        for (const [name, target] of [["deliveries", deliveries], ["cleanups", cleanups]] as const) {
+          const mine = stored<object>(ctx, name);
+          let more = true;
+          while (more) {
+            const page = await mine.query({ limit: PAGE_SIZE });
+            if (!page.items.length) break;
+            if (left-- <= 0) return false;
+            // Copied before it is deleted, so that it is always in one of them.
+            await target.insertMany(page.items);
+            await mine.deleteMany(page.items.map(({ id }) => id));
+            more = page.hasMore;
+          }
+        }
+        return true;
+      } catch (error) {
+        ctx.log.error("newsletter delivery records could not be moved", {
+          error: error instanceof Error ? error.name : "unknown",
+        });
+        return false;
+      }
+    },
+
+    async position(saved) {
+      if (!saved?.startsWith(REFERENCE)) return saved;
+      const found = await positions.getVersioned(saved.slice(REFERENCE.length));
+      return (found?.value as { position?: string } | undefined)?.position ?? null;
+    },
+
+    savePosition,
+
+    async dropPosition(saved) {
+      if (!saved?.startsWith(REFERENCE)) return;
+      try {
+        await positions.deleteMany([saved.slice(REFERENCE.length)]);
+      } catch {
+        // Left in the subscriber database; nothing reads it.
+      }
+    },
+  };
+}

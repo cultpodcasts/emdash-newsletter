@@ -33,12 +33,15 @@ import { builtinSubscribers } from "./builtin-subscribers.js";
 import { loadSender, senderLine, WITHDRAWAL } from "./sender.js";
 import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
 import { externalList, type ExternalSubscriberStore } from "./external-store.js";
+import { siteRecords } from "./delivery-records.js";
 import { currentPolicy, POLICY_INDEXES, policyVersion } from "./privacy-policy.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter";
 /** Unscoped: it is part of every route URL. */
 export const PLUGIN_ID = "emdash-newsletter";
 export const VERSION = "0.0.1";
+/** Pages of 100 delivery records that one scheduled run moves to a separate database. */
+const MOVE_PAGES = 5;
 
 export interface DescriptorOptions extends NewsletterOptions {
   /**
@@ -150,6 +153,10 @@ export function createNewsletterPlugin(
   if ("subscriberStore" in dependencies && !subscriberStore) {
     throw new Error("newsletter: subscriberStore was given but is empty");
   }
+  // An older store package: without this, what is kept about a subscriber would stay in the site's database.
+  if (subscriberStore && !subscriberStore.records) {
+    throw new Error("newsletter: subscriberStore cannot hold delivery records; upgrade its package");
+  }
   const ids = transports.map(({ id }) => id);
   if (ids.some((id) => !/^[a-z0-9-]+$/.test(id)) || new Set(ids).size !== ids.length) {
     throw new Error("newsletter: transport ids must be unique, lower-case letters, digits and hyphens");
@@ -160,6 +167,7 @@ export function createNewsletterPlugin(
     options: resolved,
     transports,
     store: (ctx) => external(ctx)?.sending ?? storeFor(ctx),
+    records: (ctx) => external(ctx)?.deliveryRecords() ?? siteRecords(ctx),
     subscribers: (ctx, request) => {
       const outside = external(ctx);
       const list = builtinSubscribers(outside?.records ?? storeFor(ctx), resolved, { now, ...request });
@@ -260,7 +268,11 @@ export function createNewsletterPlugin(
             const batch = await runSend(ctx, config);
             // One kind of work a run, so that none share a host's limits: a batch that sends nothing
             // can still have made many queries.
-            if (!batch && !(await runCleanups(ctx, config.now()))) await expireDeliveries(ctx, config.now());
+            if (batch) return;
+            const records = config.records(ctx);
+            // Nothing else until all are where they belong, or some would be missed.
+            if (!(await records.settled(config.now(), MOVE_PAGES))) return;
+            if (!(await runCleanups(ctx, records, config.now()))) await expireDeliveries(ctx, records, config.now());
           }
         },
       },

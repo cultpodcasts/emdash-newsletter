@@ -23,4 +23,5 @@ export type { Consent, ConsentRequest, SignupSource, Subscriber } from "./subscr
 export type { Sender } from "./sender.js";
 export type { Sealed } from "./vault.js";
 export type { ExternalSubscriberStore } from "./external-store.js";
+export type { ExternalRecords, RecordCollection } from "./delivery-records.js";
 export type { SubscriberDocument, SubscriberStore } from "./subscribers.js";

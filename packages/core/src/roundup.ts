@@ -87,9 +87,10 @@ const button = (label: string, action: string, value?: unknown, extra: Block = {
 });
 
 /** The latest sends, with what can be done about each. */
-async function sendBlocks(ctx: RouteContext): Promise<Block[]> {
-  const sends = await recentSends(ctx, SENDS_SHOWN);
-  return sends.flatMap(({ id, send, sent, failed, unknown }) => {
+async function sendBlocks(ctx: RouteContext, config: SignupConfig): Promise<Block[]> {
+  const sends = await recentSends(ctx, config.records(ctx), SENDS_SHOWN, config.now());
+  return sends.flatMap(({ id, send, counts }) => {
+    const shown = (count: keyof NonNullable<typeof counts>) => (counts ? String(counts[count]) : "Cannot be counted just now");
     const actions = [
       ...(send.status === "sending" ? [button("Send next batch now", "send_batch", { id })] : []),
       ...(send.status === "paused" ? [button("Resume", "resume", { id })] : []),
@@ -116,10 +117,10 @@ async function sendBlocks(ctx: RouteContext): Promise<Block[]> {
           { label: "Newsletter", value: send.approved.newsletterName },
           { label: "Status", value: STATUS[send.status] },
           { label: "Approved", value: `${send.approvedAt.slice(0, 16).replace("T", " ")} UTC` },
-          { label: "Sent", value: String(sent) },
-          { label: "Failed, not retried", value: String(failed) },
+          { label: "Sent", value: shown("sent") },
+          { label: "Failed, not retried", value: shown("failed") },
           // While a batch is running these may simply not be finished.
-          { label: "Outcome not known", value: String(unknown) },
+          { label: "Outcome not known", value: shown("unknown") },
         ],
       },
       ...(send.problem ? [banner("Send", send.problem)] : []),
@@ -146,7 +147,7 @@ async function chooser(ctx: RouteContext, config: SignupConfig): Promise<Respons
   const { options } = config;
   const posts = await listPosts(ctx, config);
   const header: Block = { type: "header", text: "Round-up" };
-  const sends = await sendBlocks(ctx);
+  const sends = await sendBlocks(ctx, config);
   if (!posts.length) {
     return {
       blocks: [header, ...sends, { type: "empty", title: `Nothing published in "${options.roundupCollection}" yet` }],

@@ -37,7 +37,7 @@ A rule marked **not met** is a test that is expected to fail, with its ticket.
 | GDPR art. 5(1)(e) | Unconfirmed signups and used links are not kept | R1, R2 | Met where the scheduled task runs |
 | Decisions #303, #301 | Unsubscribing deletes delivery records; unfinished sends keep a short note | R3, R6 | Met |
 | Decision #301 | Delivery records deleted 30 days after a send finishes | R7 | Met where the scheduled task runs ([#316](https://github.com/cultpodcasts/freedomtimes/issues/316)). The records of a cancelled or paused send are kept with no set time limit |
-| Decision #301 (with #243) | Subscriber data, delivery records included, held apart from article data | R8 | **Not met**, [#317](https://github.com/cultpodcasts/freedomtimes/issues/317) |
+| Decision #301 (with #243) | Subscriber data, delivery records included, held apart from article data | R8, R9 | Met where the site is given a separate subscriber database ([#317](https://github.com/cultpodcasts/freedomtimes/issues/317)). Without one it is all in the site's database. Tried only against local SQLite |
 | GDPR art. 25, 32 | Addresses encrypted at rest; none in logs | S1, S2 | Met. The key's safekeeping is not testable here |
 | GDPR art. 32; #43, #299 | Only signed-in admins see addresses; API tokens and MCP tools get counts | S3, S4, S5 | Met, within the [limits of an admin token](../README.md#what-an-api-token-can-see) |
 | Decision #295 | A report is taken from an anonymous caller only with the service's proof | S6 | Met in the plugin. The locked-staging exception is the site's guard, not tested here |

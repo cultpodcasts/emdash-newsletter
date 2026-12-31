@@ -28,7 +28,6 @@ import {
 const READER = "reader@example.org";
 const OTHER = "other@example.org";
 /** The tickets of the rules not yet met. */
-const SEPARATE = 317;
 const NOTICE = 318;
 
 function knownFailure(ticket, name, arrange) {
@@ -443,16 +442,62 @@ test("R7 (#301) delivery records are deleted 30 days after a send finishes, and 
   assert.equal(s.emails(READER).filter((m) => m.subject === "This week").length, 1);
 });
 
-knownFailure(SEPARATE, "R8 (#301, #243) with a separate subscriber database, the site's database holds nothing about a subscriber", async () => {
+test("R8 (#301, #243, #317) with a separate subscriber database, the site's database holds nothing about a subscriber", async () => {
+  const directory = await temporaryDirectory("newsletter-list-");
+  const client = createClient({ url: `file:${join(directory, "list.db").replaceAll("\\", "/")}` });
+  closeAfter(() => client.close());
+  const s = await startSite({ store: libsqlSubscriberStore(client), options: { sendBatchSize: 1 } });
+  const ids = [await addressId(READER), await addressId(OTHER)];
+  const rows = async (table) => (await client.execute(`SELECT id FROM ${table}`)).rows.map(({ id }) => id);
+  const nothingHere = async (when) => {
+    for (const name of ["subscribers", "deliveries", "cleanups"]) assert.deepEqual(await s.documents(name), [], `${when}: ${name}`);
+    const dump = await s.dump();
+    for (const id of ids) assert.ok(!dump.includes(id), `${when}: the site's database names a subscriber`);
+    // A position in the list is an encoded subscriber reference, so it may not be here either.
+    for (const { data } of await s.documents("sends")) assert.match(data.cursor ?? "ref:", /^ref:/, when);
+  };
+  await s.subscribe(READER);
+  await s.subscribe(OTHER);
+  const { id } = await s.approveRoundup();
+  await s.sendBatch();
+  assert.equal(await s.sendStatus(id), "sending");
+  assert.equal((await rows("newsletter_deliveries")).length, 1, "the record is in the other database");
+  assert.equal((await rows("newsletter_send_positions")).length, 1);
+  await nothingHere("part way through a send");
+
+  const [first] = s.emails().filter((m) => m.subject === "This week");
+  await s.oneClick(first);
+  await nothingHere("after an unsubscribe");
+  for (let i = 0; i < 5 && (await s.sendStatus(id)) === "sending"; i++) await s.sendBatch();
+  assert.equal(await s.sendStatus(id), "sent");
+  assert.deepEqual(await rows("newsletter_send_positions"), [], "no position outlives the send");
+  assert.equal(s.emails().filter((m) => m.subject === "This week").length, 2);
+  await nothingHere("after the send");
+
+  const other = first.to === READER ? OTHER : READER;
+  assert.equal((await s.exportData(other)).roundups.length, 1);
+  await s.admin("/subscribers", "erase", { address: other });
+  assert.deepEqual(await rows("newsletter_deliveries"), [], "erasure reaches them there");
+  await nothingHere("after erasure");
+});
+
+test("R9 (#316, #317) records in a separate subscriber database are deleted 30 days after a send finishes", async () => {
   const directory = await temporaryDirectory("newsletter-list-");
   const client = createClient({ url: `file:${join(directory, "list.db").replaceAll("\\", "/")}` });
   closeAfter(() => client.close());
   const s = await startSite({ store: libsqlSubscriberStore(client) });
+  const count = async () => (await client.execute("SELECT COUNT(*) AS total FROM newsletter_deliveries")).rows[0].total;
   await s.subscribe(READER);
-  assert.equal((await s.sendRoundup()).length, 1);
-  assert.deepEqual(await s.documents("subscribers"), [], "the list itself is in the other database");
-  const id = await addressId(READER);
-  return async () => assert.ok(!(await s.dump()).includes(id), "the site's database names the subscriber");
+  const { id } = await s.approveRoundup();
+  await s.sendBatch();
+  assert.equal(await s.sendStatus(id), "sent");
+  s.clock.now += 30 * DAY - 1;
+  await s.sendBatch();
+  assert.equal(Number(await count()), 1);
+  s.clock.now += 1;
+  await s.sendBatch();
+  assert.equal(Number(await count()), 0);
+  assert.equal((await s.documents("sends"))[0].data.counts.sent, 1);
 });
 
 // Rights ----------------------------------------------------------------------------------------

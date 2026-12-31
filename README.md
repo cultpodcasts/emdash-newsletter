@@ -22,7 +22,7 @@ It can [preview a round-up, send a test and, once approved, send it to subscribe
 | Amazon SES, Postmark and Resend transports (tested only against a fake `fetch`) | |
 | [MCP tools](#mcp-tools) to prepare, preview and test-send the round-up | |
 | [Privacy policy text](#privacy-policy-text) written from the settings | |
-| [Subscribers in a Turso/libSQL database](#external-subscriber-database) (tried only against local SQLite) | |
+| [Subscribers and their delivery records in a Turso/libSQL database](#external-subscriber-database) (tried only against local SQLite) | |
 
 Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not been tried](#what-has-not-been-tried).
 
@@ -256,7 +256,7 @@ To build your own confirmation page: the link is `pagePath?token=...`; post `tok
 
 ## External subscriber database
 
-The list can be kept in a [Turso](https://turso.tech)/libSQL database instead of your site's own, with [`@cultpodcasts/emdash-newsletter-sql`](packages/sql/README.md). **Tried only against local SQLite, never a Turso account or on Cloudflare.** Postgres is not built.
+The list, and everything else kept about a subscriber, can be kept in a [Turso](https://turso.tech)/libSQL database instead of your site's own, with [`@cultpodcasts/emdash-newsletter-sql`](packages/sql/README.md). **Tried only against local SQLite, never a Turso account or on Cloudflare.** Postgres is not built.
 
 Install the package and a libSQL client, and pass the store in the file where you [pass the transport](#2-pass-it-to-the-plugin). On Cloudflare, with the URL and token as Worker secrets:
 
@@ -274,17 +274,19 @@ export const createPlugin = (options: NewsletterOptions) => {
 ```
 
 - **Credentials** stay in your secrets and your own code. The plugin has no option or setting for them, and logs only the kind of a database error.
-- **The table** `newsletter_subscribers` is created on first use. Use a database of its own, or one where that name is free, and give the client the primary URL, not an embedded replica.
-- **What is in it** is what the [`subscribers` collection](#privacy-behaviour) would hold: addresses encrypted, under a keyed hash. The encryption key stays with the site, not in that database.
-- **What stays in your site's database:** settings, sends, delivery records (under the keyed hash), queued cleanups, the signup counter and the privacy texts.
-- **If it cannot be reached** (or does not answer within `timeoutMs`, 10 seconds), signup, confirmation and unsubscribing fail and say so, and a send stalls, saying why, and pauses after 10 runs. Nothing goes to the site's database instead.
-- **There is no moving yet, so set it before the first signup.** While the site's own storage holds any subscriber record, including an unsubscribed or bounced one:
+- **The tables** `newsletter_subscribers`, `newsletter_deliveries`, `newsletter_cleanups` and `newsletter_send_positions` are created on first use. Use a database of its own, or one where those names are free, and give the client the primary URL, not an embedded replica.
+- **What is in it** is what the [`subscribers`, `deliveries` and `cleanups` collections](#privacy-behaviour) would hold: addresses encrypted, under a keyed hash, and delivery records under that hash. Also how far through the list each send has got, which names a subscriber. The encryption key stays with the site, not in that database.
+- **What stays in your site's database** holds nothing about a subscriber: settings, sends (the approved email, the admin who approved it and counts), the signup counter and the privacy texts.
+- **Records an earlier build left in your site's database** (delivery records, queued unsubscribes and a send's place in the list) are moved across by the send task, up to 500 records a run, and a little at a time by unsubscribes and the admin pages. **Until all are moved no newsletter is sent**, so that a claim not moved yet cannot be missed, and meanwhile **Erase their data** asks to be run again and **Show their data** says it is not ready. This needs the send task (see [batches and limits](#batches-and-limits)). Stop instances of the earlier build first. Database backups made before the move still hold them.
+- **If it cannot be reached** (or does not answer within `timeoutMs`, 10 seconds), signup, confirmation and unsubscribing fail and say so, and a send stalls, saying why, and pauses after 10 runs. Nothing goes to the site's database instead. The Round-up page cannot count what was sent meanwhile. If it fails between an unsubscribe and the queuing of that person's delivery records, those records are left until they [expire](#after-30-days) or are [erased](#one-persons-data).
+- **There is no moving the list yet, so set it before the first signup.** While the site's own storage holds any subscriber record, including an unsubscribed or bounced one:
   - no one is signed up or confirmed, and no newsletter is sent (a send stalls, then pauses);
   - if the external database is empty, the list stays in the site's storage: unsubscribe links, bounce and complaint reports and the admin pages work on it, and the privacy text says it is there;
   - if both hold records (you added `subscriberStore`, removed it, and added it again), unsubscribe links (one-click included), the bounce and complaint route and the Subscribers and Suppressions pages answer "unavailable", because acting on one could leave the other standing. Remove `subscriberStore` to use the site's list again;
   - the external database has to be reachable to know which of these it is; if it is not, they are refused too;
   - the scheduled purge still deletes what was never confirmed, in both.
-- **Taking `subscriberStore` away** leaves the external list behind, **including who unsubscribed or bounced**, and nothing warns of that.
+- **Taking `subscriberStore` away** leaves the external list behind, **including who unsubscribed or bounced**, and the delivery records, and nothing warns of that.
+- **Before restoring the external database from a backup, cancel every unfinished send and do not approve it again.** The restored delivery records do not show who was sent it since the backup.
 - **A write that lands after the timeout** (or whose answer is lost) leaves a signup recorded although no email was sent. The visitor sees an error. The record is not marked as sent, so trying again a minute or more later sends the same link. Within that minute it cannot be told from a simultaneous request whose email is on its way, so it is answered "check your email". The attempt counts towards the daily limit.
 - **Backups, export and uninstall** of the external database are yours: EmDash's do not cover it.
 - **Privacy text:** it says the list is in a database connected to for that purpose. The `privacy` option's `dataLocation` and `backupRetention` are about your site's database; say what you have checked about this one with `libsqlSubscriberStore(client, { dataLocation, backupRetention })`. It does not name the company hosting it, which your own policy should.
@@ -318,7 +320,7 @@ Not handled: if instances run with different first keys while you [change the ke
 
 ### Batches and limits
 
-A plugin task runs every minute and sends one batch: at most `sendBatchSize` emails (5 by default, so about 300 an hour), one at a time, starting none after 20 seconds. Each recipient takes about 5 database queries or requests, so size the batch to your host: Cloudflare limits both [per Worker invocation](https://developers.cloudflare.com/workers/platform/limits/), and the free plan allows about 50. Going over the limit part way through can leave a subscriber recorded as "outcome not known" and never sent; the send then [pauses](#approval-and-sending). On Cloudflare the task needs the same [`scheduled()` handler and Cron Trigger](#scheduled-purge) as the purge, at `* * * * *`; without them, use **Send next batch now**.
+A plugin task runs every minute and sends one batch: at most `sendBatchSize` emails (5 by default, so about 300 an hour), one at a time, starting none after 20 seconds. Each recipient takes about 5 database queries or requests (with an [external subscriber database](#external-subscriber-database), most are requests to it), so size the batch to your host: Cloudflare limits both [per Worker invocation](https://developers.cloudflare.com/workers/platform/limits/), and the free plan allows about 50. Going over the limit part way through can leave a subscriber recorded as "outcome not known" and never sent; the send then [pauses](#approval-and-sending). On Cloudflare the task needs the same [`scheduled()` handler and Cron Trigger](#scheduled-purge) as the purge, at `* * * * *`; without them, use **Send next batch now**.
 
 ### Before sending to real subscribers
 
@@ -545,7 +547,7 @@ The `subscribers` collection holds one document per address:
 
 After [unsubscribing from everything](#unsubscribing) the document holds only `status: "unsubscribed"` and which key was used, plus `reason` after a [bounce or complaint](#bounces-and-complaints), and `optedOut` if they had also unsubscribed. While [signing up again](#signing-up-again) it also holds what a waiting signup does, including the encrypted address.
 
-For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. [Unsubscribing](#delivery-records) and [erasing one person's data](#one-persons-data) delete them, as far as is safe, and all of a finished send's are deleted [after 30 days](#after-30-days), leaving its counts in `sends`. While some are still to be dealt with, the `cleanups` collection holds the keyed hash, the newsletter, when they unsubscribed and how far through the sends it has got.
+For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. [Unsubscribing](#delivery-records) and [erasing one person's data](#one-persons-data) delete them, as far as is safe, and all of a finished send's are deleted [after 30 days](#after-30-days), leaving its counts in `sends`. With an [external subscriber database](#external-subscriber-database), `deliveries` and `cleanups` are tables there instead. While some are still to be dealt with, the `cleanups` collection holds the keyed hash, the newsletter, when they unsubscribed and how far through the sends it has got.
 
 The `counters` collection holds one hourly total, and `policies` each version of the [privacy text](#privacy-policy-text). The plugin stores no names, IP addresses or open or click tracking.
 
