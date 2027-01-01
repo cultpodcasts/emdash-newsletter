@@ -27,6 +27,7 @@
 import type { PluginContext, StorageCollection } from "emdash";
 import { sha256 } from "./crypto.js";
 import type { DeliveryRecords } from "./delivery-records.js";
+import { applyToBatch } from "./restore-record.js";
 import { roundupMessage } from "./roundup-message.js";
 import { errorName, loadMailer, type SignupConfig } from "./signup.js";
 import type { Subscriber, SubscriberDocument } from "./subscribers.js";
@@ -719,6 +720,14 @@ export async function runSend(
   }
   // The page only says whom to look at; a subscriber is not due unless they were then too.
   const ids = page.items.filter(({ data }) => isDue(data, send)).map((item) => item.id);
+  try {
+    await applyToBatch(ctx, config, ids);
+  } catch (error) {
+    const name = errorName(error);
+    ctx.log.error("newsletter restore record could not be applied", { error: name });
+    await finish(stalled(`the record of unsubscribes could not be applied (${name})`));
+    return { sent: 0, failed: 0 };
+  }
   const outcome = await sendPage(ctx, config, id, send, mailer, ids, records);
   const progress = outcome.sent + outcome.failed > 0;
   const unread = !!send.unread || outcome.unread;

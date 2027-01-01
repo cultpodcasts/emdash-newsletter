@@ -4,6 +4,7 @@ import type { ResolvedOptions } from "./options.js";
 import type { DeliveryRecords } from "./delivery-records.js";
 import { forgetDeliveries } from "./person.js";
 import { currentPolicy } from "./privacy-policy.js";
+import { recordUnsubscribe, type RestoreRecord } from "./restore-record.js";
 import type { EmailTransport, OutgoingEmail } from "./transport.js";
 import { hit, type Counters } from "./rate-limit.js";
 import { loadSender } from "./sender.js";
@@ -25,6 +26,8 @@ export interface SignupConfig {
   store: (ctx: PluginContext) => SubscriberStore;
   /** Delivery records and queued cleanups: wherever the list is. */
   records: (ctx: PluginContext) => DeliveryRecords;
+  /** Where unsubscribes and erasures are also recorded, for restores (restore-record.ts). */
+  restoreRecord?: RestoreRecord;
   /** What the privacy text says of who holds the list. */
   subscriberFacts: (ctx: PluginContext) => Promise<SubscriberFacts>;
   /** Who holds the list. `request` replaces the clock and gives the keys that signup needs. */
@@ -310,10 +313,14 @@ export async function unsubscribe(
   const target = await unsubscribeTarget(ctx, token);
   if (!target) return { result: "invalid-unsubscribe", chosen: null };
   const newsletter = all ? null : target.newsletter;
-  const result = await config.subscribers(ctx).unsubscribe(target.subscriber, newsletter);
+  const list = config.subscribers(ctx);
+  const result = await list.unsubscribe(target.subscriber, newsletter);
   // With no newsletter left they have unsubscribed from everything, whichever link it was.
   const left = result === "unsubscribed-all" ? null : newsletter;
   await forgetDeliveries(ctx, config.records(ctx), [target.subscriber], left, config.now());
+  // Last, so that a failure here leaves them unsubscribed. The answer is then a failure, and asking
+  // again records it.
+  await recordUnsubscribe(ctx, config, list, target.subscriber, newsletter);
   return { result, chosen: newsletter };
 }
 

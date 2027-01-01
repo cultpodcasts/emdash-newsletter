@@ -4,7 +4,7 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { libsqlSubscriberStore, postgresSubscriberStore } from "@cultpodcasts/emdash-newsletter-sql";
+import { libsqlRestoreRecord, libsqlSubscriberStore, postgresRestoreRecord, postgresSubscriberStore } from "@cultpodcasts/emdash-newsletter-sql";
 
 export const backend = () => (process.env.NEWSLETTER_TEST_BACKEND === "postgres" ? postgres() : libsql());
 
@@ -16,6 +16,7 @@ async function libsql() {
   return {
     NAME: "libSQL",
     subscriberStore: libsqlSubscriberStore,
+    restoreRecord: libsqlRestoreRecord,
     connect(url = ":memory:") {
       const client = createClient({ url });
       clients.push(client);
@@ -64,6 +65,7 @@ async function postgres() {
   return {
     NAME: "Postgres",
     subscriberStore: postgresSubscriberStore,
+    restoreRecord: postgresRestoreRecord,
     connect: (url) => connect(url === ":memory:" ? undefined : url),
     fileUrl: name,
     stored: async (schema) => {

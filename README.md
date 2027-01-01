@@ -23,6 +23,7 @@ It can [preview a round-up, send a test and, once approved, send it to subscribe
 | [MCP tools](#mcp-tools) to prepare, preview and test-send the round-up | |
 | [Privacy policy text](#privacy-policy-text) written from the settings | |
 | [Subscribers and their delivery records in a Turso/libSQL or Postgres database](#external-subscriber-database) (tried only against local SQLite and a Postgres server in CI) | |
+| [Record of unsubscribes and erasures for restores](#record-for-restores) (same) | |
 
 Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not been tried](#what-has-not-been-tried).
 
@@ -334,13 +335,51 @@ The examples and notes below apply to Turso and Postgres alike.
   - the external database has to be reachable to know which of these it is; if it is not, they are refused too;
   - the scheduled purge still deletes what was never confirmed, in both.
 - **Taking `subscriberStore` away** leaves the external list behind, **including who unsubscribed or bounced**, and the delivery records, and nothing warns of that.
-- **Before restoring the external database from a backup, [stop the send task](#stopping-the-send-task), cancel every unfinished send and do not approve it again.** If your site's database is to be restored as well, leave the task stopped until both are restored and every unfinished send is cancelled: running in between, it can delete records just brought back for a send that the second restore shows as unfinished. The restored delivery records do not show who was sent it since the backup. Records it brings back of sends whose records had been [deleted by age](#after-30-days) are deleted again by the send task.
+- **Before restoring the external database from a backup, [stop the send task](#stopping-the-send-task), cancel every unfinished send and do not approve it again.** Then [apply the record for restores](#after-restoring-the-subscriber-database), without which unsubscribes and erasures since the backup are lost. If your site's database is to be restored as well, leave the task stopped until both are restored and every unfinished send is cancelled: running in between, it can delete records just brought back for a send that the second restore shows as unfinished. The restored delivery records do not show who was sent it since the backup. Records it brings back of sends whose records had been [deleted by age](#after-30-days) are deleted again by the send task.
 - **Do not go back to an earlier build of this plugin while a send is unfinished**: it looks for delivery records only in the site's storage, so it can send people the same round-up again. Cancel every unfinished send first and do not approve it again.
 - **Restoring your site's database to when a send was unfinished can send it twice** if its delivery records have [expired](#after-30-days) since: they are no longer restored with the send. [Stop the send task](#stopping-the-send-task) before restoring either database, leave it stopped until every restore is done, then cancel every send shown as unfinished that had in fact finished, and do not approve it again. The same goes for a send that had been cancelled more than 30 days before: if it is restored as unfinished or without its cancelling time, do not approve it again.
 - **While the external database is not in use** (`subscriberStore` taken away, or subscribers in both), the delivery records in it are not expired or counted; a finished send keeps its due date for when it is back.
 - **A write that lands after the timeout** (or whose answer is lost) leaves a signup recorded although no email was sent. The visitor sees an error. The record is not marked as sent, so trying again a minute or more later sends the same link. Within that minute it cannot be told from a simultaneous request whose email is on its way, so it is answered "check your email". The attempt counts towards the daily limit.
 - **Backups, export and uninstall** of the external database are yours: EmDash's do not cover it.
 - **Privacy text:** it says the list is in a database connected to for that purpose. The `privacy` option's `dataLocation` and `backupRetention` are about your site's database; say what you have checked about this one with `libsqlSubscriberStore(client, { dataLocation, backupRetention })`, or the same options to `postgresSubscriberStore`. It does not name the company hosting it, which your own policy should.
+
+## Record for restores
+
+A restored subscriber database has forgotten every unsubscribe, erasure, bounce and complaint made since its restore point. Give the plugin a second database and it notes each of them there too, so that they can be applied again. **It must not be the database that holds the list**, or the restore takes the record back with it. Use the same kind of database as the list: Turso/libSQL, Postgres or Cloudflare D1. **Tried only against local SQLite and a Postgres server in CI: never a Turso account, a hosted Postgres or a D1 database.**
+
+You create the database and set its secrets. Then pass it beside the transport (and `subscriberStore`, if you have one), with [`@cultpodcasts/emdash-newsletter-sql`](packages/sql/README.md):
+
+```ts
+import { libsqlRestoreRecord, libsqlSubscriberStore } from "@cultpodcasts/emdash-newsletter-sql";
+
+const list = createClient({ url: env.NEWSLETTER_DATABASE_URL, authToken: env.NEWSLETTER_DATABASE_TOKEN });
+const record = createClient({ url: env.NEWSLETTER_RECORD_URL, authToken: env.NEWSLETTER_RECORD_TOKEN });
+return createNewsletterPlugin(options, {
+  transports: [sesTransport()],
+  subscriberStore: libsqlSubscriberStore(list),
+  restoreRecord: libsqlRestoreRecord(record),
+});
+```
+
+- **Others:** `postgresRestoreRecord(client)` takes the same client as `postgresSubscriberStore`, and `d1RestoreRecord(env.NEWSLETTER_RECORD)` a D1 binding. With the list in the site's own database (no `subscriberStore`), the record still goes in one of its own.
+- **Table:** `newsletter_restore_record`, created on first use. A database holding `newsletter_subscribers` or EmDash's `_plugin_storage` is refused; a database that shares an account or server with the list is not, and does not protect against losing either.
+- **An entry** is the keyed hash of the address, a label for the key that made it, the kind (unsubscribe, erase, bounce or complaint), the newsletter if only one, and the date. Never the address. A repeat moves the date on. Lifting a bounce or complaint deletes that address's bounce and complaint entries.
+- **Kept 30 days**, the longest a backup of the list should be kept. The scheduled task deletes older entries, so keep no backup of the list longer than that. The [privacy text](#privacy-policy-text) says what is noted, and **Show their data** includes it.
+- **If it cannot be written to,** the person is still taken off the list, but the answer is a failure: the unsubscribe page and one-click answer say so, a bounce report is answered 503 so the service sends it again, and the admin is told. Doing it again records it. Nothing retries on its own, so one that is not repeated is not in the record; the log says `newsletter restore record failed`.
+- **If it cannot be read,** no newsletter is sent: the send stalls, says why, and pauses after 10 runs.
+
+**Without it** everything else works the same, and nothing is recorded. After a restore you cannot tell who unsubscribed, was erased, bounced or complained since the restore point, so **do not send to a restored list**. Entries start when you give it: nothing earlier is copied in.
+
+### After restoring the subscriber database
+
+1. [Stop the send task](#stopping-the-send-task), and cancel every unfinished send. Do not approve it again.
+2. Restore into a new database and point `subscriberStore` at it. Keep `restoreRecord` where it is, and never restore it at the same time.
+3. In the admin, open **Plugins**, then **Suppressions**, press **Re-apply after a restore**, and press **Continue re-applying** until it says that was the last. Each press checks 10 entries, or `sendBatchSize` if that is more. It is safe to repeat.
+4. Start the send task again. Approve only posts first published after the restore.
+
+Re-applying takes off the list what an entry names, up to its date: someone who asked to subscribe again after it stays. It also deletes the delivery records an unsubscribe or erasure deletes, keeping what stops a second copy. As a second guard, before each batch is sent the record is looked up for those in it, and applied, so someone it names is not emailed even if step 3 was missed.
+
+Signups and confirmations made after the restore point are lost. A contact service that holds the list is outside your database, and is not covered by any of this.
 
 ## Round-up preview, test and send
 
