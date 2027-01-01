@@ -391,7 +391,10 @@ test("R6 (#303, #301) for a round-up still going, only which one and how it ende
   await s.sendBatch();
   const [first] = s.emails().filter((m) => m.subject === "This week");
   await s.oneClick(first);
-  assert.deepEqual(await deliveriesFor(s, first.to), [{ campaign: id, state: "sent", cut: true }]);
+  const [kept, ...more] = await deliveriesFor(s, first.to);
+  const { subscriber, ...rest } = kept;
+  assert.deepEqual([rest, more], [{ campaign: id, state: "sent", cut: true }, []]);
+  assert.match(subscriber, /^[0-9a-f]{64}$/);
   s.clock.now += DAY;
   await s.subscribe(first.to);
   for (let i = 0; i < 5 && (await s.sendStatus(id)) === "sending"; i++) await s.sendBatch();

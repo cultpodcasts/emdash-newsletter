@@ -70,10 +70,9 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
   /**
    * `deliveries`: while true, delivery records cannot be read. `beforeCut`: run as one is about to be
    * cut down. `sendReads` counts the pages of sends read. `beforeSendWrite`: run as a send is about to
-   * be written, with what is to be written. `lookedUp`: when a list, gets the id of every delivery record
-   * looked for by id.
+   * be written, with what is to be written.
    */
-  const fault = { deliveries: false, beforeCut: null, sendReads: 0, expiry: null, beforeSendWrite: null, lookedUp: null };
+  const fault = { deliveries: false, beforeCut: null, sendReads: 0, expiry: null, beforeSendWrite: null };
   const wrap = (collection, override) =>
     new Proxy(collection, {
       get: (target, key) => override(target, key) ?? (typeof target[key] === "function" ? target[key].bind(target) : target[key]),
@@ -83,8 +82,13 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
     storage: {
       ...ctx.storage,
       deliveries: wrap(ctx.storage.deliveries, (target, key) => {
-        if (fault.deliveries && key === "getMany") return async () => { throw new Error("storage is down"); };
-        if (fault.lookedUp && key === "getMany") return async (ids) => (fault.lookedUp.push(...ids), target.getMany(ids));
+        // One person's records cannot be looked for.
+        if (fault.deliveries && key === "query") {
+          return async (options) => {
+            if (options.where?.subscriber) throw new Error("storage is down");
+            return target.query(options);
+          };
+        }
         if (fault.expiry && key === "count") {
           return async (where) => {
             if (where.campaign === fault.expiry) throw new Error("storage is down");
@@ -414,7 +418,7 @@ test("an email whose outcome is not known is not sent again", async () => {
   await s.approve();
   const campaign = (await s.send()).id;
   // Left by a run that stopped between claiming and finishing.
-  await s.deliveries.put(`${campaign}/${id}`, { campaign, state: "sending", at: new Date().toISOString() });
+  await s.deliveries.put(`${campaign}/${id}`, { campaign, subscriber: id, state: "sending", at: new Date().toISOString() });
   await s.drain();
   assert.deepEqual(s.recipients(), ["two@example.org"]);
   const page = await s.admin({ type: "page_load", page: "/roundup" });
@@ -575,7 +579,7 @@ async function dieHolding(s, subscriber) {
   const { id, data } = await s.send();
   const at = new Date(s.clock.now).toISOString();
   await s.sends.put(id, { ...data, leaseUntil: s.clock.now + 2 * 60_000 });
-  await s.deliveries.put(`${id}/${subscriber}`, { campaign: id, state: "sending", at });
+  await s.deliveries.put(`${id}/${subscriber}`, { campaign: id, subscriber, state: "sending", at });
 }
 
 test("a run that stops part way pauses the send, and resuming sends the rest but not that one", async () => {
@@ -777,7 +781,7 @@ test("erasing never lets a round-up be sent to them twice", async () => {
   await s.sends.put(campaign, { ...data, status: "cancelled", cursor: null });
   assert.equal((await s.person("erase", ONE)).toast.message, "Erased.");
   const [kept] = await deliveryFor(s, id);
-  assert.deepEqual(kept.data, { campaign, state: "sent", cut: true });
+  assert.deepEqual(kept.data, { campaign, subscriber: id, state: "sent", cut: true });
   s.clock.now += 60_000;
   await subscribeAgain(s, ONE);
   s.clock.now += 60_000;
@@ -829,7 +833,7 @@ test("a claim a dead run left is not cut down before the send has noticed it", a
   assert.equal((await s.send()).data.status, "paused");
   assert.equal((await s.person("erase", ONE)).toast.message, "Erased.");
   const [kept] = await deliveryFor(s, id);
-  assert.deepEqual(Object.keys(kept.data).sort(), ["campaign", "cut", "state"]);
+  assert.deepEqual(Object.keys(kept.data).sort(), ["campaign", "cut", "state", "subscriber"]);
 });
 
 test("erasing an address never held records nothing about it", async () => {
@@ -854,7 +858,7 @@ async function finishedSends(s, subscriber, count) {
   for (let i = 0; i < count; i++) {
     const campaign = `weekly.old-${i}`;
     await s.sends.put(campaign, { ...data, status: "sent" });
-    await s.deliveries.put(`${campaign}/${subscriber}`, { campaign, state: "sent", at: new Date(s.clock.now).toISOString() });
+    await s.deliveries.put(`${campaign}/${subscriber}`, { campaign, subscriber, state: "sent", at: new Date(s.clock.now).toISOString() });
   }
 }
 
@@ -913,7 +917,7 @@ test("an unfinished send keeps the record without its time, nobody gets it twice
   await s.sends.put(campaign, { ...data, status: "cancelled", cursor: null });
   await s.unsubscribe(id);
   const [kept] = await deliveryFor(s, id);
-  assert.deepEqual(kept.data, { campaign, state: "sent", cut: true });
+  assert.deepEqual(kept.data, { campaign, subscriber: id, state: "sent", cut: true });
   assert.deepEqual(await s.queued(), []);
   s.clock.now += 60_000;
   await subscribeAgain(s, ONE);
@@ -1001,7 +1005,7 @@ test("a cleanup taken up after they subscribed again leaves what was sent since"
   s.clock.now += 60_000;
   const campaign = "weekly.since";
   await s.sends.put(campaign, (await s.send()).data);
-  await s.deliveries.put(`${campaign}/${id}`, { campaign, state: "sent", at: new Date(s.clock.now).toISOString() });
+  await s.deliveries.put(`${campaign}/${id}`, { campaign, subscriber: id, state: "sent", at: new Date(s.clock.now).toISOString() });
   await s.run();
   assert.deepEqual((await deliveryFor(s, id)).map((d) => d.data.campaign), [campaign]);
 });
@@ -1035,7 +1039,7 @@ async function longHistory(s, subscriber, numbered) {
   }
   for (const i of numbered) {
     const campaign = `weekly.old-${i}`;
-    await s.deliveries.put(`${campaign}/${subscriber}`, { campaign, state: "sent", at: new Date(s.clock.now).toISOString() });
+    await s.deliveries.put(`${campaign}/${subscriber}`, { campaign, subscriber, state: "sent", at: new Date(s.clock.now).toISOString() });
   }
   s.clock.now += 1000;
 }
@@ -1051,7 +1055,7 @@ test("unsubscribing deletes records beyond the first 100 sends at once, where no
   assert.deepEqual(await s.queued(), []);
 });
 
-test("a queued cleanup takes a long history a page of sends at a time", async () => {
+test("a queued cleanup finds that person's records without reading the sends", async () => {
   const s = await site();
   const id = await s.subscribe(ONE);
   await s.approve();
@@ -1060,16 +1064,11 @@ test("a queued cleanup takes a long history a page of sends at a time", async ()
   s.fault.deliveries = true;
   await s.unsubscribe(id);
   s.fault.deliveries = false;
-  const left = async () => (await deliveryFor(s, id)).map((d) => d.data.campaign).filter((c) => c.startsWith("weekly.old-"));
-  for (const expected of [["weekly.old-135", "weekly.old-60"], ["weekly.old-135"], []]) {
-    s.fault.sendReads = 0;
-    await s.run();
-    // One to look for a send to work, and one page for the cleanup.
-    assert.equal(s.fault.sendReads, 2);
-    assert.deepEqual((await left()).sort(), expected);
-    assert.equal((await s.queued()).length, 1, "more sends to look at");
-  }
+  s.fault.sendReads = 0;
   await s.run();
+  // The one page is the look for a send to work.
+  assert.equal(s.fault.sendReads, 1);
+  assert.deepEqual(await deliveryFor(s, id), []);
   assert.deepEqual(await s.queued(), []);
 });
 
@@ -1111,7 +1110,7 @@ test("the download shows a queued cleanup, and erasing removes it", async () => 
 const DAY = 24 * 60 * 60_000;
 const records = async (s, campaign) => s.deliveries.count({ campaign });
 
-test("an unsubscribe looks up no record of a send whose records are all deleted; erasing still does", async () => {
+test("an unsubscribe, a download and an erase find the records by the subscriber they hold, not through the sends", async () => {
   const s = await site();
   const id = await s.subscribe(ONE);
   await s.approve();
@@ -1119,59 +1118,38 @@ test("an unsubscribe looks up no record of a send whose records are all deleted;
   const { id: expired } = await s.send();
   s.clock.now += 30 * DAY;
   await s.run();
-  assert.equal(await records(s, expired), 0);
-  const { data } = await s.send();
-  // Finished by an earlier build: no counts and no date, and its records are kept.
-  const { counts, ...earlier } = data;
-  await s.sends.put("weekly.earlier", earlier);
-  // Due, or being deleted: the counts are saved but the date is still there.
-  await s.sends.put("weekly.due", { ...data, recordsDue: s.clock.now + DAY });
-  // The same for a cancelled one, which has its own date.
-  await s.sends.put("weekly.closing", { ...data, status: "closed", cancelledDue: s.clock.now + DAY });
-  for (const campaign of ["weekly.earlier", "weekly.due", "weekly.closing"]) {
-    await s.deliveries.put(`${campaign}/${id}`, { campaign, state: "sent", at: new Date(s.clock.now).toISOString() });
-  }
-  const lookedUp = () => [...new Set(s.fault.lookedUp.map((key) => key.split("/")[0]))].sort();
-  s.fault.lookedUp = [];
+  const other = "f".repeat(64);
+  await s.deliveries.put(`${expired}/${other}`, { campaign: expired, subscriber: other, state: "sent" });
+  // As a restored backup would: a record of the send whose records were deleted.
+  const restore = () =>
+    s.deliveries.put(`${expired}/${id}`, { campaign: expired, subscriber: id, state: "sent", at: new Date(s.clock.now).toISOString() });
+  await restore();
+  s.fault.sendReads = 0;
+  assert.equal((await s.download(ONE)).roundups.length, 1);
   await s.unsubscribe(id);
-  assert.deepEqual(lookedUp(), ["weekly.closing", "weekly.due", "weekly.earlier"]);
   assert.deepEqual(await deliveryFor(s, id), []);
   assert.deepEqual(await s.queued(), []);
-  // As a restored backup would: a record of the send whose records were deleted.
-  await s.deliveries.put(`${expired}/${id}`, { campaign: expired, state: "sent", at: new Date(s.clock.now).toISOString() });
-  s.fault.lookedUp = [];
+  await restore();
   assert.equal((await s.person("erase", ONE)).toast.message, "Erased.");
-  assert.ok(lookedUp().includes(expired));
   assert.deepEqual(await deliveryFor(s, id), []);
+  assert.equal(s.fault.sendReads, 0);
+  assert.equal((await deliveryFor(s, other)).length, 1, "nobody else's");
 });
 
-test("what an erase leaves queued looks in every send, even after a later unsubscribe", async () => {
+test("a record of a send this site does not hold is shown, and cut down rather than deleted", async () => {
   const s = await site();
   const id = await s.subscribe(ONE);
   await s.approve();
   await s.drain();
-  const { id: expired } = await s.send();
-  s.clock.now += 30 * DAY;
-  await s.run();
-  // A paused send with an email on its way, so that the erase has something to come back for.
-  const { data } = await s.send();
-  await s.sends.put("weekly.busy", { ...data, status: "paused" });
-  await s.deliveries.put(`weekly.busy/${id}`, { campaign: "weekly.busy", state: "sending", at: new Date(s.clock.now).toISOString() });
-  await s.person("erase", ONE);
-  assert.equal((await s.queued()).length, 1);
-  const restore = () =>
-    s.deliveries.put(`${expired}/${id}`, { campaign: expired, state: "sent", at: new Date(s.clock.now).toISOString() });
-  const restored = () => s.deliveries.get(`${expired}/${id}`);
-  await restore();
+  // As after the site's database was restored to before the approval: it could be approved again.
+  const campaign = "weekly.lost";
+  await s.deliveries.put(`${campaign}/${id}`, { campaign, subscriber: id, state: "sent", at: new Date(s.clock.now).toISOString() });
+  const shown = (await s.download(ONE)).roundups.find(({ post }) => post === "lost");
+  assert.deepEqual([shown.newsletter, shown.sendStatus, shown.outcome], ["weekly", "not held", "sent"]);
   await s.unsubscribe(id);
-  assert.equal(await restored(), null, "by the unsubscribe, which queues over the erase");
-  assert.equal((await s.queued()).length, 1);
-  await restore();
-  s.clock.now += 3 * 60_000;
-  await s.run();
-  assert.equal(await restored(), null, "by the queued cleanup");
-  assert.deepEqual(await s.queued(), []);
+  assert.deepEqual((await deliveryFor(s, id)).map((d) => d.data), [{ campaign, subscriber: id, state: "sent", cut: true }]);
 });
+
 /** The Sent, Failed and Outcome not known shown for the latest send. */
 const shownCounts = async (s) => {
   const { blocks } = await s.admin({ type: "page_load", page: "/roundup" });
@@ -1186,7 +1164,7 @@ test("records of a finished send are deleted after 30 days, a limited number a r
   await s.drain();
   const { id: campaign, data } = await s.send();
   assert.equal(data.finishedAt, new Date(s.clock.now).toISOString());
-  for (let i = 0; i < 600; i++) await s.deliveries.put(`${campaign}/old-${i}`, { campaign, state: i < 2 ? "failed" : "sent" });
+  for (let i = 0; i < 600; i++) await s.deliveries.put(`${campaign}/old-${i}`, { campaign, subscriber: `old-${i}`, state: i < 2 ? "failed" : "sent" });
   s.clock.now += 30 * DAY - 1;
   await s.run();
   assert.equal(await records(s, campaign), 601);
@@ -1216,7 +1194,7 @@ test("a send that is paused keeps its records however old, so nobody is sent it 
     await s.run();
     await s.run();
     const [kept] = await deliveryFor(s, id);
-    assert.deepEqual(kept.data, { campaign, state: "sent", cut: true }, status);
+    assert.deepEqual(kept.data, { campaign, subscriber: id, state: "sent", cut: true }, status);
   }
 });
 
@@ -1227,7 +1205,7 @@ test("expiry waits for queued cleanups, and one that fails is put back without h
   await s.drain();
   const { id: campaign, data } = await s.send();
   await s.sends.put("weekly.next", { ...data, recordsDue: data.recordsDue + 1 });
-  await s.deliveries.put(`weekly.next/${id}`, { campaign: "weekly.next", state: "sent" });
+  await s.deliveries.put(`weekly.next/${id}`, { campaign: "weekly.next", subscriber: id, state: "sent" });
   s.clock.now += 31 * DAY;
   await s.cleanups.put(`${id}/extra`, { subscriber: id, newsletter: "extra", before: new Date(0).toISOString(), due: 0 });
   await s.run();
@@ -1356,7 +1334,7 @@ test("a cancelled send can be approved again for 30 days, and not from then on, 
 test("30 days after cancelling, the send is closed before any record is deleted, over several runs", async () => {
   const s = await cancelledPartWay();
   const { id: campaign } = await s.send();
-  for (let i = 0; i < 600; i++) await s.deliveries.put(`${campaign}/old-${i}`, { campaign, state: "sent" });
+  for (let i = 0; i < 600; i++) await s.deliveries.put(`${campaign}/old-${i}`, { campaign, subscriber: `old-${i}`, state: "sent" });
   const value = await s.approveValue();
   s.clock.now += 30 * DAY;
   await s.run();
@@ -1496,7 +1474,7 @@ test("a cancelled send does not hold up an earlier build's deleting of finished 
 /* Records a restored subscriber database brings back (cultpodcasts/freedomtimes#359). */
 
 /** As a restore does: a record of a send, put back. */
-const bringBack = (s, campaign, name = "back") => s.deliveries.put(`${campaign}/${name}`, { campaign, state: "sent" });
+const bringBack = (s, campaign, name = "back") => s.deliveries.put(`${campaign}/${name}`, { campaign, subscriber: name, state: "sent" });
 const HOUR = 60 * 60_000;
 
 test("records brought back to a send whose records were deleted are deleted again, as often as it happens", async () => {

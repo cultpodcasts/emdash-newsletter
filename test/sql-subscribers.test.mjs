@@ -439,7 +439,7 @@ test("plugin on libSQL: records left in the site's storage are moved, and nobody
   const second = READERS.find((email) => email !== first);
   await s.records("deliveries").put(`${s.id}/${await idOf(second)}`, { campaign: s.id, state: "sent", at: "2030-01-01T00:00:00.000Z" });
   // More than one run moves, all ahead of the two claims.
-  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, state: "sent" });
+  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, subscriber: "old", state: "sent" });
   await s.records("cleanups").put("gone/_all", { subscriber: "gone", newsletter: null, before: "2029-01-01", due: s.clock.now + 1e9 });
 
   await s.run("send-roundup");
@@ -460,7 +460,7 @@ test("plugin on libSQL: while records are being moved, an unsubscribe waits its 
   const store = subscriberStore(connect(fileUrl()));
   const s = await upgraded({ store, options: {}, readers: READERS.slice(0, 2) });
   assert.equal((await s.send()).status, "sent");
-  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, state: "sent" });
+  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, subscriber: "old", state: "sent" });
   const [leaver, eraser] = READERS;
   const header = s.fake.sent.find(({ message }) => message.to === leaver).message.headers["List-Unsubscribe"];
   assert.ok((await s.invoke("unsubscribe", undefined, "POST", new URL(header.slice(1, -1)).search)).success);
@@ -559,7 +559,7 @@ test("plugin on libSQL: while moving fails, the waiting send says why and pauses
 test("plugin on libSQL: a long move is said on the send and does not pause it", async () => {
   const store = subscriberStore(connect(fileUrl()));
   const s = await upgraded({ store, options: { sendBatchSize: 1 }, readers: READERS });
-  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, state: "sent" });
+  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, subscriber: "old", state: "sent" });
   await s.run("send-roundup");
   const { status, stalls, problem } = await s.send();
   assert.deepEqual([status, stalls], ["sending", 0]);

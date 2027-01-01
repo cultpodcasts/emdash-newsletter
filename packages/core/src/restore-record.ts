@@ -144,7 +144,7 @@ async function apply(ctx: PluginContext, config: SignupConfig, entries: RestoreE
     if (applied) changed++;
     const { subscriber, kind, newsletter, at } = entry;
     if (kind === "erase" || (kind === "unsubscribe" && applied)) {
-      await queueCleanup(records, subscriber, newsletter, at, config.now(), kind === "erase");
+      await queueCleanup(records, subscriber, newsletter, at, config.now());
     }
   }
   return changed;
