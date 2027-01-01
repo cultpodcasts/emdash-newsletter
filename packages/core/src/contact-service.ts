@@ -3,7 +3,7 @@
  * transport (transport.ts) still sends every email, the confirmation included.
  *
  * The plugin does not use this yet: it is what the service packages implement, ahead of the plugin
- * support for them (cultpodcasts/freedomtimes#337 names the tickets). It may change with that.
+ * support for them (cultpodcasts/freedomtimes#352). It may change with that.
  *
  * What the caller (the plugin) has to do, because a service cannot:
  * - keep signups that are not yet confirmed: nothing is given to the service before confirmation;
