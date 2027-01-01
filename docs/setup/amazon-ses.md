@@ -97,7 +97,7 @@ The AWS CLI does not manage DNS outside Route 53. Add the records at your DNS ho
 
 ### Terraform
 
-This takes **two applies**. The provider's documentation lists no attribute for the signing hosted zone, which differs between regions, so there is no default: the first apply makes the identity and no DKIM records; then look the zone up with the `get-email-identity` command above (or in the console's records), set `dkim_zone` to it (in a `.tfvars` file, so that it stays set) and apply again. Until it is set, Terraform warns, and the identity cannot verify.
+This takes **two applies**. The provider's documentation lists no attribute for the signing hosted zone, which differs between regions, so there is no default: the first apply makes the identity and no DKIM records; then look the zone up with the `get-email-identity` command above (or in the console's records), set `dkim_zone` to it in `terraform.tfvars` (or a file named `*.auto.tfvars`) in the same folder and apply again. Terraform loads only those by itself: a value given with `-var` or in another `.tfvars` file is gone at the next plain apply, which then removes the DKIM records. Until it is set, Terraform warns, and the identity cannot verify.
 
 ```hcl
 variable "dkim_zone" {
@@ -457,11 +457,14 @@ resource "aws_ses_identity_notification_topic" "reports" {
   identity          = var.domain
   notification_type = each.key
   topic_arn         = aws_sns_topic.reports.arn
-  depends_on        = [aws_sns_topic_policy.reports, aws_sns_topic_subscription.site]
+  # With section 1 in Terraform, also list aws_sesv2_email_identity.sending here.
+  depends_on = [aws_sns_topic_policy.reports, aws_sns_topic_subscription.site]
 }
 ```
 
-Run `terraform apply`, save the `topic_arn` output in the plugin's settings, then `terraform apply -var subscribe=true`. The second apply makes the subscription and then sets the identity's **Bounce** and **Complaint** topic. Keep `subscribe = true` afterwards (in a `.tfvars` file), or a later apply removes both. The provider cannot delete a subscription that was never confirmed.
+Run `terraform apply`, save the `topic_arn` output in the plugin's settings, then `terraform apply -var subscribe=true`. The second apply makes the subscription and then sets the identity's **Bounce** and **Complaint** topic. Then put `subscribe = true` in `terraform.tfvars` (or a file named `*.auto.tfvars`), which Terraform loads by itself: otherwise the next plain apply removes the subscription and both identity topics. The provider cannot delete a subscription that was never confirmed.
+
+To build it all again from nothing with `subscribe = true` already saved, set it to `false` for the first apply. If you leave it `true` and section 1 is in Terraform, add the identity to `depends_on` as the comment above says, or the topics can be set before the identity exists. The line is not there by default because a reader who made the identity by console or CLI has no such resource.
 
 ### A configuration set instead
 
