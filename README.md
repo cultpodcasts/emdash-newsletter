@@ -66,7 +66,7 @@ Set `NODE_AUTH_TOKEN` to a personal access token (classic) with `read:packages`,
 
 ## Set up
 
-This starts from a working EmDash site.
+This starts from a working EmDash site. To set up an email service by web console, command line or Terraform, see the [setup guides](docs/setup/README.md).
 
 ### 1. Make an email transport
 
