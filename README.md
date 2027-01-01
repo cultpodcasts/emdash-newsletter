@@ -311,7 +311,8 @@ const database = {
 
 - **Turn Hyperdrive's query caching off** for this database (`npx wrangler hyperdrive update <id> --caching-disabled`). A cached read could say that someone who has just unsubscribed still wants the email. As a second guard each read calls `now()`, which Cloudflare documents as never cached; neither has been tried here.
 - **Connect to the primary**, not a read replica, and require TLS where the connection leaves the machine.
-- **Tables** are created on first use in the first schema of the connection's `search_path`. The user then needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on them; to create them it also needs `CREATE` on the schema, which Postgres 15 and later do not give on `public` by default.
+- **Tables** are created on first use in the first schema of the connection's `search_path`. The user then needs `USAGE` on that schema and `SELECT`, `INSERT`, `UPDATE` and `DELETE` on them; to create them it also needs `CREATE` on the schema, which Postgres 15 and later do not give on `public` by default.
+- **Isolation:** the store expects read committed, Postgres's default. Under repeatable read or serializable, the loser of two simultaneous writes to one record is still told it was not written, but other statements can fail now and then, which is answered as "unavailable".
 - **Deleted and replaced rows** stay in Postgres's files until it vacuums the table, and in its write-ahead log and backups for as long as those are kept. Addresses in them are encrypted.
 
 ### Either database

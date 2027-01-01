@@ -176,6 +176,20 @@ interface Database {
   number: string;
 }
 
+/**
+ * Whether a conditional write was made. Above read committed, Postgres's default, the loser of two
+ * simultaneous writers gets error 40001 in place of no rows: its statement changed nothing either way.
+ * Only for one record: of several, it would hide that none was written.
+ */
+const wrote = (write: ReturnType<Execute>) =>
+  write.then(
+    ({ rowsAffected }) => rowsAffected === 1,
+    (error: unknown) => {
+      if ((error as { code?: string } | null)?.code === "40001") return false;
+      throw error;
+    },
+  );
+
 /** One table with the operations of EmDash's plugin storage that the plugin uses. */
 function collection(execute: Execute, { hints, number }: Database, table: Table): RecordCollection {
   const { name } = table;
@@ -199,19 +213,19 @@ function collection(execute: Execute, { hints, number }: Database, table: Table)
     async compareAndSet(id, expected, document) {
       // Random, so that a revision read before a delete never matches the record made after it.
       const revision = crypto.randomUUID();
-      const written =
+      const applied = await wrote(
         expected === null
-          ? await execute(`${into}${row} ON CONFLICT (id) DO NOTHING`, [id, revision, ...values(table, document)])
-          : await execute(
+          ? execute(`${into}${row} ON CONFLICT (id) DO NOTHING`, [id, revision, ...values(table, document)])
+          : execute(
               `UPDATE ${name} SET revision = ?, ${names.map((column) => `${column} = ?`).join(", ")} WHERE id = ? AND revision = ?`,
               [revision, ...values(table, document), id, expected],
-            );
-      return written.rowsAffected === 1 ? { applied: true, revision } : { applied: false };
+            ),
+      );
+      return applied ? { applied: true, revision } : { applied: false };
     },
 
     async compareAndDelete(id, revision) {
-      const { rowsAffected } = await execute(`DELETE FROM ${name} WHERE id = ? AND revision = ?`, [id, revision]);
-      return { applied: rowsAffected === 1 };
+      return { applied: await wrote(execute(`DELETE FROM ${name} WHERE id = ? AND revision = ?`, [id, revision])) };
     },
 
     async insertMany(items) {

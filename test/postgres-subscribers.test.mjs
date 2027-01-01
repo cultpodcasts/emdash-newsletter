@@ -49,7 +49,77 @@ test("Postgres: an error creating the tables is passed on, unless another reques
   assert.equal(await failing("23505").count(), 0);
 });
 
+test("Postgres: a write refused for the isolation level was not applied, and other errors are passed on", async () => {
+  const failing = (code) =>
+    postgresSubscriberStore({
+      async query(text) {
+        if (/^(INSERT|UPDATE|DELETE)/.test(text)) throw Object.assign(new Error("no"), { code });
+        return { rows: [{ total: "1000" }], rowCount: 0 };
+      },
+    });
+  const refused = failing("40001");
+  assert.deepEqual(await refused.compareAndSet("a", null, {}), { applied: false });
+  assert.deepEqual(await refused.compareAndSet("a", "r", {}), { applied: false });
+  assert.deepEqual(await refused.compareAndDelete("a", "r"), { applied: false });
+  // Several records at once: saying nothing would lose or keep all of them unseen.
+  await assert.rejects(refused.records.deliveries.insertMany([{ id: "a", data: {} }]), { code: "40001" });
+  await assert.rejects(refused.records.deliveries.deleteMany(["a"]), { code: "40001" });
+  await assert.rejects(failing("42501").compareAndSet("a", "r", {}), { code: "42501" });
+  await assert.rejects(failing("42501").compareAndDelete("a", "r"), { code: "42501" });
+});
+
 if (url) {
+  for (const isolation of ["repeatable read", "serializable"]) {
+    test(`Postgres: under ${isolation}, the loser of two writes to one record is told it was not made`, async (t) => {
+      const { default: pg } = await import("pg");
+      const schema = `newsletter_isolation_${process.pid}`;
+      const level = isolation.replace(" ", "\\ ");
+      const pool = new pg.Pool({
+        connectionString: url,
+        max: 3,
+        options: `-c search_path=${schema} -c default_transaction_isolation=${level}`,
+      });
+      const other = new pg.Client({ connectionString: url, options: `-c search_path=${schema}` });
+      await other.connect();
+      t.after(async () => {
+        await other.end();
+        await pool.query(`DROP SCHEMA ${schema} CASCADE`);
+        await pool.end();
+      });
+      await pool.query(`CREATE SCHEMA ${schema}`);
+      assert.equal((await pool.query("SHOW default_transaction_isolation")).rows[0].default_transaction_isolation, isolation);
+      const codes = [];
+      const store = postgresSubscriberStore({
+        query: (text, values) =>
+          pool.query(text, values).catch((error) => {
+            codes.push(error.code);
+            throw error;
+          }),
+      });
+      const { revision } = await store.compareAndSet("a", null, { status: "pending" });
+
+      /** Starts `write` while another transaction holds the row, which then commits a change to it. */
+      const against = async (write) => {
+        await other.query("BEGIN");
+        await other.query("UPDATE newsletter_subscribers SET status = status WHERE id = 'a'");
+        const result = write();
+        const waiting = "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%newsletter_subscribers%'";
+        for (let n = 0; !(await other.query(waiting)).rowCount; n++) {
+          assert.ok(n < 500, "the write never waited for the row");
+          // A transaction otherwise keeps showing the activity it first read.
+          await other.query("SELECT pg_stat_clear_snapshot()");
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        await other.query("COMMIT");
+        return result;
+      };
+
+      assert.deepEqual(await against(() => store.compareAndSet("a", revision, { status: "active" })), { applied: false });
+      assert.deepEqual(await against(() => store.compareAndDelete("a", revision)), { applied: false });
+      assert.deepEqual(codes, ["40001", "40001"]);
+    });
+  }
+
   test("Postgres: simultaneous first statements all succeed on an empty database", async (t) => {
     const { default: pg } = await import("pg");
     const schema = `newsletter_race_${process.pid}`;
