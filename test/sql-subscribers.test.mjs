@@ -672,8 +672,8 @@ test("plugin on libSQL: while the subscriber database is not in use, a send's du
   assert.equal(await store.records.deliveries.count(), 0);
 });
 
-test("plugin on libSQL: records brought back to a send whose records were deleted are deleted again", async () => {
-  const store = libsqlSubscriberStore(connect(fileUrl()));
+test(`plugin on ${NAME}: records brought back to a send whose records were deleted are deleted again", async () => {
+  const store = subscriberStore(connect(fileUrl()));
   const s = await site(store);
   await s.subscribe(EMAIL);
   await s.approve();
