@@ -13,6 +13,7 @@ export type {
   DeliveryEvent,
   EmailTransport,
   OutgoingEmail,
+  EmailAttachment,
   SendResult,
   TransportContext,
   TransportPrivacyFacts,

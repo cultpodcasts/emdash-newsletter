@@ -1,5 +1,14 @@
 import type { SettingField } from "emdash";
 
+/** A picture that the HTML shows as `cid:` and its content id. */
+export interface EmailAttachment {
+  contentId: string;
+  filename: string;
+  contentType: string;
+  /** Base64. */
+  content: string;
+}
+
 /** One message to one recipient: a signup email, or a test send of a newsletter. */
 export interface OutgoingEmail {
   from: { email: string; name?: string };
@@ -12,6 +21,8 @@ export interface OutgoingEmail {
    * headers on email to a subscriber.
    */
   headers?: Record<string, string>;
+  /** Attached inline. Only given to a transport that declares `attachments`. */
+  attachments?: EmailAttachment[];
   /**
    * True for a newsletter (bulk mail), which a service may require to be sent apart from signup
    * email. Absent on signup email.
@@ -73,6 +84,11 @@ export interface EmailTransport {
    * message marked `newsletter` as the service requires. Without it the plugin sends signup email only.
    */
   newsletters?: boolean;
+  /**
+   * True if `send` attaches a message's `attachments` inline, each under its content id. Without it,
+   * a newsletter with pictures cannot be sent through this transport.
+   */
+  attachments?: boolean;
   /** Admin settings fields. Use type "secret" for keys, which EmDash stores encrypted. */
   settings?: Record<string, SettingField>;
   /**

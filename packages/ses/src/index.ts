@@ -116,6 +116,18 @@ function requestBody(message: OutgoingEmail, configurationSet: string): string {
         Subject: content(message.subject),
         Body: { Text: content(message.text), Html: content(message.html) },
         ...(headers.length ? { Headers: headers } : {}),
+        ...(message.attachments?.length
+          ? {
+              Attachments: message.attachments.map(({ contentId, filename, contentType, content }) => ({
+                FileName: filename,
+                ContentType: contentType,
+                ContentId: contentId,
+                ContentDisposition: "INLINE",
+                ContentTransferEncoding: "BASE64",
+                RawContent: content,
+              })),
+            }
+          : {}),
       },
     },
     // A rewritten confirmation link would pass its token through a tracking server.
@@ -192,6 +204,7 @@ export function sesTransport(): EmailTransport {
     id: "ses",
     name: "Amazon SES",
     newsletters: true,
+    attachments: true,
     // SES to send; SNS for the certificate and to confirm the subscription for bounce reports.
     allowedHosts: [...SES_REGIONS.map(host), ...SES_REGIONS.map((region) => `sns.${region}.amazonaws.com`)],
     settings: {

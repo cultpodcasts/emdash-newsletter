@@ -8,6 +8,7 @@
 import type { PluginContext, RouteContext } from "emdash";
 import { banner, record, type Block } from "./blocks.js";
 import { copyThumbnails } from "./embeds.js";
+import { readPictures, type LoadedPicture } from "./pictures.js";
 import { hasPoster, renderPortableText } from "./portable-text.js";
 import {
   approve,
@@ -207,7 +208,9 @@ async function compose(ctx: RouteContext, config: SignupConfig, choice: Record<s
     throw new Refused(`The post has no text in its "${options.roundupField}" field.`);
   }
   const thumbnails = await copyThumbnails(ctx, body, (embed) => hasPoster(embed, rendering));
-  const content = renderPortableText(body, { ...rendering, thumbnails });
+  const { bySource, pictures, problems } = await readPictures(ctx, renderPortableText(body, { ...rendering, thumbnails }).pictures);
+  const attached = new Map([...bySource].map(([src, { contentId }]) => [src, contentId]));
+  const content = renderPortableText(body, { ...rendering, thumbnails, attached });
 
   const { casl, addressForRoundups, sender } = await loadSender(ctx);
 
@@ -229,22 +232,33 @@ async function compose(ctx: RouteContext, config: SignupConfig, choice: Record<s
     },
     transport: (await chosenTransport(ctx, config))?.id ?? "",
     content: { html: content.html, text: content.text },
+    pictures: pictures.map(({ content: _, ...picture }) => picture),
   };
-  return { casl, addressForRoundups, draft, content, ...(await render(draft, vault, TEST_SUBSCRIBER)) };
+  return { casl, addressForRoundups, draft, content, pictures, problems, ...(await render(draft, vault, TEST_SUBSCRIBER)) };
 }
+
+const cannotAttach = (transport: string) => `${transport} cannot attach pictures, which this email has.`;
+
+/** The attachments of one email, as a transport takes them. */
+const attachmentsOf = (pictures: LoadedPicture[]) =>
+  pictures.length
+    ? { attachments: pictures.map(({ contentId, filename, contentType, content }) => ({ contentId, filename, contentType, content })) }
+    : {};
 
 /** Why this draft cannot be sent to subscribers yet. Empty when it can. */
 async function blockers(
   ctx: RouteContext,
   config: SignupConfig,
   draft: Draft,
-  { casl, addressForRoundups }: { casl: boolean; addressForRoundups: boolean },
+  { casl, addressForRoundups, problems }: { casl: boolean; addressForRoundups: boolean; problems: string[] },
 ): Promise<string[]> {
-  const reasons: string[] = [];
+  const reasons = [...problems];
   const mailer = await loadMailer(ctx, config);
   if (!mailer.ok) reasons.push(`Sending is not set up, ${mailer.problem}.`);
   else if (!mailer.transport.newsletters) {
     reasons.push(`${mailer.transport.name} is not set up for newsletters in this plugin. See its README.`);
+  } else if (draft.pictures?.length && !mailer.transport.attachments) {
+    reasons.push(cannotAttach(mailer.transport.name));
   }
   if (addressForRoundups && !draft.postalAddress) reasons.push("Add a postal address in the plugin's settings: bulk email must carry one.");
   if (casl && !draft.contact) reasons.push("Add a contact email or web address in the plugin's settings: bulk email must carry one.");
@@ -276,18 +290,22 @@ export async function previewRoundup(ctx: RouteContext, config: SignupConfig, ch
 }
 
 async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Response> {
-  const { casl, addressForRoundups, draft, message, headers, content, approvable, closed, blockers: reasons, recipients } = await previewRoundup(ctx, config, choice);
+  const { casl, addressForRoundups, draft, message, headers, content, pictures, problems, approvable, closed, blockers: reasons, recipients } =
+    await previewRoundup(ctx, config, choice);
   const { articleUrl, postalAddress, contact } = draft;
   const testAddress = await ctx.settings.get<string>("testAddress");
   const warnings: Block[] = [];
   const { count, withoutAlt } = content.images;
+  // Where approving is not on offer, what is wrong with a picture is said here.
+  if (!approvable) for (const problem of problems) warnings.push(banner("Pictures", problem));
   if (count) {
     // The preview below is plain text, so the pictures are said here.
     warnings.push(
       banner(
         "Images",
-        `${count === 1 ? "1 image is" : `${count} images are`} loaded from the website when the email is shown, ` +
-          "so a file deleted or replaced there later changes in the email too." +
+        `${count === 1 ? "1 image is" : `${count} images are`} attached to each email ` +
+          `(${Math.ceil(pictures.reduce((total, { size }) => total + size, 0) / 1000)} kB), as they are now: ` +
+          "a file deleted or replaced later does not change what is sent." +
           (withoutAlt ? ` Without alt text: ${withoutAlt}.` : ""),
         "default",
       ),
@@ -386,12 +404,13 @@ export async function sendTest(
   choice: Record<string, unknown>,
   allow?: () => Promise<void>,
 ): Promise<Toast> {
-  const { message, headers } = await compose(ctx, config, choice);
+  const { message, headers, pictures } = await compose(ctx, config, choice);
   const mailer = await loadMailer(ctx, config);
   if (!mailer.ok) throw new Refused(`Cannot send, ${mailer.problem}${mailer.error ? ` (${mailer.error})` : ""}.`);
   if (!mailer.transport.newsletters) {
     throw new Refused(`${mailer.transport.name} is not set up for newsletters in this plugin. See its README.`);
   }
+  if (pictures.length && !mailer.transport.attachments) throw new Refused(cannotAttach(mailer.transport.name));
   let testAddress;
   try {
     testAddress = normaliseEmail(await ctx.settings.get("testAddress"));
@@ -400,7 +419,8 @@ export async function sendTest(
   }
   await allow?.();
   try {
-    await mailer.send(testAddress, { ...message, subject: `[Test] ${message.subject}`, headers, newsletter: true });
+    const test = { ...message, ...attachmentsOf(pictures), subject: `[Test] ${message.subject}` };
+    await mailer.send(testAddress, { ...test, headers, newsletter: true });
   } catch (error) {
     ctx.log.error("newsletter test send failed", { error: errorName(error) });
     throw new Refused(`The test could not be sent (${errorName(error)}).`);
@@ -419,7 +439,7 @@ async function approveSend(ctx: RouteContext, config: SignupConfig, choice: Reco
   if (reason) throw new Refused(reason);
   // Before the send is recorded, so that nothing is approved that will never be picked up.
   const scheduled = await ensureSendScheduled(ctx);
-  const refusal = await approve(ctx, config.records(ctx), draft, ctx.user?.id ?? null, config.now());
+  const refusal = await approve(ctx, config.records(ctx), draft, composed.pictures, ctx.user?.id ?? null, config.now());
   if (refusal) throw new Refused(refusal);
   return scheduled
     ? { type: "success", message: "Approved. Sending runs in batches, every minute." }

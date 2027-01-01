@@ -1,12 +1,12 @@
 /**
  * Portable Text (EmDash's rich text) as email HTML and as plain text. Text and pictures are carried
  * over, and a video or social post shows as a picture or a link to the article (embeds.ts); other
- * blocks are left on the website. A picture is linked, not attached: the mail program loads it from
- * the website when it shows the email. Only the website's own files are linked, at the same address
- * for every reader.
+ * blocks are left on the website. Only the website's own files are shown. For an email they are
+ * attached to it (pictures.ts): without `attached`, a picture is linked at the website's address.
  */
 import { embedOf, thumbnailKey, type Embed, type Thumbnail } from "./embeds.js";
 import { escapeHtml } from "./messages.js";
+import { mediaId, type PictureSource } from "./pictures.js";
 
 export interface RenderedContent {
   html: string;
@@ -15,10 +15,12 @@ export interface RenderedContent {
   hasText: boolean;
   /** The kinds of block left out, each once. */
   omitted: string[];
-  /** How many pictures the email links, and how many of them have no alt text. */
+  /** How many pictures the email shows, and how many of them have no alt text. */
   images: { count: number; withoutAlt: number };
   /** The videos and social posts: how many show a picture, and how many only a link. */
   embeds: { pictured: number; linked: number };
+  /** The website's files the pictures shown are from. */
+  pictures: PictureSource[];
 }
 
 export interface RenderOptions {
@@ -28,7 +30,15 @@ export interface RenderOptions {
   articleUrl: string;
   /** The website's copies of embeds' pictures, by {@link thumbnailKey}. */
   thumbnails?: ReadonlyMap<string, Thumbnail>;
+  /** The content ids of the attached pictures, by address. A picture that is not in it is not shown. */
+  attached?: ReadonlyMap<string, string>;
 }
+/** What the HTML names a picture by, or "" if it is not to be shown. */
+const shownAt = (src: string, { attached }: RenderOptions) => {
+  if (!attached) return src;
+  const contentId = attached.get(src);
+  return contentId ? `cid:${contentId}` : "";
+};
 
 /** The width of the email's text column, which no picture is wider than. */
 const IMAGE_WIDTH = 568;
@@ -82,7 +92,8 @@ function imageSource(asset: Node, { url }: RenderOptions): string {
 /** An image block as email HTML and plain text, or null if it cannot be shown. */
 function image(block: Node, options: RenderOptions) {
   const asset = isNode(block["asset"]) ? block["asset"] : {};
-  const src = imageSource(asset, options);
+  const source = imageSource(asset, options);
+  const src = source && shownAt(source, options);
   if (!src) return null;
   // As the website does, the block's alt text, or else the file's.
   const alt = text(block["alt"]).trim() || text(asset["alt"]).trim();
@@ -105,20 +116,29 @@ function image(block: Node, options: RenderOptions) {
       "</div>",
     text: [href ? `${label} (${href})` : label, caption].filter(Boolean).join("\n"),
     alt,
+    source: { src: source, ref: text(asset["_ref"]) },
   };
 }
 
-/** Whether an embed's own holding picture can be linked, so that none need be copied. */
-export const hasPoster = (embed: Embed, options: Pick<RenderOptions, "url">) =>
-  !!embed.poster && !!imageSource(embed.poster, options as RenderOptions);
+/** An embed's own holding picture, if it is one the email can carry. */
+function ownPicture(embed: Embed, options: RenderOptions): PictureSource | null {
+  if (!embed.poster) return null;
+  const src = imageSource(embed.poster, options);
+  const source = { src, ref: text(embed.poster["_ref"]) || text(embed.poster["id"]) };
+  return src && mediaId(source) ? source : null;
+}
+
+/** Whether an embed has a picture of its own, so that none need be copied. */
+export const hasPoster = (embed: Embed, options: Pick<RenderOptions, "url">) => !!ownPicture(embed, options as RenderOptions);
 
 /** A video or social post as email HTML and plain text: its picture and its name, both to the article. */
 function embedded(embed: Embed, options: RenderOptions) {
-  const copied = embed.source ? options.thumbnails?.get(thumbnailKey(embed.source)) : undefined;
-  const own = embed.poster;
-  const ownSrc = own ? imageSource(own, options) : "";
-  const src = ownSrc || (copied ? imageSource({ url: copied.url }, options) : "");
-  const stored = Number(ownSrc ? own!["width"] : copied?.width);
+  const own = ownPicture(embed, options);
+  const copied = own || !embed.source ? undefined : options.thumbnails?.get(thumbnailKey(embed.source));
+  const copiedSrc = copied ? imageSource({ url: copied.url }, options) : "";
+  const source = own ?? (copiedSrc ? { src: copiedSrc, ref: copied!.mediaId } : null);
+  const src = source ? shownAt(source.src, options) : "";
+  const stored = Number(own ? embed.poster!["width"] : copied?.width);
   const { articleUrl } = options;
   const linked = (html: string) => (articleUrl ? `<a href="${escapeHtml(articleUrl)}">${html}</a>` : html);
   const width = stored >= 1 ? ` width="${Math.round(Math.min(stored, IMAGE_WIDTH))}"` : "";
@@ -126,7 +146,7 @@ function embedded(embed: Embed, options: RenderOptions) {
     ? linked(`<img src="${escapeHtml(src)}" alt="${escapeHtml(embed.name)}"${width} style="display:block;max-width:100%;height:auto;border:0">`)
     : "";
   return {
-    pictured: !!src,
+    source: src ? source : null,
     html: `<div class="image">${img}<p class="caption">${linked(escapeHtml(embed.name))}</p></div>`,
     text: articleUrl ? `[${embed.name}] (${articleUrl})` : `[${embed.name}]`,
   };
@@ -174,6 +194,7 @@ export function renderPortableText(content: unknown, options: RenderOptions): Re
   let hasText = false;
   const images = { count: 0, withoutAlt: 0 };
   const embeds = { pictured: 0, linked: 0 };
+  const pictures: PictureSource[] = [];
   const carried = (value: string) => {
     if (value.trim()) hasText = true;
   };
@@ -206,6 +227,7 @@ export function renderPortableText(content: unknown, options: RenderOptions): Re
     html.push(shown.html);
     plain.push(shown.text);
     images.count++;
+    pictures.push(shown.source);
     if (!shown.alt) images.withoutAlt++;
     noted = false;
     return true;
@@ -268,13 +290,14 @@ export function renderPortableText(content: unknown, options: RenderOptions): Re
       const shown = embedded(embed, options);
       html.push(shown.html);
       plain.push(shown.text);
-      if (shown.pictured) {
+      if (shown.source) {
         embeds.pictured++;
         images.count++;
+        pictures.push(shown.source);
       } else embeds.linked++;
     }
     noted = false;
   }
   closeLists(0);
-  return { html: html.join(""), text: plain.join("\n\n"), hasText, omitted: [...omitted], images, embeds };
+  return { html: html.join(""), text: plain.join("\n\n"), hasText, omitted: [...omitted], images, embeds, pictures };
 }

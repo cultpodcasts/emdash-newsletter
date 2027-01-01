@@ -12,6 +12,7 @@ import { resolveOptions, type NewsletterOptions } from "./options.js";
 import type { EmailTransport } from "./transport.js";
 import { EMAIL_EVENTS_MAX_BYTES, emailEvents } from "./email-events.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
+import { PICTURE_STORAGE } from "./pictures.js";
 import { THUMBNAIL_HOSTS, THUMBNAIL_STORAGE } from "./embeds.js";
 import { roundupAdmin, ROUNDUP_PAGE } from "./roundup.js";
 import { MCP_TOOLS, mcpRoutes } from "./mcp.js";
@@ -258,9 +259,10 @@ export function createNewsletterPlugin(
   return definePlugin({
     id: PLUGIN_ID,
     version: VERSION,
-    // Content is only read, to build a newsletter from a published post. The media library and the
-    // network are for copies of the thumbnails of embedded videos and posts (embeds.ts).
-    capabilities: ["content:read", "media:write", "network:request"],
+    // Content is only read, to build a newsletter from a published post. The media library is read for
+    // the pictures attached to it (pictures.ts), and written, with the network, for copies of the
+    // thumbnails of embedded videos and posts (embeds.ts).
+    capabilities: ["content:read", "media:write", "media:bytes:read", "network:request"],
     allowedHosts,
     storage: {
       subscribers: { indexes: SUBSCRIBER_INDEXES },
@@ -269,6 +271,7 @@ export function createNewsletterPlugin(
       deliveries: { indexes: DELIVERY_INDEXES },
       cleanups: { indexes: CLEANUP_INDEXES },
       [THUMBNAIL_STORAGE]: { indexes: [] },
+      [PICTURE_STORAGE]: { indexes: [] },
       policies: { indexes: POLICY_INDEXES },
     },
     mcp: MCP_TOOLS,
