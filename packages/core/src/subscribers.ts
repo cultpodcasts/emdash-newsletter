@@ -151,6 +151,8 @@ async function purgeOne(subscribers: SubscriberStore, id: string, now: number): 
   const current = await subscribers.getVersioned(id);
   if (!current) return;
   const record = current.value;
+  // A marker of a move between databases (move.ts), or a record part way through one.
+  if (!["pending", "active", "unsubscribed"].includes(record.status)) return;
   // Null or absent when nothing is waiting.
   const tooOld = typeof record.pendingSince === "number" && record.pendingSince <= now - MAX_PENDING_MS;
   const expired = typeof record.tokenExpiresAt === "number" && record.tokenExpiresAt <= now;

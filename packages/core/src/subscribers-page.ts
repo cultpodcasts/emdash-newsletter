@@ -11,6 +11,8 @@
 import type { RouteContext } from "emdash";
 import { banner, record, type Block } from "./blocks.js";
 import type { DeliveryRecords } from "./delivery-records.js";
+import type { MoveStatus } from "./external-store.js";
+import type { Side } from "./move.js";
 import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
 import type { ResolvedOptions } from "./options.js";
 import { retentionStatements } from "./privacy-policy.js";
@@ -108,6 +110,87 @@ async function list(subscribers: SubscriberProvider, options: ResolvedOptions, c
   };
 }
 
+const PLACES: Record<Side, string> = { site: "this site's database", external: "the separate subscriber database" };
+
+/** Where the list is, with what can be done about moving it. */
+function whereItIs({ at, both, move }: MoveStatus): Block[] {
+  const to: Side = at === "site" ? "external" : "site";
+  const said = (text: string): Block => ({ type: "context", text });
+  const button = (action_id: string, label: string, value: object = {}, confirm?: object): Block => ({
+    type: "actions",
+    elements: [{ type: "button", action_id, label, value, ...(confirm ? { style: "danger", confirm } : {}) }],
+  });
+  const ask = (title: string, text: string, yes: string) => ({ title, text, confirm: yes, deny: "Cancel", style: "danger" });
+  if (both) return [banner("Subscribers in two databases", "Neither is used. See the plugin's README.", "error")];
+  if (!move) {
+    const text = `Every record is copied to ${PLACES[to]}. Signups and unsubscribes carry on, and the move sends no email. Newsletter sending waits until it is done. The old copy stays until you delete it.`;
+    return [said(`The list is in ${PLACES[at]}.`), button("move-list", `Move the list to ${PLACES[to]}`, { to }, ask("Move the list?", text, "Move"))];
+  }
+  // While there is a move, `to` is the database it came from.
+  if (!move.switched) {
+    return [
+      said(
+        `Moving the list to ${PLACES[at]}: ${move.left} records left to copy, ${move.copies} copied. Signups and unsubscribes carry on; no newsletter is sent until it is done. The scheduled task does this every minute, and it takes at least two.`,
+      ),
+      button("move-step", "Move some now"),
+    ];
+  }
+  if (move.deleting) {
+    return [said(`Deleting the old copy in ${PLACES[to]}: ${move.copies} left.`), button("move-step", "Delete some now")];
+  }
+  return [
+    said(
+      `The list is in ${PLACES[at]}; every record was copied and checked. The old copy, ${move.copies} records, is still in ${PLACES[to]} and is not used.`,
+    ),
+    button(
+      "delete-old-copy",
+      "Delete the old copy",
+      {},
+      ask("Delete the old copy?", `The copy in ${PLACES[to]} is deleted. The list in ${PLACES[at]} stays.`, "Delete"),
+    ),
+    // Delivery records follow the list, a few at a time.
+    button("move-step", "Move delivery records now"),
+  ];
+}
+
+const MOVE_ACTIONS = ["move-list", "move-step", "delete-old-copy"];
+
+/** Starts or carries on a move. Gives what the admin is told. */
+async function moveAction(
+  ctx: RouteContext,
+  config: SignupConfig,
+  action: string,
+  to: unknown,
+): Promise<Response["toast"]> {
+  if (!config.list) return undefined;
+  const user = ctx.user?.id ?? null;
+  const now = config.now();
+  if (action === "move-list") {
+    if (to !== "site" && to !== "external") return undefined;
+    const refused = await config.list(ctx).startMove(to, now);
+    if (refused) return { type: "error", message: refused };
+    ctx.log.info("newsletter list move started", { user, to });
+  } else if (action === "delete-old-copy") {
+    const refused = await config.list(ctx).deleteOldCopy();
+    if (refused) return { type: "error", message: refused };
+    ctx.log.info("newsletter list old copy to be deleted", { user });
+  }
+  // One batch with the request, and the rest by the scheduled task.
+  if (!(await config.list(ctx).moveStep(now, config.options.sendBatchSize))) await config.records(ctx).settled(now);
+  return { type: "success", message: action === "delete-old-copy" ? "Deleting the old copy." : "Moving." };
+}
+
+/** The part of the page about where the list is; nothing without a separate database. */
+async function movePart(ctx: RouteContext, config: SignupConfig): Promise<Block[]> {
+  if (!config.list) return [];
+  try {
+    return whereItIs(await config.list(ctx).moveStatus());
+  } catch (error) {
+    ctx.log.error("newsletter list could not be located", { error: errorName(error) });
+    return [banner("Subscriber database", "Where the list is cannot be checked just now.", "error")];
+  }
+}
+
 /** One line per newsletter, with the proof of consent. */
 function consents({ subscriptions, pending }: Held, options: ResolvedOptions): Block[] {
   const how = (source: string) => (source === "form" ? "the signup form" : "the JSON route");
@@ -160,7 +243,7 @@ async function download(
     return {
       blocks: [
         HEADER,
-        banner("Not ready", "Delivery records are still being moved to the subscriber database. Try again in a few minutes."),
+        banner("Not ready", "The list or its delivery records are still being moved between databases. Try again in a few minutes."),
         BACK,
       ],
     };
@@ -365,8 +448,16 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
           : { type: "error", message: "There was nothing to remove." },
       };
     }
+    const toast = MOVE_ACTIONS.includes(action as string)
+      ? await moveAction(ctx, config, action as string, record(input["value"])["to"])
+      : undefined;
     const cursor = action === "page" ? record(input["value"])["cursor"] : undefined;
-    return await list(subscribers, config.options, typeof cursor === "string" ? cursor : undefined);
+    const move = await movePart(ctx, config);
+    // Made after the move's step, so that it shows what is there now.
+    const after = config.subscribers(ctx, { vaults });
+    const page = await list(after, config.options, typeof cursor === "string" ? cursor : undefined);
+    const blocks = [page.blocks[0]!, ...move, ...page.blocks.slice(1)];
+    return { blocks, ...(toast ? { toast } : {}) };
   } catch (error) {
     ctx.log.error("newsletter subscribers page failed", { error: errorName(error) });
     return { blocks: [HEADER, banner("Subscribers", "Something went wrong. The server log says what kind of error.", "error"), BACK] };

@@ -2,6 +2,7 @@ import { PluginRouteError, type PluginContext, type RouteContext } from "emdash"
 import { alreadySubscribedMessage, confirmationMessage, type MessageBody, type MessageContext } from "./messages.js";
 import type { ResolvedOptions } from "./options.js";
 import type { DeliveryRecords } from "./delivery-records.js";
+import type { externalList } from "./external-store.js";
 import { forgetDeliveries } from "./person.js";
 import { currentPolicy } from "./privacy-policy.js";
 import { recordUnsubscribe, type RestoreRecord } from "./restore-record.js";
@@ -24,6 +25,8 @@ export interface SignupConfig {
   transports: EmailTransport[];
   /** The subscriber records themselves, for the send: the site's storage, or the external database. */
   store: (ctx: PluginContext) => SubscriberStore;
+  /** Set when a separate database was given: where the list is, and moving it (external-store.ts). */
+  list?: (ctx: PluginContext) => ReturnType<typeof externalList>;
   /** Delivery records and queued cleanups: wherever the list is. */
   records: (ctx: PluginContext) => DeliveryRecords;
   /** Where unsubscribes and erasures are also recorded, for restores (restore-record.ts). */
