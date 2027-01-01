@@ -19,6 +19,8 @@
  * - A cancelled send can be approved again for 30 days. Then it is made "closed", which can never be
  *   approved, and only after that are its records deleted in the same way. No other send's records
  *   are deleted by age.
+ * - A restore of the subscriber database can bring deleted records back, so a send whose records are
+ *   gone is looked through again from time to time.
  *
  * The lease on a send only stops two runners working it at once; nothing above depends on it.
  */
@@ -51,6 +53,10 @@ const DELIVERY_KEPT_MS = DELIVERY_KEPT_DAYS * 24 * 60 * 60_000;
  */
 const EXPIRY_PAGES = 5;
 const EXPIRY_RETRY_MS = 60 * 60_000;
+/** Sends looked through in one run for records that have come back, and the rest after each pass. */
+const SWEEP_SENDS = 50;
+const SWEEP_REST_MS = 60 * 60_000;
+const SWEEP = "sweeping-records";
 /** Sends cancelled by an earlier build that are given their 30 days in one run. */
 const TIMED_PER_RUN = 5;
 
@@ -486,9 +492,62 @@ async function timeCancelledSends(ctx: PluginContext, records: DeliveryRecords, 
   }
 }
 
+/** Where the sweep is: when it goes on, and from where in the sends. */
+interface Sweep {
+  due: number;
+  cursor?: string;
+}
+
+/**
+ * Whether every delivery record of this send has been deleted by age. The counts are saved before the
+ * first is deleted and the due date is dropped after the last. A send finished by an earlier build has
+ * neither.
+ */
+const recordsDeleted = ({ status, counts, recordsDue, cancelledDue }: Send) =>
+  neverRunsAgain(status) && counts !== undefined && recordsDue === undefined && cancelledDue === undefined;
+
+/**
+ * A subscriber database restored to before records were deleted brings them back, and their send no
+ * longer has a date to delete them by. So the sends whose records are gone are looked through, a page
+ * a run, and any record found is deleted; after the last page it rests. Never throws.
+ */
+async function sweepRecords(ctx: PluginContext, { deliveries }: DeliveryRecords, now: number): Promise<void> {
+  const counters = ctx.storage["counters"] as StorageCollection<Sweep>;
+  try {
+    const current = await counters.getVersioned(SWEEP);
+    const { due = 0, cursor } = current?.value ?? {};
+    if (due > now) return;
+    const save = (value: Sweep) => counters.compareAndSet(SWEEP, current?.revision ?? null, value);
+    let page;
+    try {
+      page = await sendsOf(ctx).query({ orderBy: { approvedAt: "asc" }, limit: SWEEP_SENDS, ...(cursor ? { cursor } : {}) });
+    } catch (error) {
+      // A place that can no longer be read from must not stop the sweep for good.
+      await save({ due: now + EXPIRY_RETRY_MS });
+      throw error;
+    }
+    // Moved on even if what follows fails, so that one page does not hold up the others.
+    let next: Sweep = page.hasMore && page.cursor ? { due: now, cursor: page.cursor } : { due: now + SWEEP_REST_MS };
+    try {
+      const ids = page.items.filter(({ data }) => recordsDeleted(data)).map(({ id }) => id);
+      if (!ids.length) return;
+      const { items } = await deliveries.query({ where: { campaign: { in: ids } }, limit: 100 });
+      if (!items.length) return;
+      await deliveries.deleteMany(items.map((item) => item.id));
+      // There may be more, so the next run looks at the same sends.
+      if (items.length === 100) next = { due: now, ...(cursor ? { cursor } : {}) };
+    } finally {
+      await save(next);
+    }
+  } catch (error) {
+    ctx.log.error("newsletter delivery records that came back could not be deleted", { error: errorName(error) });
+  }
+}
+
 /**
  * Deletes the delivery records of one send that finished, or was cancelled, long enough ago, a
- * limited number at a time: what is left is taken by later runs. Never throws.
+ * limited number at a time: what is left is taken by later runs. With none due, looks for records
+ * that have come back. Never throws.
  */
 export async function expireDeliveries(ctx: PluginContext, records: DeliveryRecords, now: number): Promise<void> {
   const sends = sendsOf(ctx);
@@ -502,7 +561,7 @@ export async function expireDeliveries(ctx: PluginContext, records: DeliveryReco
     const due = (await Promise.all([oldest("recordsDue"), oldest("cancelledDue")]))
       .filter((found) => !!found)
       .sort((a, b) => a.at - b.at)[0];
-    if (!due) return;
+    if (!due) return await sweepRecords(ctx, records, now);
     const { id, field } = due;
     const current = await sends.getVersioned(id);
     // Only one finished, or cancelled 30 days ago: any other can still run, and its records are what

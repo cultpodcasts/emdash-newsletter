@@ -1425,3 +1425,91 @@ test("a cancelled send does not hold up an earlier build's deleting of finished 
   assert.equal((await s.sends.get(campaign)).recordsDue, undefined);
   assert.equal(await records(s, campaign), 0);
 });
+
+/* Records a restored subscriber database brings back (cultpodcasts/freedomtimes#359). */
+
+/** As a restore does: a record of a send, put back. */
+const bringBack = (s, campaign, name = "back") => s.deliveries.put(`${campaign}/${name}`, { campaign, state: "sent" });
+const HOUR = 60 * 60_000;
+
+test("records brought back to a send whose records were deleted are deleted again, as often as it happens", async () => {
+  for (const finished of ["sent", "closed"]) {
+    let s;
+    if (finished === "closed") s = await cancelledPartWay();
+    else {
+      s = await site();
+      await s.subscribe(ONE);
+      await s.approve();
+      await s.drain();
+    }
+    const { id: campaign } = await s.send();
+    s.clock.now += 30 * DAY;
+    await s.run();
+    assert.equal((await s.send()).data.status, finished);
+    assert.equal(await records(s, campaign), 0);
+    const counts = (await s.send()).data.counts;
+    for (let restore = 0; restore < 2; restore++) {
+      await bringBack(s, campaign);
+      s.clock.now += HOUR;
+      await s.run();
+      assert.equal(await records(s, campaign), 0, finished);
+    }
+    assert.deepEqual((await s.send()).data.counts, counts);
+    assert.equal(s.fake.sent.length, 1);
+  }
+});
+
+test("records brought back are deleted over several runs, through all the sends, then it rests an hour", async () => {
+  const s = await site();
+  await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  const { id: campaign } = await s.send();
+  s.clock.now += 30 * DAY;
+  await s.run();
+  const { data } = await s.send();
+  // Two pages of sends, the one with records last.
+  for (let i = 0; i < 59; i++) await s.sends.put(`weekly.gone-${i}`, { ...data, approvedAt: new Date(APPROVED_AT - 60 + i).toISOString() });
+  for (let i = 0; i < 150; i++) await bringBack(s, campaign, `back-${i}`);
+  s.clock.now += HOUR;
+  await s.run();
+  assert.equal(await records(s, campaign), 150, "not on the first page");
+  await s.run();
+  assert.equal(await records(s, campaign), 50);
+  await s.run();
+  assert.equal(await records(s, campaign), 0);
+  await bringBack(s, campaign);
+  await s.run();
+  await s.run();
+  assert.equal(await records(s, campaign), 1, "resting");
+  s.clock.now += HOUR;
+  await s.run();
+  await s.run();
+  assert.equal(await records(s, campaign), 0);
+  assert.ok(!s.logs.some((line) => line.startsWith("error")), s.logs.join());
+});
+
+test("the records of a send that can still run, or of an earlier build's, are not swept", async () => {
+  const s = await cancelledPartWay();
+  const { id: campaign, data } = await s.send();
+  const { cancelledAt, cancelledDue, ...rest } = data;
+  const counts = { sent: 1, failed: 0, unknown: 0 };
+  const kept = {
+    [campaign]: data,
+    // As a restore of the site's database can leave them: unfinished, whatever else they say.
+    "weekly.paused": { ...rest, status: "paused", counts },
+    "weekly.sending": { ...rest, status: "sending", counts, leaseUntil: s.clock.now + 2 * DAY },
+    "weekly.cancelled": { ...data, counts, cancelledAt: s.clock.now + DAY, cancelledDue: undefined },
+    // Finished by an earlier build: no counts and no date.
+    "weekly.earlier": { ...rest, status: "sent" },
+  };
+  for (const [id, send] of Object.entries(kept)) {
+    await s.sends.put(id, send);
+    await bringBack(s, id);
+  }
+  const before = await s.deliveries.count();
+  await s.run();
+  s.clock.now += HOUR;
+  await s.run();
+  assert.equal(await s.deliveries.count(), before);
+});

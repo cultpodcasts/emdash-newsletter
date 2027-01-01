@@ -286,7 +286,7 @@ export const createPlugin = (options: NewsletterOptions) => {
   - the external database has to be reachable to know which of these it is; if it is not, they are refused too;
   - the scheduled purge still deletes what was never confirmed, in both.
 - **Taking `subscriberStore` away** leaves the external list behind, **including who unsubscribed or bounced**, and the delivery records, and nothing warns of that.
-- **Before restoring the external database from a backup, cancel every unfinished send and do not approve it again.** The restored delivery records do not show who was sent it since the backup.
+- **Before restoring the external database from a backup, cancel every unfinished send and do not approve it again.** The restored delivery records do not show who was sent it since the backup. Records it brings back of sends whose records had been [deleted by age](#after-30-days) are deleted again by the send task.
 - **Do not go back to an earlier build of this plugin while a send is unfinished**: it looks for delivery records only in the site's storage, so it can send people the same round-up again. Cancel every unfinished send first and do not approve it again.
 - **Restoring your site's database to when a send was unfinished can send it twice** if its delivery records have [expired](#after-30-days) since: they are no longer restored with the send. Stop the send task before such a restore, then cancel every send shown as unfinished that had in fact finished, and do not approve it again. The same goes for a send that had been cancelled more than 30 days before: if it is restored as unfinished or without its cancelling time, do not approve it again.
 - **While the external database is not in use** (`subscriberStore` taken away, or subscribers in both), the delivery records in it are not expired or counted; a finished send keeps its due date for when it is back.
@@ -377,6 +377,8 @@ The unsubscribe is recorded first and does not depend on this. The request itsel
 Every delivery record of a round-up is deleted **30 days after it has finished sending** (status "Finished") or **30 days after it is cancelled**, whether or not anyone has unsubscribed. The counts of sent, failed and outcome not known are saved on the send first, so the Round-up page still shows them; they name nobody. A finished send can never be approved or run again, so deleting its records cannot send anyone a second copy.
 
 A cancelled send can be approved again for 30 days. After that approving that post for that newsletter is refused, the preview says why, and the send task marks the send ("Cancelled, cannot be sent again") before it deletes the first record. A send cancelled under an earlier build of this plugin has no cancelling time recorded: its 30 days start when the send task first sees it.
+
+A **restore of the database that holds the records** can bring deleted ones back, so the send task also looks through the sends whose records are already deleted and deletes any it finds: 50 sends and at most 100 records a run, in runs that have nothing else to do, then again an hour later. Records of a send that can still run are left.
 
 A round-up that is sending or paused has not finished. **The records of a paused send are kept with no set time limit**, with their times unless that person [unsubscribes](#delivery-records) or is [erased](#one-persons-data).
 

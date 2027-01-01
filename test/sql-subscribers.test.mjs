@@ -678,3 +678,25 @@ test("plugin on libSQL: while the subscriber database is not in use, a send's du
   assert.equal((await s.send()).recordsDue, undefined);
   assert.equal(await store.records.deliveries.count(), 0);
 });
+
+test("plugin on libSQL: records brought back to a send whose records were deleted are deleted again", async () => {
+  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const s = await site(store);
+  await s.subscribe(EMAIL);
+  await s.approve();
+  await s.run("send-roundup");
+  await s.run("send-roundup");
+  assert.equal((await s.send()).status, "sent");
+  const { items } = await store.records.deliveries.query({ limit: 10 });
+  assert.equal(items.length, 1);
+  s.clock.now += 30 * 24 * 60 * 60_000;
+  await s.run("send-roundup");
+  assert.equal(await store.records.deliveries.count(), 0);
+  assert.equal((await s.send()).recordsDue, undefined);
+  // As restoring that database to before the deletion would.
+  await store.records.deliveries.insertMany(items);
+  s.clock.now += 60 * 60_000;
+  await s.run("send-roundup");
+  assert.equal(await store.records.deliveries.count(), 0);
+  assert.equal(s.fake.sent.filter(({ message }) => message.newsletter).length, 1);
+});
