@@ -308,7 +308,13 @@ function collection(execute: Execute, { hints, number }: Database, table: Table)
  * each create them, which `IF NOT EXISTS` allows (Postgres can still fail one of them, saying it is
  * there already).
  */
-function prepared(database: Database, timeoutMs: number, names: string[], create: (run: Execute) => Promise<void>): Execute {
+function prepared(
+  database: Database,
+  timeoutMs: number,
+  names: string[],
+  create: (run: Execute) => Promise<void>,
+  check?: (run: Execute) => Promise<void>,
+): Execute {
   const run = async (sql: string, args: Value[] = []) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
@@ -327,6 +333,7 @@ function prepared(database: Database, timeoutMs: number, names: string[], create
   let ready = false;
   return async (sql, args) => {
     if (!ready) {
+      await check?.(run);
       const [row] = (await run(database.existing(names.length), names)).rows;
       if (Number(row!["total"]) < names.length) await create(run);
       ready = true;
@@ -335,14 +342,18 @@ function prepared(database: Database, timeoutMs: number, names: string[], create
   };
 }
 
+function checkFacts(facts: (string | undefined)[]) {
+  if (facts.some((fact) => fact !== undefined && !fact.trim())) {
+    throw new Error("newsletter-sql: privacy facts must be text, or left out");
+  }
+}
+
 /** The store on one kind of database. */
 function subscriberStore(
   database: Database,
   { dataLocation, backupRetention, timeoutMs = 10_000 }: SqlStoreOptions,
 ): ExternalSubscriberStore {
-  for (const fact of [dataLocation, backupRetention]) {
-    if (fact !== undefined && !fact.trim()) throw new Error("newsletter-sql: privacy facts must be text, or left out");
-  }
+  checkFacts([dataLocation, backupRetention]);
 
   const execute = prepared(database, timeoutMs, SCHEMA_NAMES, async (run) => {
     for (const statement of database.schema) {
@@ -426,26 +437,46 @@ export function postgresSubscriberStore(client: PostgresClient, options: SqlStor
 }
 
 const RECORD = "newsletter_restore_record";
+const MARKS = "newsletter_restore_mark";
 /** What a database holding the list has: its own tables, or EmDash's plugin storage. */
 const LIST_TABLES = [SUBSCRIBERS.name, "_plugin_storage"];
 const KEY = "at, subscriber, kind, newsletter";
 
+export interface RestoreRecordOptions {
+  /** Where the database is held, for the privacy text. Give only what you have checked. */
+  dataLocation?: string;
+  /** How long its backups are kept, for the privacy text. Give only what you have checked. */
+  backupRetention?: string;
+  /** How long to wait for one statement. Defaults to 10 seconds. */
+  timeoutMs?: number;
+}
+
 /** The record on one kind of database. "" stands for every newsletter, which no id can be. */
-function restoreRecord(database: Database, { timeoutMs = 10_000 }: { timeoutMs?: number }): RestoreRecord {
+function restoreRecord(database: Database, { dataLocation, backupRetention, timeoutMs = 10_000 }: RestoreRecordOptions): RestoreRecord {
+  checkFacts([dataLocation, backupRetention]);
   const text = database.hints ? "TEXT" : 'TEXT COLLATE "C"';
-  const execute = prepared(database, timeoutMs, [RECORD, `${RECORD}_at`], async (run) => {
-    const [row] = (await run(database.existing(LIST_TABLES.length), LIST_TABLES)).rows;
-    // Restoring that database would take the record back with the list.
-    if (Number(row!["total"])) throw new Error("newsletter-sql: the restore record needs a database of its own");
-    for (const statement of [
-      `CREATE TABLE IF NOT EXISTS ${RECORD} (subscriber ${text} NOT NULL, kind ${text} NOT NULL, newsletter ${text} NOT NULL, at ${text} NOT NULL, key_id ${text} NOT NULL, PRIMARY KEY (subscriber, kind, newsletter))`,
-      `CREATE INDEX IF NOT EXISTS ${RECORD}_at ON ${RECORD} (${KEY})`,
-    ]) {
-      await run(statement).catch((error: unknown) => {
-        if (!database.createdElsewhere(error)) throw error;
-      });
-    }
-  });
+  const execute = prepared(
+    database,
+    timeoutMs,
+    [RECORD, `${RECORD}_at`, MARKS],
+    async (run) => {
+      for (const statement of [
+        `CREATE TABLE IF NOT EXISTS ${RECORD} (subscriber ${text} NOT NULL, kind ${text} NOT NULL, newsletter ${text} NOT NULL, at ${text} NOT NULL, key_id ${text} NOT NULL, PRIMARY KEY (subscriber, kind, newsletter))`,
+        `CREATE INDEX IF NOT EXISTS ${RECORD}_at ON ${RECORD} (${KEY})`,
+        `CREATE TABLE IF NOT EXISTS ${MARKS} (id ${text} PRIMARY KEY, mark ${text} NOT NULL)`,
+      ]) {
+        await run(statement).catch((error: unknown) => {
+          if (!database.createdElsewhere(error)) throw error;
+        });
+      }
+    },
+    // Asked on every first use, not only when creating: the list may have been put there since.
+    async (run) => {
+      const [row] = (await run(database.existing(LIST_TABLES.length), LIST_TABLES)).rows;
+      // Restoring that database would take the record back with the list.
+      if (Number(row!["total"])) throw new Error("newsletter-sql: the restore record needs a database of its own");
+    },
+  );
 
   const entries = (rows: ReadonlyArray<Record<string, unknown>>): RestoreEntry[] =>
     rows.map((row) => ({
@@ -458,6 +489,14 @@ function restoreRecord(database: Database, { timeoutMs = 10_000 }: { timeoutMs?:
   const select = `SELECT subscriber, kind, newsletter, at, key_id FROM ${RECORD}`;
 
   return {
+    privacyFacts: { ...(dataLocation ? { dataLocation } : {}), ...(backupRetention ? { backupRetention } : {}) },
+    async mark() {
+      const [found] = (await execute(`SELECT mark FROM ${MARKS} WHERE id = ?`, ["latest"])).rows;
+      return found ? String(found["mark"]) : null;
+    },
+    async setMark(mark) {
+      await execute(`INSERT INTO ${MARKS} (id, mark) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET mark = excluded.mark`, ["latest", mark]);
+    },
     async add({ subscriber, keyId, kind, newsletter, at }) {
       await execute(
         `INSERT INTO ${RECORD} (subscriber, kind, newsletter, at, key_id) VALUES (?, ?, ?, ?, ?) ` +
@@ -494,15 +533,15 @@ function restoreRecord(database: Database, { timeoutMs = 10_000 }: { timeoutMs?:
 }
 
 /** The record kept for restores. Give each a database of its own, never the one that holds the list. */
-export function libsqlRestoreRecord(client: SqlClient, options: { timeoutMs?: number } = {}): RestoreRecord {
+export function libsqlRestoreRecord(client: SqlClient, options: RestoreRecordOptions = {}): RestoreRecord {
   return restoreRecord(libsql(client), options);
 }
 
-export function postgresRestoreRecord(client: PostgresClient, options: { timeoutMs?: number } = {}): RestoreRecord {
+export function postgresRestoreRecord(client: PostgresClient, options: RestoreRecordOptions = {}): RestoreRecord {
   return restoreRecord(postgres(client), options);
 }
 
-export function d1RestoreRecord(binding: D1Client, options: { timeoutMs?: number } = {}): RestoreRecord {
+export function d1RestoreRecord(binding: D1Client, options: RestoreRecordOptions = {}): RestoreRecord {
   if (typeof binding?.prepare !== "function") throw new Error("newsletter-sql: a D1 binding is needed");
   const database = inSqlite(async (sql, args = []) => {
     const { results, meta } = await binding.prepare(sql).bind(...args).all();

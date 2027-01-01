@@ -17,7 +17,7 @@ import type { PluginContext, StorageCollection } from "emdash";
 import type { DeliveryRecords } from "./delivery-records.js";
 import { LEASE_MS, neverRunsAgain, type Delivery, type Send } from "./send.js";
 import { errorName } from "./signup.js";
-import type { SubscriberProvider } from "./subscriber-provider.js";
+import { unavailable, type SubscriberProvider } from "./subscriber-provider.js";
 
 const PAGE_SIZE = 50;
 /**
@@ -303,6 +303,29 @@ export async function forgetDeliveries(
       failed(ctx, error);
     }
   }
+}
+
+/**
+ * Queues what {@link forgetDeliveries} does, for the send task to do within its own limits: two
+ * queries, whatever there is to delete. Records timed after `before` are left.
+ */
+export async function queueCleanup(
+  { cleanups }: DeliveryRecords,
+  subscriber: string,
+  newsletter: string | null,
+  before: string,
+  now: number,
+  erase: boolean,
+): Promise<void> {
+  const key = `${subscriber}/${newsletter ?? "_all"}`;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const current = await cleanups.getVersioned(key);
+    const held = current?.value;
+    const cleanup: Cleanup = { subscriber, newsletter, before: held && held.before > before ? held.before : before, due: now };
+    if (erase || held?.erase) cleanup.erase = true;
+    if ((await cleanups.compareAndSet(key, current?.revision ?? null, cleanup)).applied) return;
+  }
+  throw unavailable();
 }
 
 /** {@link forgetDeliveries} for every reference an address can have, from all newsletters. */

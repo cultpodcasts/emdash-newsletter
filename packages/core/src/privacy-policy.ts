@@ -67,8 +67,8 @@ const names = (all: string[]) => (all.length < 2 ? all.join("") : `${all.slice(0
 export interface PolicyFacts {
   options: ResolvedOptions;
   subscribers: SubscriberFacts;
-  /** Whether unsubscribes and erasures are also recorded elsewhere, for restores. */
-  restoreRecord?: boolean;
+  /** Set when unsubscribes and erasures are also recorded elsewhere, for restores: what is known of where. */
+  restoreRecord?: { dataLocation?: string; backupRetention?: string };
   /** The transport that sends, or none while none is chosen. */
   email?: { id: string; name: string; facts: TransportPrivacyFacts; reports: boolean };
 }
@@ -179,6 +179,8 @@ export function policySections({ options, subscribers, restoreRecord, email }: P
           backups.filter(Boolean).join(" "),
           !!restoreRecord &&
             `So that it can be done again after a backup is restored, we also note in a separate database each unsubscribe, erasure, and report that an address cannot receive email or that a message was spam: the code calculated from your address, a label for the secret key used, which of these it was, the newsletter if only one, and the date, but not your address. A note is deleted after ${RESTORE_KEPT_DAYS} days; this may not happen at once.`,
+          restoreRecord?.dataLocation && `That separate database is held in ${restoreRecord.dataLocation}.`,
+          restoreRecord?.backupRetention && `Backups of it are kept for ${restoreRecord.backupRetention}.`,
         ),
         {
           ...paragraph(
@@ -226,7 +228,7 @@ async function factsFor(ctx: PluginContext, config: SignupConfig): Promise<Polic
   const facts: PolicyFacts = {
     options: config.options,
     subscribers: await config.subscriberFacts(ctx),
-    ...(config.restoreRecord ? { restoreRecord: true } : {}),
+    ...(config.restoreRecord ? { restoreRecord: config.restoreRecord.privacyFacts ?? {} } : {}),
   };
   const transport = await chosenTransport(ctx, config);
   if (!transport) return facts;

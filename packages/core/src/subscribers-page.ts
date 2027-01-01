@@ -14,7 +14,7 @@ import type { DeliveryRecords } from "./delivery-records.js";
 import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
 import type { ResolvedOptions } from "./options.js";
 import { retentionStatements } from "./privacy-policy.js";
-import { recordAddress } from "./restore-record.js";
+import { markChange, recordAddress, type RestoreKind } from "./restore-record.js";
 import { cleanupsWaiting, eraseAll, forgetAddress, roundupsSentTo, type Erased } from "./person.js";
 import { DELIVERY_KEPT_DAYS } from "./send.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
@@ -196,6 +196,32 @@ async function download(
   };
 }
 
+/**
+ * Records ahead of the change, so that one stopped part way is still in the record. False if it could
+ * not be recorded, which does not stop the change.
+ */
+async function recorded(
+  ctx: RouteContext,
+  config: SignupConfig,
+  vaults: Vault[],
+  address: string,
+  kinds: RestoreKind[],
+): Promise<boolean> {
+  try {
+    for (const kind of kinds) await recordAddress(ctx, config, vaults, address, kind);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Changes the mark, once the list has been changed. False if it could not. */
+const marked = (ctx: RouteContext, config: SignupConfig) =>
+  markChange(ctx, config).then(
+    () => true,
+    () => false,
+  );
+
 /** Done on this site, but not in the record that a restore needs. */
 const NOT_RECORDED = "but not recorded for restores, as that database could not be reached";
 
@@ -212,20 +238,17 @@ async function erase(
   // Off the list first, so that no batch takes them up afterwards. An address the list does not
   // hold is not recorded.
   const held = (await subscribers.held(address)).length > 0;
+  // Nothing is written about an address that was never on the list. "unsubscribe" is what keeps them
+  // unemailed; "erase" also takes their delivery records.
+  const known = (await subscribers.stored(address)).some(({ record }) => record);
+  const written = !known || (await recorded(ctx, config, vaults, address, held ? ["unsubscribe", "erase"] : ["erase"]));
   if (held) await subscribers.suppress(address, "unsubscribe");
   const references = (await subscribers.stored(address)).map(({ subscriber }) => subscriber);
   const erased: Erased = await eraseAll(ctx, records, references, now);
   const { deleted, kept, busy, moving } = erased;
   // Never the address, or its hash.
   if (held || deleted || kept) ctx.log.info("newsletter subscriber data erased", { user: ctx.user?.id ?? null });
-  let unrecorded = false;
-  try {
-    // "unsubscribe" is what keeps them unemailed; "erase" also takes their delivery records.
-    if (held) await recordAddress(ctx, config, vaults, address, "unsubscribe");
-    await recordAddress(ctx, config, vaults, address, "erase");
-  } catch {
-    unrecorded = true;
-  }
+  const unrecorded = !written || (known && !(await marked(ctx, config)));
   const page = await detail(subscribers, options, address);
   if (unrecorded) {
     return { ...page, toast: { type: "error", message: `Erased here, ${NOT_RECORDED}. Erase again.` } };
@@ -333,13 +356,12 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
       // Only what is held is removed: this must not record an address nobody signed up with.
       const held = (await subscribers.held(address)).length > 0;
       if (held) {
+        const written = await recorded(ctx, config, vaults, address, ["unsubscribe"]);
         await subscribers.suppress(address, "unsubscribe");
         // Never the address, or its hash.
         ctx.log.info("newsletter subscriber removed", { user: ctx.user?.id ?? null });
         await forgetAddress(ctx, config.records(ctx), subscribers, address, config.now());
-        try {
-          await recordAddress(ctx, config, vaults, address, "unsubscribe");
-        } catch {
+        if (!written || !(await marked(ctx, config))) {
           const message = `Removed, ${NOT_RECORDED}. Use Erase their data on this address to record it.`;
           return { ...(await detail(subscribers, config.options, address)), toast: { type: "error", message } };
         }

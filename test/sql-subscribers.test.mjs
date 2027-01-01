@@ -772,6 +772,14 @@ const PEOPLE = {
   stays: "stays@example.org",
 };
 
+/** Presses the admin's button until the whole record has been applied. */
+async function reapplyAll(s) {
+  for (let press = 0; press < 20; press++) {
+    if (/That was the last of them/.test((await s.asAdmin("reapply", {})).toast.message)) return;
+  }
+  assert.fail("the record was never finished");
+}
+
 /** Everyone subscribed to both, a backup taken, and then each does their thing. */
 async function beforeAndAfterBackup(options) {
   const s = await recorded(options);
@@ -804,8 +812,7 @@ test("plugin on libSQL: after a restore, re-applying the record undoes nothing d
   const byToken = await s.suppressions("page_load");
   assert.match(JSON.stringify(byToken.blocks), /Signed-in admins only/, "a token cannot re-apply");
 
-  const done = await s.asAdmin("reapply", {});
-  assert.match(done.toast.message, /That was the last of them/);
+  await reapplyAll(s);
   for (const email of [PEOPLE.left, PEOPLE.erased, PEOPLE.removed, PEOPLE.back]) {
     assert.equal((await s.held(email)).status, "unsubscribed", email);
     assert.equal((await s.held(email)).email, undefined, email);
@@ -813,21 +820,65 @@ test("plugin on libSQL: after a restore, re-applying the record undoes nothing d
   assert.deepEqual(await s.newslettersOf(PEOPLE.partial), ["daily"]);
   assert.deepEqual(await s.newslettersOf(PEOPLE.stays), ["daily", "weekly"]);
   assert.match((await s.asAdmin("reapply", {})).toast.message, / 0 changed/);
+  await reapplyAll(s);
 
   s.clock.now += 60 * 60_000;
   await s.subscribeTo(PEOPLE.back, ["weekly"]);
-  await s.asAdmin("reapply", {});
+  await reapplyAll(s);
   assert.deepEqual(await s.newslettersOf(PEOPLE.back), ["weekly"], "confirmed since, so it stays");
 });
 
-test("plugin on libSQL: a restored list is not sent to anyone the record names, even if nobody re-applied it", async () => {
-  const s = await beforeAndAfterBackup({ ...TWO, sendBatchSize: 10 });
+test("plugin on libSQL: a restored list is caught up by itself before anything is sent, even to those no batch holds", async () => {
+  const s = await beforeAndAfterBackup({ ...TWO, sendBatchSize: 2 });
   s.restore();
   s.fake.sent.length = 0;
   await s.approve();
-  for (let n = 0; n < 4; n++) await s.run("send-roundup");
-  assert.deepEqual(s.fake.sent.map(({ message }) => message.to).sort(), [PEOPLE.stays]);
+  await s.run("send-roundup");
+  assert.equal(s.fake.sent.length, 0, "not while there is more of the record to apply");
+  assert.match((await s.send()).problem, /older than the record/);
+  // Long after the entries would have been deleted, none is until all are applied.
+  s.clock.now += 40 * DAY;
+  await s.run("purge-unconfirmed");
+  assert.ok((await s.entries()).length >= 6);
+  for (let n = 0; n < 15; n++) await s.run("send-roundup");
+  assert.deepEqual(s.fake.sent.map(({ message }) => message.to), [PEOPLE.stays]);
   assert.equal((await s.send()).status, "sent");
+  assert.equal((await s.held(PEOPLE.erased)).email, undefined);
+  await s.run("purge-unconfirmed");
+  assert.deepEqual(await s.entries(), []);
+});
+
+test("plugin on libSQL: with nothing to send, the scheduled tasks catch a restored list up, pending signups too", async () => {
+  const s = await recorded();
+  assert.ok((await s.invoke("signup", { email: PEOPLE.erased, newsletters: ["weekly"] })).success);
+  const [, token] = s.fake.sent.at(-1).message.text.match(/token=([A-Za-z0-9_-]{43})/);
+  const restore = await s.backUp();
+  await s.person("erase", PEOPLE.erased);
+  restore();
+  assert.equal((await s.held(PEOPLE.erased)).status, "pending");
+  await s.run("purge-unconfirmed");
+  assert.equal((await s.held(PEOPLE.erased)).status, "unsubscribed");
+  const result = await s.invoke("confirm", { entries: [{ name: "token", kind: "text", value: token }] });
+  assert.match(new Headers(result.data.headers).get("location"), /result=invalid-link/);
+});
+
+test("plugin on libSQL: a signup on a restored list is checked against the record first", async () => {
+  const s = await recorded(TWO, { webhook: async () => [{ address: "bounced@example.org", type: "bounce" }] });
+  await s.subscribeTo("bounced@example.org", ["weekly"]);
+  const restore = await s.backUp();
+  await s.invoke("email-events", new Uint8Array(), "POST", "?transport=fake");
+  restore();
+  s.fake.sent.length = 0;
+  s.clock.now += DAY;
+  assert.ok((await s.invoke("signup", { email: "bounced@example.org", newsletters: ["daily"] })).success);
+  assert.equal(s.fake.sent.length, 0);
+  assert.equal((await s.held("bounced@example.org")).reason, "bounce");
+});
+
+test("plugin on libSQL: erasing an address that was never on the list writes nothing about it", async () => {
+  const s = await recorded();
+  assert.match((await s.person("erase", "never@example.org")).toast.message, /nothing to erase/);
+  assert.deepEqual(await s.entries(), []);
 });
 
 test("plugin on libSQL: a send waits while the record cannot be read, and an unsubscribe says it failed", async () => {
@@ -835,7 +886,9 @@ test("plugin on libSQL: a send waits while the record cannot be read, and an uns
   const record = restoreRecord(connect(fileUrl()));
   let down = false;
   const failing = Object.fromEntries(
-    Object.entries(record).map(([name, work]) => [name, (...args) => (down ? Promise.reject(new Error("secret")) : work(...args))]),
+    Object.entries(record)
+      .filter(([, work]) => typeof work === "function")
+      .map(([name, work]) => [name, (...args) => (down ? Promise.reject(new Error("secret")) : work(...args))]),
   );
   const s = await site(list.store, {}, { restoreRecord: failing });
   await s.subscribe(EMAIL);
@@ -847,6 +900,7 @@ test("plugin on libSQL: a send waits while the record cannot be read, and an uns
   await s.run("send-roundup");
   assert.equal(s.fake.sent.length, 0);
   assert.match((await s.send()).problem, /record of unsubscribes could not be applied/);
+  assert.equal((await s.signup("new@example.org")).status, 503);
 
   const vaults = await openVaults();
   const site_ = { url: (path) => SITE + path, pagePath: "/newsletter" };
@@ -868,7 +922,7 @@ test("plugin on libSQL: a reported address is recorded, lifting it forgets that,
   assert.deepEqual(await s.kindsOf("bounced@example.org"), ["bounce/all"]);
   restore();
   assert.equal(await s.held("bounced@example.org"), null);
-  await s.asAdmin("reapply", {});
+  await reapplyAll(s);
   assert.equal((await s.held("bounced@example.org")).reason, "bounce");
 
   await s.asAdmin("lift", { address: "bounced@example.org" });
@@ -880,7 +934,7 @@ test("plugin on libSQL: a reported address is recorded, lifting it forgets that,
   const vaults = await openVaults();
   const old = { subscriber: await idOf("bounced@example.org"), keyId: vaults[0].keyId, kind: "bounce", newsletter: null };
   await s.record.add({ ...old, at: "2029-12-31T00:00:00.000Z" });
-  await s.asAdmin("reapply", {});
+  await reapplyAll(s);
   assert.deepEqual(await s.newslettersOf("bounced@example.org"), ["weekly"]);
   await s.record.remove([old.subscriber], ["bounce"]);
 
@@ -902,6 +956,10 @@ test("libSQL: the record is refused a database that holds the list", async () =>
 
 /** What every restore record must do. */
 async function recordContract(record) {
+  assert.equal(await record.mark(), null);
+  await record.setMark("one");
+  await record.setMark("two");
+  assert.equal(await record.mark(), "two");
   const entry = (subscriber, at, more = {}) => ({ subscriber, keyId: "k", kind: "unsubscribe", newsletter: null, at, ...more });
   await record.add(entry("a", "2030-01-02T00:00:00.000Z"));
   await record.add(entry("a", "2030-01-01T00:00:00.000Z"));
@@ -924,6 +982,13 @@ async function recordContract(record) {
   await record.removeBefore("2030-01-02T00:00:00.000Z");
   assert.deepEqual((await record.page(10)).items.map(({ subscriber }) => subscriber), ["a", "c"]);
 }
+
+test("libSQL: a record used before the list reaches the same database is refused at its next first use", async () => {
+  const url = fileUrl();
+  await restoreRecord(connect(url)).removeBefore("2030-01-01");
+  await subscriberStore(connect(url)).count();
+  await assert.rejects(restoreRecord(connect(url)).removeBefore("2030-01-01"), /database of its own/);
+});
 
 test("libSQL: the record keeps one entry each, pages through them and deletes them", async () => {
   await recordContract(restoreRecord(connect(fileUrl())));

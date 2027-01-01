@@ -34,7 +34,7 @@ import { loadSender, senderLine, WITHDRAWAL } from "./sender.js";
 import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
 import { externalList, type ExternalSubscriberStore } from "./external-store.js";
 import { siteRecords } from "./delivery-records.js";
-import { expireRecord, type RestoreRecord } from "./restore-record.js";
+import { applyToAddress, catchUp, expireRecord, type RestoreRecord } from "./restore-record.js";
 import { currentPolicy, POLICY_INDEXES, policyVersion } from "./privacy-policy.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter";
@@ -183,15 +183,19 @@ export function createNewsletterPlugin(
     subscribers: (ctx, request) => {
       const outside = external(ctx);
       const list = builtinSubscribers(outside?.records ?? storeFor(ctx), resolved, { now, ...request });
-      if (!outside) return list;
+      if (!outside && !restoreRecord) return list;
       return {
         ...list,
         async signup(input) {
-          await outside.requireExternal();
+          await outside?.requireExternal();
+          // A restored list may not know of a bounce or an unsubscribe yet.
+          await applyToAddress(ctx, config, request?.vaults ?? [], input.email);
           return list.signup(input);
         },
         async confirm(token) {
-          await outside.requireExternal();
+          await outside?.requireExternal();
+          // A link on a restored list may be to something ended since.
+          if (!(await catchUp(ctx, config)).done) throw unavailable();
           return list.confirm(token);
         },
       };
@@ -287,6 +291,8 @@ export function createNewsletterPlugin(
             const records = config.records(ctx);
             // Nothing else until all are where they belong, or some would be missed.
             if (!(await records.settled(config.now(), MOVE_PAGES))) return;
+            // A restored list is caught up with the record even with nothing to send.
+            if ((await catchUp(ctx, config)).read) return;
             if (!(await runCleanups(ctx, records, config.now()))) await expireDeliveries(ctx, records, config.now());
           }
         },
