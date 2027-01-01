@@ -14,11 +14,12 @@ import type { DeliveryRecords } from "./delivery-records.js";
 import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
 import type { ResolvedOptions } from "./options.js";
 import { retentionStatements } from "./privacy-policy.js";
+import { recordAddress, type RestoreKind } from "./restore-record.js";
 import { cleanupsWaiting, eraseAll, forgetAddress, roundupsSentTo, type Erased } from "./person.js";
 import { DELIVERY_KEPT_DAYS } from "./send.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
 import type { Counts, Held, SubscriberProvider } from "./subscriber-provider.js";
-import { openVaults } from "./vault.js";
+import { openVaults, type Vault } from "./vault.js";
 
 export const SUBSCRIBERS_PAGE = { path: "/subscribers", label: "Subscribers" };
 
@@ -170,6 +171,7 @@ async function download(
       exportedAt: new Date(now).toISOString(),
       notEmailed,
       list: stored.flatMap(({ record }) => (record ? [record] : [])),
+      ...(config.restoreRecord ? { restoreRecord: await config.restoreRecord.find(references) } : {}),
       roundups: await roundupsSentTo(ctx, records, references),
       deletionsWaiting: await cleanupsWaiting(records, references),
       retention: await retentionStatements(ctx, config),
@@ -194,17 +196,45 @@ async function download(
   };
 }
 
+/**
+ * Records ahead of the change, so that one stopped part way is still in the record. False if it could
+ * not be recorded, which does not stop the change.
+ */
+async function recorded(
+  ctx: RouteContext,
+  config: SignupConfig,
+  vaults: Vault[],
+  address: string,
+  kinds: RestoreKind[],
+): Promise<boolean> {
+  try {
+    for (const kind of kinds) await recordAddress(ctx, config, vaults, address, kind);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Done on this site, but not in the record that a restore needs. */
+const NOT_RECORDED = "but not recorded for restores, as that database could not be reached";
+
 async function erase(
   ctx: RouteContext,
-  records: DeliveryRecords,
+  config: SignupConfig,
   subscribers: SubscriberProvider,
-  options: ResolvedOptions,
+  vaults: Vault[],
   address: string,
-  now: number,
 ): Promise<Response> {
+  const records = config.records(ctx);
+  const { options } = config;
+  const now = config.now();
   // Off the list first, so that no batch takes them up afterwards. An address the list does not
   // hold is not recorded.
   const held = (await subscribers.held(address)).length > 0;
+  // Nothing is written about an address that was never on the list. "unsubscribe" is what keeps them
+  // unemailed; "erase" also takes their delivery records.
+  const known = (await subscribers.stored(address)).some(({ record }) => record);
+  const written = !known || (await recorded(ctx, config, vaults, address, held ? ["unsubscribe", "erase"] : ["erase"]));
   if (held) await subscribers.suppress(address, "unsubscribe");
   const references = (await subscribers.stored(address)).map(({ subscriber }) => subscriber);
   const erased: Erased = await eraseAll(ctx, records, references, now);
@@ -212,6 +242,9 @@ async function erase(
   // Never the address, or its hash.
   if (held || deleted || kept) ctx.log.info("newsletter subscriber data erased", { user: ctx.user?.id ?? null });
   const page = await detail(subscribers, options, address);
+  if (!written) {
+    return { ...page, toast: { type: "error", message: `Erased here, ${NOT_RECORDED}. Erase again.` } };
+  }
   if (moving) {
     const message = "Partly erased: delivery records are still being moved. Erase again in a few minutes.";
     return { ...page, toast: { type: "error", message } };
@@ -309,16 +342,21 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
         return page;
       }
       if (action === "erase") {
-        return await erase(ctx, config.records(ctx), subscribers, config.options, address, config.now());
+        return await erase(ctx, config, subscribers, vaults, address);
       }
       if (action !== "remove") return await detail(subscribers, config.options, address);
       // Only what is held is removed: this must not record an address nobody signed up with.
       const held = (await subscribers.held(address)).length > 0;
       if (held) {
+        const written = await recorded(ctx, config, vaults, address, ["unsubscribe"]);
         await subscribers.suppress(address, "unsubscribe");
         // Never the address, or its hash.
         ctx.log.info("newsletter subscriber removed", { user: ctx.user?.id ?? null });
         await forgetAddress(ctx, config.records(ctx), subscribers, address, config.now());
+        if (!written) {
+          const message = `Removed, ${NOT_RECORDED}. Use Erase their data on this address to record it.`;
+          return { ...(await detail(subscribers, config.options, address)), toast: { type: "error", message } };
+        }
       }
       return {
         ...(await list(subscribers, config.options)),

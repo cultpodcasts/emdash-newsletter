@@ -51,7 +51,7 @@ The codes start the names of the tests in [`test/privacy-rules.test.mjs`](../tes
 - A data processing agreement with each email service and database host, and their own retention.
 - Where data is held and the lawfulness of international transfers (GDPR chapter V).
 - A lawful basis statement, the list of rights and the right to complain in the site's policy (GDPR art. 13): the plugin's text does not claim to give them.
-- Database backups: kept at most 30 days, and erasures and unsubscribes applied again after a restore, before anything is sent (#301). Both are the site's operations.
+- Database backups: kept at most 30 days, and erasures and unsubscribes applied again after a restore, before anything is sent (#301). The plugin can [record them for that](../README.md#record-for-restores) ([#357](https://github.com/cultpodcasts/freedomtimes/issues/357), tested in `test/sql-subscribers.test.mjs` against local SQLite and Postgres); giving it the database, keeping it apart and restoring are the site's operations.
 - That a request for access or erasure really is from that person, checked as the privacy text says, and that it is answered in time.
 - That the countries and safeguard a site names for transfers are complete and correct.
 - Breach detection and notification (GDPR art. 33, 34), records of processing, and any registration with a regulator.

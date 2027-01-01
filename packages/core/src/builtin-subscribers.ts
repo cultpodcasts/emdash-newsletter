@@ -135,7 +135,14 @@ export function builtinSubscribers(
     }
   };
 
-  return {
+  /** Of one subscriber's newsletters, which were asked for or confirmed no later than `at`. */
+  const heldBefore = ({ subscriptions, pending }: Subscriber, at: string) => {
+    const ids = [...new Set([...Object.keys(subscriptions), ...Object.keys(pending)])];
+    const older = ids.filter((id) => (subscriptions[id]?.confirmedAt ?? pending[id]!.requestedAt) <= at);
+    return { older, all: older.length === ids.length };
+  };
+
+  const provider: SubscriberProvider = {
     privacyFacts: { heldIn: "We keep the mailing list ourselves, in this website's own database." },
 
     isUsedToken,
@@ -408,5 +415,55 @@ export function builtinSubscribers(
     async purge(limits) {
       await purgeExpiredSignups(subscribers, now(), limits);
     },
+
+    async holderOf(token) {
+      if (!TOKEN_PATTERN.test(token)) return undefined;
+      return (await subscribers.query({ where: { tokenHash: await sha256(token) }, limit: 1 })).items[0]?.id;
+    },
+
+    async keyIdOf(id) {
+      return (await subscribers.getVersioned(id))?.value.keyId;
+    },
+
+    async reapply({ subscriber: id, keyId, kind, newsletter, at }) {
+      const current = await subscribers.getVersioned(id);
+      const record = current?.value;
+      // Someone who asked for a signup after unsubscribing or being erased keeps it.
+      const askedSince = (pending: Record<string, ConsentRequest> = {}) =>
+        Object.values(pending).some(({ requestedAt }) => requestedAt > at);
+      if (kind === "bounce" || kind === "complaint") {
+        // A signup or confirmation since can only be after an admin lifted it.
+        const confirmed = record && record.status !== "unsubscribed" ? Object.values(record.subscriptions) : [];
+        if (askedSince(record?.pending) || confirmed.some(({ confirmedAt }) => confirmedAt > at)) return false;
+        // Without its key there is no record to make.
+        if (!record && !keyId) return false;
+        if (record?.status === "unsubscribed" && record.reason && record.email === undefined) return false;
+        await suppressAt(id, record?.keyId ?? keyId, kind, true);
+        return true;
+      }
+      if (!record) {
+        // Not to be emailed, as it was left. An erasure of someone not held records nothing.
+        if (kind !== "unsubscribe" || newsletter !== null || !keyId) return false;
+        return (await subscribers.compareAndSet(id, null, bare(keyId, undefined, true))).applied;
+      }
+      if (record.status === "unsubscribed") {
+        if (newsletter !== null || record.email === undefined || askedSince(record.pending)) return false;
+        await provider.unsubscribe(id, null);
+        return true;
+      }
+      const { older, all } = heldBefore(record, at);
+      if (newsletter !== null) {
+        if (!older.includes(newsletter)) return false;
+        await provider.unsubscribe(id, newsletter);
+        return true;
+      }
+      if (all) {
+        await provider.unsubscribe(id, null);
+        return true;
+      }
+      for (const held of older) await provider.unsubscribe(id, held);
+      return older.length > 0;
+    },
   };
+  return provider;
 }

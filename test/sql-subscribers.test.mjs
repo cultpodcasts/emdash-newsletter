@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { after, test as nodeTest } from "node:test";
 import { createNewsletterPlugin, PLUGIN_ID } from "@cultpodcasts/emdash-newsletter";
+import { d1RestoreRecord } from "@cultpodcasts/emdash-newsletter-sql";
 import { createFakeTransport } from "@cultpodcasts/emdash-newsletter/testing";
 import { ContentRepository, PluginManager, SchemaRegistry } from "emdash";
 import { runMigrations } from "emdash/db";
@@ -23,7 +24,7 @@ const EMAIL = "reader@example.org";
 // A throwaway key, made for this run.
 process.env.EMDASH_ENCRYPTION_KEY = `emdash_enc_v1_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}`;
 
-const { NAME, subscriberStore, connect, fileUrl, stored, close } = await backend();
+const { NAME, subscriberStore, restoreRecord, connect, fileUrl, stored, close } = await backend();
 after(close);
 const test = (title, body) => nodeTest(title.replace("libSQL", NAME), body);
 
@@ -142,8 +143,8 @@ const block = (text) => ({
 });
 
 /** The plugin on a libSQL list, in a site with its own in-memory database. */
-async function site(subscriberStore, options) {
-  const fake = createFakeTransport();
+async function site(subscriberStore, options, more = {}, transport = {}) {
+  const fake = createFakeTransport(transport);
   const clock = { now: Date.parse("2030-01-01T00:00:00Z") };
   const logs = [];
   const scheduled = [];
@@ -160,7 +161,7 @@ async function site(subscriberStore, options) {
     data: { title: "Weekly summary", content: [block("The first words")] },
     publishedAt: "2030-01-01T00:00:00.000Z",
   });
-  const plugin = createNewsletterPlugin(options, { transports: [fake], now: () => clock.now, subscriberStore });
+  const plugin = createNewsletterPlugin(options, { transports: [fake], now: () => clock.now, subscriberStore, ...more });
   const record = (level) => (message, data) => logs.push(`${level} ${message} ${JSON.stringify(data)}`);
   const cron = {
     list: async () => scheduled,
@@ -220,7 +221,7 @@ async function site(subscriberStore, options) {
         body: { page: "/subscribers", type: "block_action", action_id, value: { address } },
       })
     ).data;
-  return { fake, clock, logs, post, invoke, signup, subscribe, admin, approve, send, run, own, policy, records, person, sends };
+  return { manager, fake, clock, logs, post, invoke, signup, subscribe, admin, approve, send, run, own, policy, records, person, sends };
 }
 
 test("plugin on libSQL: signups are kept there, and a round-up run twice at once reaches each reader once", async () => {
@@ -692,4 +693,364 @@ test("plugin on libSQL: records brought back to a send whose records were delete
   await s.run("send-roundup");
   assert.equal(await store.records.deliveries.count(), 0);
   assert.equal(s.fake.sent.filter(({ message }) => message.newsletter).length, 1);
+});
+
+const DAY = 24 * 60 * 60 * 1000;
+const TWO = { newsletters: [{ id: "weekly", name: "Weekly" }, { id: "daily", name: "Daily" }] };
+
+/** A list that can be swapped for a copy made earlier, as a restore does. */
+function restorable() {
+  let current = subscriberStore(connect(fileUrl()));
+  const of = (target) =>
+    new Proxy({}, { get: (_, name) => (...args) => target()[name](...args) });
+  const collections = ["deliveries", "cleanups", "positions"];
+  const store = {
+    ...Object.fromEntries(["getVersioned", "compareAndSet", "compareAndDelete", "query", "count"].map((name) => [name, (...args) => current[name](...args)])),
+    privacyFacts: current.privacyFacts,
+    records: Object.fromEntries(collections.map((name) => [name, of(() => current.records[name])])),
+  };
+  /** Copies what is held now; the returned function puts the site on that copy. */
+  const backUp = async () => {
+    const copy = subscriberStore(connect(fileUrl()));
+    const into = async (from, to) => {
+      const { items } = await from.query({ limit: 100 });
+      for (const { id, data } of items) await to.compareAndSet(id, null, data);
+    };
+    await into(current, copy);
+    for (const name of collections) await into(current.records[name], copy.records[name]);
+    return () => (current = copy);
+  };
+  return { store, backUp };
+}
+
+/** The list, a record of its own, and a site on both. */
+async function recorded(options = TWO, transport = {}) {
+  const list = restorable();
+  const record = restoreRecord(connect(fileUrl()));
+  const s = await site(list.store, options, { restoreRecord: record }, transport);
+  const subscribeTo = async (email, newsletters) => {
+    assert.ok((await s.invoke("signup", { email, newsletters })).success);
+    const [, token] = s.fake.sent.at(-1).message.text.match(/token=([A-Za-z0-9_-]{43})/);
+    await s.invoke("confirm", { entries: [{ name: "token", kind: "text", value: token }] });
+    s.clock.now += 60_000;
+  };
+  const vaults = await openVaults();
+  const unsubscribe = async (email, newsletter) => {
+    const site = { url: (path) => SITE + path, pagePath: "/newsletter" };
+    const links = await unsubscribeLinks(vaults[0], site, { subscriber: await vaults[0].idFor(email), newsletter });
+    const link = new URL(links.headers["List-Unsubscribe"].slice(1, -1));
+    const result = await s.invoke("unsubscribe", undefined, "POST", link.search);
+    s.clock.now += 60_000;
+    return result.data.status;
+  };
+  const suppressions = (action_id, value) =>
+    s.invoke("admin", { page: "/suppressions", type: "block_action", action_id, value }).then(({ data }) => data);
+  const asAdmin = async (action_id, value) =>
+    (
+      await s.manager.invokeRoute(PLUGIN_ID, "admin", {
+        request: new Request(`${SITE}/_emdash/api/plugins/${PLUGIN_ID}/admin`, { method: "POST", headers: { "x-emdash-request": "1" } }),
+        user: { id: "admin-1", email: "admin@example.com", name: "Admin", role: 50, createdAt: new Date().toISOString() },
+        body: { page: "/suppressions", type: "block_action", action_id, value },
+      })
+    ).data;
+  const held = async (email) => (await list.store.getVersioned(await idOf(email)))?.value ?? null;
+  const newslettersOf = async (email) => Object.keys((await held(email))?.subscriptions ?? {}).sort();
+  const entries = async () => (await record.page(100)).items;
+  const kindsOf = async (email) => {
+    const id = await idOf(email);
+    return (await record.find([id])).map(({ kind, newsletter }) => `${kind}/${newsletter ?? "all"}`).sort();
+  };
+  return { ...s, ...list, record, subscribeTo, unsubscribe, suppressions, asAdmin, held, newslettersOf, entries, kindsOf };
+}
+
+const PEOPLE = {
+  left: "left@example.org",
+  erased: "erased@example.org",
+  partial: "partial@example.org",
+  removed: "removed@example.org",
+  back: "back@example.org",
+  stays: "stays@example.org",
+};
+
+const HOUR = 60 * 60 * 1000;
+
+/** Runs the scheduled purge until it has been through the whole record. */
+async function sweep(s) {
+  s.clock.now += HOUR;
+  for (let run = 0; run < 12; run++) await s.run("purge-unconfirmed");
+}
+
+/** Presses the admin's button until the whole record has been applied. */
+async function reapplyAll(s) {
+  let cursor;
+  let changed = 0;
+  for (let press = 0; press < 20; press++) {
+    const done = await s.asAdmin("reapply", cursor ? { cursor } : {});
+    changed += Number(done.toast.message.match(/, (\d+) changed/)[1]);
+    cursor = done.blocks.flatMap((b) => b.elements ?? []).find((b) => b.action_id === "reapply")?.value.cursor;
+    if (!cursor) return changed;
+  }
+  assert.fail("the record was never finished");
+}
+
+/** Everyone subscribed to both, a backup taken, and then each does their thing. */
+async function beforeAndAfterBackup(options) {
+  const s = await recorded(options);
+  for (const email of Object.values(PEOPLE)) await s.subscribeTo(email, ["weekly", "daily"]);
+  const restore = await s.backUp();
+  assert.equal(await s.unsubscribe(PEOPLE.left, null), 200);
+  assert.equal(await s.unsubscribe(PEOPLE.partial, "weekly"), 200);
+  assert.match((await s.person("erase", PEOPLE.erased)).toast.message, /Erased/);
+  await s.person("remove", PEOPLE.removed);
+  assert.equal(await s.unsubscribe(PEOPLE.back, null), 200);
+  return { ...s, restore };
+}
+
+test("plugin on libSQL: each unsubscribe and erasure is recorded outside the list, without the address", async () => {
+  const s = await beforeAndAfterBackup();
+  assert.deepEqual(await s.kindsOf(PEOPLE.left), ["unsubscribe/all"]);
+  assert.deepEqual(await s.kindsOf(PEOPLE.partial), ["unsubscribe/weekly"]);
+  assert.deepEqual(await s.kindsOf(PEOPLE.erased), ["erase/all", "unsubscribe/all"]);
+  assert.deepEqual(await s.kindsOf(PEOPLE.removed), ["unsubscribe/all"]);
+  assert.deepEqual(await s.kindsOf(PEOPLE.stays), []);
+  assert.ok(!JSON.stringify(await s.entries()).includes("@"));
+  assert.match(JSON.stringify((await s.person("download", PEOPLE.left)).blocks), /restoreRecord/);
+  assert.match(await textOf(s), /a note is deleted after 30 days/i);
+});
+
+test("plugin on libSQL: after a restore, re-applying the record undoes nothing done since and is safe to repeat", async () => {
+  const s = await beforeAndAfterBackup();
+  s.restore();
+  assert.deepEqual(await s.newslettersOf(PEOPLE.left), ["daily", "weekly"], "the restore brought them back");
+  const byToken = await s.suppressions("page_load");
+  assert.match(JSON.stringify(byToken.blocks), /Signed-in admins only/, "a token cannot re-apply");
+
+  await reapplyAll(s);
+  for (const email of [PEOPLE.left, PEOPLE.erased, PEOPLE.removed, PEOPLE.back]) {
+    assert.equal((await s.held(email)).status, "unsubscribed", email);
+    assert.equal((await s.held(email)).email, undefined, email);
+  }
+  assert.deepEqual(await s.newslettersOf(PEOPLE.partial), ["daily"]);
+  assert.deepEqual(await s.newslettersOf(PEOPLE.stays), ["daily", "weekly"]);
+  assert.equal(await reapplyAll(s), 0);
+
+  s.clock.now += 60 * 60_000;
+  await s.subscribeTo(PEOPLE.back, ["weekly"]);
+  await reapplyAll(s);
+  assert.deepEqual(await s.newslettersOf(PEOPLE.back), ["weekly"], "confirmed since, so it stays");
+});
+
+test("plugin on libSQL: a restored list is not sent to anyone the record names, straight after the restore", async () => {
+  const s = await beforeAndAfterBackup({ ...TWO, sendBatchSize: 10 });
+  s.restore();
+  s.fake.sent.length = 0;
+  await s.approve();
+  for (let n = 0; n < 4; n++) await s.run("send-roundup");
+  assert.deepEqual(s.fake.sent.map(({ message }) => message.to), [PEOPLE.stays]);
+  assert.equal((await s.send()).status, "sent");
+});
+
+test("plugin on libSQL: the scheduled tasks bring a restored list up to date, and apply old entries before deleting them", async () => {
+  const s = await beforeAndAfterBackup({ ...TWO, sendBatchSize: 2 });
+  s.restore();
+  // Older than any entry is kept, and none applied yet.
+  s.clock.now += 40 * DAY;
+  await sweep(s);
+  for (const email of [PEOPLE.left, PEOPLE.erased, PEOPLE.removed, PEOPLE.back]) {
+    assert.equal((await s.held(email)).email, undefined, email);
+  }
+  assert.deepEqual(await s.newslettersOf(PEOPLE.partial), ["daily"]);
+  assert.deepEqual(await s.newslettersOf(PEOPLE.stays), ["daily", "weekly"]);
+  assert.deepEqual(await s.entries(), []);
+});
+
+test("plugin on libSQL: a pending signup ended since the backup cannot be confirmed, and is removed", async () => {
+  const s = await recorded();
+  const tokens = {};
+  for (const email of [PEOPLE.erased, PEOPLE.left]) {
+    assert.ok((await s.invoke("signup", { email, newsletters: ["weekly"] })).success);
+    [, tokens[email]] = s.fake.sent.at(-1).message.text.match(/token=([A-Za-z0-9_-]{43})/);
+  }
+  const restore = await s.backUp();
+  await s.person("erase", PEOPLE.erased);
+  await s.person("erase", PEOPLE.left);
+  restore();
+  const confirm = await s.invoke("confirm", { entries: [{ name: "token", kind: "text", value: tokens[PEOPLE.erased] }] });
+  assert.match(new Headers(confirm.data.headers).get("location"), /result=invalid-link/);
+  assert.equal((await s.held(PEOPLE.left)).status, "pending");
+  await sweep(s);
+  assert.equal((await s.held(PEOPLE.left)).status, "unsubscribed");
+});
+
+test("plugin on libSQL: simultaneous unsubscribes, and re-applying on a healthy list, hold nothing up", async () => {
+  const s = await recorded({ ...TWO, sendBatchSize: 1 });
+  for (const email of [PEOPLE.left, PEOPLE.partial, PEOPLE.stays]) await s.subscribeTo(email, ["weekly"]);
+  assert.deepEqual(await Promise.all([s.unsubscribe(PEOPLE.left, null), s.unsubscribe(PEOPLE.partial, null)]), [200, 200]);
+  await s.subscribeTo(PEOPLE.back, ["weekly"]);
+  assert.ok((await s.held(PEOPLE.back)).status === "active");
+  // One press of several, so the rest of the record is not yet gone through.
+  assert.match((await s.asAdmin("reapply", {})).toast.message, /There are more/);
+  s.fake.sent.length = 0;
+  await s.approve();
+  for (let n = 0; n < 4; n++) await s.run("send-roundup");
+  assert.deepEqual(s.fake.sent.map(({ message }) => message.to).sort(), [PEOPLE.back, PEOPLE.stays]);
+});
+
+test("plugin on libSQL: an erasure cut off after it was recorded is still done, and survives a restore", async () => {
+  const s = await recorded();
+  await s.subscribeTo(PEOPLE.erased, ["weekly"]);
+  const restore = await s.backUp();
+  // The list takes no write, as if the request stopped there.
+  const { compareAndSet } = s.store;
+  s.store.compareAndSet = () => Promise.reject(new Error("gone"));
+  await s.person("erase", PEOPLE.erased);
+  s.store.compareAndSet = compareAndSet;
+  assert.equal((await s.held(PEOPLE.erased)).status, "active");
+  restore();
+  await sweep(s);
+  assert.equal((await s.held(PEOPLE.erased)).status, "unsubscribed");
+});
+
+test("plugin on libSQL: a signup on a restored list is checked against the record first", async () => {
+  const s = await recorded(TWO, { webhook: async () => [{ address: "bounced@example.org", type: "bounce" }] });
+  await s.subscribeTo("bounced@example.org", ["weekly"]);
+  const restore = await s.backUp();
+  await s.invoke("email-events", new Uint8Array(), "POST", "?transport=fake");
+  restore();
+  s.fake.sent.length = 0;
+  s.clock.now += DAY;
+  assert.ok((await s.invoke("signup", { email: "bounced@example.org", newsletters: ["daily"] })).success);
+  assert.equal(s.fake.sent.length, 0);
+  assert.equal((await s.held("bounced@example.org")).reason, "bounce");
+});
+
+test("plugin on libSQL: erasing an address that was never on the list writes nothing about it", async () => {
+  const s = await recorded();
+  assert.match((await s.person("erase", "never@example.org")).toast.message, /nothing to erase/);
+  assert.deepEqual(await s.entries(), []);
+});
+
+test("plugin on libSQL: a send waits while the record cannot be read, and an unsubscribe says it failed", async () => {
+  const list = restorable();
+  const record = restoreRecord(connect(fileUrl()));
+  let down = false;
+  const failing = Object.fromEntries(
+    Object.entries(record)
+      .filter(([, work]) => typeof work === "function")
+      .map(([name, work]) => [name, (...args) => (down ? Promise.reject(new Error("secret")) : work(...args))]),
+  );
+  const s = await site(list.store, {}, { restoreRecord: failing });
+  await s.subscribe(EMAIL);
+  await s.subscribe("other@example.org");
+  s.clock.now += 60_000;
+  s.fake.sent.length = 0;
+  await s.approve();
+  down = true;
+  await s.run("send-roundup");
+  assert.equal(s.fake.sent.length, 0);
+  assert.match((await s.send()).problem, /record of unsubscribes could not be applied/);
+  assert.equal((await s.signup("new@example.org")).status, 503);
+
+  const vaults = await openVaults();
+  const site_ = { url: (path) => SITE + path, pagePath: "/newsletter" };
+  const links = await unsubscribeLinks(vaults[0], site_, { subscriber: await idOf(EMAIL), newsletter: null });
+  const link = new URL(links.headers["List-Unsubscribe"].slice(1, -1));
+  assert.equal((await s.invoke("unsubscribe", undefined, "POST", link.search)).data.status, 503);
+  assert.equal(await list.store.count({ status: "unsubscribed" }), 1, "off the list all the same");
+
+  down = false;
+  assert.equal((await s.invoke("unsubscribe", undefined, "POST", link.search)).data.status, 200);
+  assert.equal((await record.page(10)).items.length, 1, "asking again recorded it");
+  assert.ok(!s.logs.join("\n").includes("secret"));
+});
+
+test("plugin on libSQL: a reported address is recorded, lifting it forgets that, and entries go after 30 days", async () => {
+  const s = await recorded(TWO, { webhook: async () => [{ address: "bounced@example.org", type: "bounce" }] });
+  const restore = await s.backUp();
+  assert.equal((await s.invoke("email-events", new Uint8Array(), "POST", "?transport=fake")).data.status, 200);
+  assert.deepEqual(await s.kindsOf("bounced@example.org"), ["bounce/all"]);
+  restore();
+  assert.equal(await s.held("bounced@example.org"), null);
+  await reapplyAll(s);
+  assert.equal((await s.held("bounced@example.org")).reason, "bounce");
+
+  await s.asAdmin("lift", { address: "bounced@example.org" });
+  assert.deepEqual(await s.entries(), []);
+
+  // One left behind does not undo a confirmation made since, which only a lift allows.
+  s.clock.now += 60_000;
+  await s.subscribeTo("bounced@example.org", ["weekly"]);
+  const vaults = await openVaults();
+  const old = { subscriber: await idOf("bounced@example.org"), keyId: vaults[0].keyId, kind: "bounce", newsletter: null };
+  await s.record.add({ ...old, at: "2029-12-31T00:00:00.000Z" });
+  await reapplyAll(s);
+  assert.deepEqual(await s.newslettersOf("bounced@example.org"), ["weekly"]);
+  await s.record.remove([old.subscriber], ["bounce"]);
+
+  await s.invoke("email-events", new Uint8Array(), "POST", "?transport=fake");
+  s.clock.now += 29 * DAY;
+  await sweep(s);
+  assert.equal((await s.entries()).length, 1);
+  s.clock.now += 2 * DAY;
+  await sweep(s);
+  assert.deepEqual(await s.entries(), []);
+});
+
+test("libSQL: the record is refused a database that holds the list", async () => {
+  const url = fileUrl();
+  await subscriberStore(connect(url)).count();
+  await assert.rejects(restoreRecord(connect(url)).page(1), /database of its own/);
+  assert.throws(() => createNewsletterPlugin({}, { restoreRecord: undefined }));
+});
+
+/** What every restore record must do. */
+async function recordContract(record) {
+  const entry = (subscriber, at, more = {}) => ({ subscriber, keyId: "k", kind: "unsubscribe", newsletter: null, at, ...more });
+  await record.add(entry("a", "2030-01-02T00:00:00.000Z"));
+  await record.add(entry("a", "2030-01-01T00:00:00.000Z"));
+  await record.add(entry("a", "2030-01-03T00:00:00.000Z", { kind: "bounce" }));
+  await record.add(entry("b", "2030-01-01T00:00:00.000Z", { newsletter: "weekly" }));
+  await record.add(entry("c", "2030-01-02T00:00:00.000Z"));
+  assert.deepEqual(await record.find(["a"]), [
+    entry("a", "2030-01-02T00:00:00.000Z"),
+    entry("a", "2030-01-03T00:00:00.000Z", { kind: "bounce" }),
+  ]);
+  const seen = [];
+  let cursor;
+  do {
+    const page = await record.page(2, cursor);
+    seen.push(...page.items.map(({ subscriber }) => subscriber));
+    cursor = page.cursor;
+  } while (cursor);
+  assert.deepEqual(seen, ["b", "a", "c", "a"]);
+  await record.remove(["a"], ["bounce", "complaint"]);
+  await record.removeBefore("2030-01-02T00:00:00.000Z");
+  assert.deepEqual((await record.page(10)).items.map(({ subscriber }) => subscriber), ["a", "c"]);
+}
+
+test("libSQL: a record used before the list reaches the same database is refused at its next first use", async () => {
+  const url = fileUrl();
+  await restoreRecord(connect(url)).removeBefore("2030-01-01");
+  await subscriberStore(connect(url)).count();
+  await assert.rejects(restoreRecord(connect(url)).removeBefore("2030-01-01"), /database of its own/);
+});
+
+test("libSQL: the record keeps one entry each, pages through them and deletes them", async () => {
+  await recordContract(restoreRecord(connect(fileUrl())));
+});
+
+nodeTest("the record on Cloudflare D1, stood in for by local SQLite", { skip: NAME !== "libSQL" }, async () => {
+  const client = connect(fileUrl());
+  await recordContract(
+    d1RestoreRecord({
+      prepare: (sql) => ({
+        bind: (...args) => ({
+          all: async () => {
+            const { rows, rowsAffected } = await client.execute({ sql, args });
+            return { results: rows, meta: { changes: rowsAffected } };
+          },
+        }),
+      }),
+    }),
+  );
 });

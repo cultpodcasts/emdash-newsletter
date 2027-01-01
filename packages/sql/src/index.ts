@@ -4,11 +4,20 @@
  * records up by copied into columns. Addresses and tokens in it are already encrypted or hashed by the
  * plugin, which holds the key; this never sees them.
  *
+ * Also, for a database of its own, the record of unsubscribes and erasures kept for restores, which
+ * can be on Cloudflare D1 too.
+ *
  * Every write is one conditional statement, so no transaction is needed for only one of simultaneous
  * writers to succeed. A record that is replaced or deleted leaves nothing of the earlier one in the
  * table.
  */
-import type { ExternalSubscriberStore, RecordCollection } from "@cultpodcasts/emdash-newsletter";
+import type {
+  ExternalSubscriberStore,
+  RecordCollection,
+  RestoreEntry,
+  RestoreKind,
+  RestoreRecord,
+} from "@cultpodcasts/emdash-newsletter";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter-sql";
 
@@ -39,6 +48,15 @@ export interface PostgresClient {
     rows: ReadonlyArray<Record<string, unknown>>;
     rowCount: number | null;
   }>;
+}
+
+/** What is needed of a Cloudflare D1 binding. */
+export interface D1Client {
+  prepare(sql: string): {
+    bind(...values: Value[]): {
+      all(): Promise<{ results: ReadonlyArray<Record<string, unknown>>; meta: { changes?: number } }>;
+    };
+  };
 }
 
 export interface SqlStoreOptions {
@@ -162,9 +180,10 @@ type Execute = (sql: string, args?: Value[]) => ReturnType<SqlClient["execute"]>
 /** What differs between the databases. Statements are written with `?` for each value. */
 interface Database {
   execute: Execute;
+  /** The list's tables and indexes. */
   schema: string[];
-  /** How many of `SCHEMA_NAMES` exist, as `total`. */
-  existing: string;
+  /** How many of so many names, given as values, exist, as `total`. */
+  existing: (names: number) => string;
   /** Whether an error creating the schema only says that another request created it first. */
   createdElsewhere(error: unknown): boolean;
   /** SQLite needs telling which index not to use. Postgres chooses from its statistics. */
@@ -281,15 +300,21 @@ function collection(execute: Execute, { hints, number }: Database, table: Table)
   };
 }
 
-/** The store on one kind of database. */
-function subscriberStore(
+/**
+ * The database's `execute`, giving up after `timeoutMs`, and creating what is missing of `names`
+ * before the first statement, asking first, in one statement, whether they are there: a host may allow
+ * one request only so many. Only success is remembered, never a promise: on Cloudflare one left by a
+ * cancelled request may never settle, and would hold up all later ones. Simultaneous first statements
+ * each create them, which `IF NOT EXISTS` allows (Postgres can still fail one of them, saying it is
+ * there already).
+ */
+function prepared(
   database: Database,
-  { dataLocation, backupRetention, timeoutMs = 10_000 }: SqlStoreOptions,
-): ExternalSubscriberStore {
-  for (const fact of [dataLocation, backupRetention]) {
-    if (fact !== undefined && !fact.trim()) throw new Error("newsletter-sql: privacy facts must be text, or left out");
-  }
-
+  timeoutMs: number,
+  names: string[],
+  create: (run: Execute) => Promise<void>,
+  check?: (run: Execute) => Promise<void>,
+): Execute {
   const run = async (sql: string, args: Value[] = []) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
@@ -306,27 +331,37 @@ function subscriberStore(
   };
 
   let ready = false;
-  /**
-   * Creates the tables before the first statement, asking first, in one statement, whether they are
-   * there: a host may allow one request only so many. Only success is remembered, never a promise: on
-   * Cloudflare one left by a cancelled request may never settle, and would hold up all later ones.
-   * Simultaneous first statements each create them, which `IF NOT EXISTS` allows (Postgres can still
-   * fail one of them, saying it is there already).
-   */
-  const execute: Execute = async (sql, args) => {
+  return async (sql, args) => {
     if (!ready) {
-      const [row] = (await run(database.existing, SCHEMA_NAMES)).rows;
-      if (Number(row!["total"]) < SCHEMA_NAMES.length) {
-        for (const statement of database.schema) {
-          await run(statement).catch((error: unknown) => {
-            if (!database.createdElsewhere(error)) throw error;
-          });
-        }
-      }
+      await check?.(run);
+      const [row] = (await run(database.existing(names.length), names)).rows;
+      if (Number(row!["total"]) < names.length) await create(run);
       ready = true;
     }
     return run(sql, args);
   };
+}
+
+function checkFacts(facts: (string | undefined)[]) {
+  if (facts.some((fact) => fact !== undefined && !fact.trim())) {
+    throw new Error("newsletter-sql: privacy facts must be text, or left out");
+  }
+}
+
+/** The store on one kind of database. */
+function subscriberStore(
+  database: Database,
+  { dataLocation, backupRetention, timeoutMs = 10_000 }: SqlStoreOptions,
+): ExternalSubscriberStore {
+  checkFacts([dataLocation, backupRetention]);
+
+  const execute = prepared(database, timeoutMs, SCHEMA_NAMES, async (run) => {
+    for (const statement of database.schema) {
+      await run(statement).catch((error: unknown) => {
+        if (!database.createdElsewhere(error)) throw error;
+      });
+    }
+  });
 
   const records = (table: Table) => collection(execute, database, table);
 
@@ -354,44 +389,154 @@ function subscriberStore(
   };
 }
 
-export function libsqlSubscriberStore(client: SqlClient, options: SqlStoreOptions = {}): ExternalSubscriberStore {
+const inSqlite = (execute: Execute): Database => ({
+  execute,
+  schema: schema("TEXT", { TEXT: "TEXT", INTEGER: "INTEGER" }),
+  existing: (names) => `SELECT COUNT(*) AS total FROM sqlite_master WHERE name IN (${marks(names)})`,
+  createdElsewhere: () => false,
+  hints: true,
+  number: "?",
+});
+
+function libsql(client: SqlClient): Database {
   if (typeof client?.execute !== "function") throw new Error("newsletter-sql: a libSQL client is needed");
-  return subscriberStore(
-    {
-      execute: (sql, args = []) => client.execute({ sql, args }),
-      schema: schema("TEXT", { TEXT: "TEXT", INTEGER: "INTEGER" }),
-      existing: `SELECT COUNT(*) AS total FROM sqlite_master WHERE name IN (${marks(SCHEMA_NAMES.length)})`,
-      createdElsewhere: () => false,
-      hints: true,
-      number: "?",
-    },
-    options,
-  );
+  return inSqlite((sql, args = []) => client.execute({ sql, args }));
 }
 
 /** The Postgres codes for a table or index that another request has just created. */
 const ALREADY_THERE = new Set(["23505", "42710", "42P07"]);
 
-export function postgresSubscriberStore(client: PostgresClient, options: SqlStoreOptions = {}): ExternalSubscriberStore {
+function postgres(client: PostgresClient): Database {
   if (typeof client?.query !== "function") throw new Error("newsletter-sql: a Postgres client is needed");
-  return subscriberStore(
-    {
-      execute: async (sql, args = []) => {
-        let n = 0;
-        // `now()` in each read stops Hyperdrive answering it from its cache, should that be left on:
-        // a cached read could say that someone who has just unsubscribed still wants the email.
-        const text = sql.replace(/^SELECT /, "SELECT now() AS asked_at, ").replace(/\?/g, () => `$${++n}`);
-        const { rows, rowCount } = await client.query(text, args);
-        return { rows, rowsAffected: rowCount ?? 0 };
-      },
-      // Byte order, as SQLite compares text, and times in milliseconds, which a number holds exactly.
-      schema: schema('TEXT COLLATE "C"', { TEXT: 'TEXT COLLATE "C"', INTEGER: "DOUBLE PRECISION" }),
-      // Looked for on the connection's `search_path`, which is where they are used from.
-      existing: `SELECT COUNT(to_regclass(names.name)) AS total FROM (VALUES ${SCHEMA_NAMES.map(() => "(?::text)").join(", ")}) AS names(name)`,
-      createdElsewhere: (error) => ALREADY_THERE.has((error as { code?: string } | null)?.code ?? ""),
-      hints: false,
-      number: "?::double precision",
+  return {
+    execute: async (sql, args = []) => {
+      let n = 0;
+      // `now()` in each read stops Hyperdrive answering it from its cache, should that be left on:
+      // a cached read could say that someone who has just unsubscribed still wants the email.
+      const text = sql.replace(/^SELECT /, "SELECT now() AS asked_at, ").replace(/\?/g, () => `$${++n}`);
+      const { rows, rowCount } = await client.query(text, args);
+      return { rows, rowsAffected: rowCount ?? 0 };
     },
-    options,
+    // Byte order, as SQLite compares text, and times in milliseconds, which a number holds exactly.
+    schema: schema('TEXT COLLATE "C"', { TEXT: 'TEXT COLLATE "C"', INTEGER: "DOUBLE PRECISION" }),
+    // Looked for on the connection's `search_path`, which is where they are used from.
+    existing: (names) =>
+      `SELECT COUNT(to_regclass(names.name)) AS total FROM (VALUES ${Array.from({ length: names }, () => "(?::text)").join(", ")}) AS names(name)`,
+    createdElsewhere: (error) => ALREADY_THERE.has((error as { code?: string } | null)?.code ?? ""),
+    hints: false,
+    number: "?::double precision",
+  };
+}
+
+export function libsqlSubscriberStore(client: SqlClient, options: SqlStoreOptions = {}): ExternalSubscriberStore {
+  return subscriberStore(libsql(client), options);
+}
+
+export function postgresSubscriberStore(client: PostgresClient, options: SqlStoreOptions = {}): ExternalSubscriberStore {
+  return subscriberStore(postgres(client), options);
+}
+
+const RECORD = "newsletter_restore_record";
+/** What a database holding the list has: its own tables, or EmDash's plugin storage. */
+const LIST_TABLES = [SUBSCRIBERS.name, "_plugin_storage"];
+const KEY = "at, subscriber, kind, newsletter";
+
+export interface RestoreRecordOptions {
+  /** Where the database is held, for the privacy text. Give only what you have checked. */
+  dataLocation?: string;
+  /** How long its backups are kept, for the privacy text. Give only what you have checked. */
+  backupRetention?: string;
+  /** How long to wait for one statement. Defaults to 10 seconds. */
+  timeoutMs?: number;
+}
+
+/** The record on one kind of database. "" stands for every newsletter, which no id can be. */
+function restoreRecord(database: Database, { dataLocation, backupRetention, timeoutMs = 10_000 }: RestoreRecordOptions): RestoreRecord {
+  checkFacts([dataLocation, backupRetention]);
+  const text = database.hints ? "TEXT" : 'TEXT COLLATE "C"';
+  const execute = prepared(
+    database,
+    timeoutMs,
+    [RECORD, `${RECORD}_at`],
+    async (run) => {
+      for (const statement of [
+        `CREATE TABLE IF NOT EXISTS ${RECORD} (subscriber ${text} NOT NULL, kind ${text} NOT NULL, newsletter ${text} NOT NULL, at ${text} NOT NULL, key_id ${text} NOT NULL, PRIMARY KEY (subscriber, kind, newsletter))`,
+        `CREATE INDEX IF NOT EXISTS ${RECORD}_at ON ${RECORD} (${KEY})`,
+      ]) {
+        await run(statement).catch((error: unknown) => {
+          if (!database.createdElsewhere(error)) throw error;
+        });
+      }
+    },
+    // Asked on every first use, not only when creating: the list may have been put there since.
+    async (run) => {
+      const [row] = (await run(database.existing(LIST_TABLES.length), LIST_TABLES)).rows;
+      // Restoring that database would take the record back with the list.
+      if (Number(row!["total"])) throw new Error("newsletter-sql: the restore record needs a database of its own");
+    },
   );
+
+  const entries = (rows: ReadonlyArray<Record<string, unknown>>): RestoreEntry[] =>
+    rows.map((row) => ({
+      subscriber: String(row["subscriber"]),
+      keyId: String(row["key_id"]),
+      kind: String(row["kind"]) as RestoreKind,
+      newsletter: String(row["newsletter"]) || null,
+      at: String(row["at"]),
+    }));
+  const select = `SELECT subscriber, kind, newsletter, at, key_id FROM ${RECORD}`;
+
+  return {
+    privacyFacts: { ...(dataLocation ? { dataLocation } : {}), ...(backupRetention ? { backupRetention } : {}) },
+    async add({ subscriber, keyId, kind, newsletter, at }) {
+      await execute(
+        `INSERT INTO ${RECORD} (subscriber, kind, newsletter, at, key_id) VALUES (?, ?, ?, ?, ?) ` +
+          `ON CONFLICT (subscriber, kind, newsletter) DO UPDATE SET at = excluded.at, key_id = excluded.key_id WHERE excluded.at > ${RECORD}.at`,
+        [subscriber, kind, newsletter ?? "", at, keyId],
+      );
+    },
+    async find(subscribers) {
+      if (!subscribers.length) return [];
+      const where = `WHERE subscriber IN (${marks(subscribers.length)})`;
+      return entries((await execute(`${select} ${where} ORDER BY ${KEY}`, subscribers)).rows);
+    },
+    async page(limit, cursor) {
+      const size = Math.max(1, Math.min(limit, 100));
+      const after = cursor ? (JSON.parse(atob(cursor)) as Value[]) : [];
+      const where = cursor ? `WHERE (${KEY}) > (?, ?, ?, ?)` : "";
+      const { rows } = await execute(`${select} ${where} ORDER BY ${KEY} LIMIT ?`, [...after, size + 1]);
+      const items = entries(rows.slice(0, size));
+      const last = items.at(-1);
+      // Hashes, kinds, ids and times are all ASCII, which is what btoa takes.
+      const next =
+        rows.length > size && last ? btoa(JSON.stringify([last.at, last.subscriber, last.kind, last.newsletter ?? ""])) : null;
+      return { items, cursor: next };
+    },
+    async remove(subscribers, kinds) {
+      if (!subscribers.length || !kinds.length) return;
+      const where = `subscriber IN (${marks(subscribers.length)}) AND kind IN (${marks(kinds.length)})`;
+      await execute(`DELETE FROM ${RECORD} WHERE ${where}`, [...subscribers, ...kinds]);
+    },
+    async removeBefore(at) {
+      await execute(`DELETE FROM ${RECORD} WHERE at < ?`, [at]);
+    },
+  };
+}
+
+/** The record kept for restores. Give each a database of its own, never the one that holds the list. */
+export function libsqlRestoreRecord(client: SqlClient, options: RestoreRecordOptions = {}): RestoreRecord {
+  return restoreRecord(libsql(client), options);
+}
+
+export function postgresRestoreRecord(client: PostgresClient, options: RestoreRecordOptions = {}): RestoreRecord {
+  return restoreRecord(postgres(client), options);
+}
+
+export function d1RestoreRecord(binding: D1Client, options: RestoreRecordOptions = {}): RestoreRecord {
+  if (typeof binding?.prepare !== "function") throw new Error("newsletter-sql: a D1 binding is needed");
+  const database = inSqlite(async (sql, args = []) => {
+    const { results, meta } = await binding.prepare(sql).bind(...args).all();
+    return { rows: results, rowsAffected: meta.changes ?? 0 };
+  });
+  return restoreRecord(database, options);
 }

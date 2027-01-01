@@ -34,6 +34,7 @@ import { loadSender, senderLine, WITHDRAWAL } from "./sender.js";
 import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
 import { externalList, type ExternalSubscriberStore } from "./external-store.js";
 import { siteRecords } from "./delivery-records.js";
+import { applyTo, applyToAddress, sweepRecord, type RestoreRecord } from "./restore-record.js";
 import { currentPolicy, POLICY_INDEXES, policyVersion } from "./privacy-policy.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter";
@@ -71,6 +72,13 @@ export interface PluginDependencies {
    * be given here, in your site's code: its credentials never pass through options or settings.
    */
   subscriberStore?: ExternalSubscriberStore;
+  /**
+   * A database of its own for the record of unsubscribes and erasures that a restore of the
+   * subscriber database needs, such as from `@cultpodcasts/emdash-newsletter-sql`. Never the
+   * database that holds the list. Left out, nothing is recorded, and a restore loses what happened
+   * since its restore point.
+   */
+  restoreRecord?: RestoreRecord;
   /** For tests. */
   now?: () => number;
   /** How long to wait for a transport. Defaults to 10 seconds. */
@@ -148,7 +156,10 @@ export function createNewsletterPlugin(
   dependencies: PluginDependencies = {},
 ): ResolvedPlugin {
   const { transports = [], now = Date.now, sendTimeoutMs = 10_000, purgeBudgetMs = 20_000, sendBudgetMs = 20_000 } = dependencies;
-  const { subscriberStore } = dependencies;
+  const { subscriberStore, restoreRecord } = dependencies;
+  if ("restoreRecord" in dependencies && !restoreRecord) {
+    throw new Error("newsletter: restoreRecord was given but is empty");
+  }
   // Such as from a missing binding: that must not quietly put subscribers in the site's database.
   if ("subscriberStore" in dependencies && !subscriberStore) {
     throw new Error("newsletter: subscriberStore was given but is empty");
@@ -166,20 +177,26 @@ export function createNewsletterPlugin(
   const config: SignupConfig = {
     options: resolved,
     transports,
+    ...(restoreRecord ? { restoreRecord } : {}),
     store: (ctx) => external(ctx)?.sending ?? storeFor(ctx),
     records: (ctx) => external(ctx)?.deliveryRecords() ?? siteRecords(ctx),
     subscribers: (ctx, request) => {
       const outside = external(ctx);
       const list = builtinSubscribers(outside?.records ?? storeFor(ctx), resolved, { now, ...request });
-      if (!outside) return list;
+      if (!outside && !restoreRecord) return list;
       return {
         ...list,
         async signup(input) {
-          await outside.requireExternal();
+          await outside?.requireExternal();
+          // A restored list may not know of a bounce or an unsubscribe yet.
+          await applyToAddress(ctx, config, request?.vaults ?? [], input.email);
           return list.signup(input);
         },
         async confirm(token) {
-          await outside.requireExternal();
+          await outside?.requireExternal();
+          // A link on a restored list may be to something ended since.
+          const holder = restoreRecord ? await list.holderOf(token) : undefined;
+          if (holder) await applyTo(ctx, config, [holder]);
           return list.confirm(token);
         },
       };
@@ -259,6 +276,7 @@ export function createNewsletterPlugin(
         timeout: Math.max(purgeBudgetMs, sendBudgetMs + sendTimeoutMs) + 10_000,
         handler: async (event, ctx) => {
           if (event.name === PURGE_TASK) {
+            await sweepRecord(ctx, config);
             const outside = external(ctx);
             if (outside) {
               // Both, whichever is in use: what was never confirmed is deleted on time.
@@ -274,7 +292,9 @@ export function createNewsletterPlugin(
             const records = config.records(ctx);
             // Nothing else until all are where they belong, or some would be missed.
             if (!(await records.settled(config.now(), MOVE_PAGES))) return;
-            if (!(await runCleanups(ctx, records, config.now()))) await expireDeliveries(ctx, records, config.now());
+            if (await runCleanups(ctx, records, config.now())) return;
+            if (await sweepRecord(ctx, config)) return;
+            await expireDeliveries(ctx, records, config.now());
           }
         },
       },

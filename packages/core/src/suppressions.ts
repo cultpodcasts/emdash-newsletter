@@ -8,6 +8,7 @@
 import type { RouteContext } from "emdash";
 import { banner, record, type Block } from "./blocks.js";
 import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
+import { applyPage, forgetReports, RESTORE_KEPT_DAYS } from "./restore-record.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
 import type { Standing, SubscriberProvider } from "./subscriber-provider.js";
 import type { Report } from "./subscribers.js";
@@ -89,6 +90,37 @@ function found(address: string, { unsubscribed, reported }: Standing): Block[] {
 
 const page = (...blocks: Block[]): Response => ({ blocks: [...HEADER, ...blocks] });
 
+const REAPPLY = "reapply";
+
+/** What the admin is told, and can do, about restoring the subscriber database. */
+function restores(recorded: boolean, cursor?: string): Block[] {
+  if (!recorded) {
+    return [
+      {
+        type: "context",
+        text: "No record is kept for restores: after restoring the subscriber database, unsubscribes and erasures since the restore point are lost, so do not send to the restored list. See the plugin's README.",
+      },
+    ];
+  }
+  return [
+    {
+      type: "context",
+      text: `The unsubscribes, erasures, bounces and complaints of the last ${RESTORE_KEPT_DAYS} days are applied to the list again and again by the scheduled tasks, so a restored database is brought up to date by itself. After a restore you can also do it now.`,
+    },
+    {
+      type: "actions",
+      elements: [
+        {
+          type: "button",
+          action_id: REAPPLY,
+          label: cursor ? "Continue re-applying" : "Re-apply now",
+          value: cursor ? { cursor } : {},
+        },
+      ],
+    },
+  ];
+}
+
 async function show(subscribers: SubscriberProvider, address: string): Promise<Response> {
   return page(...found(address, await subscribers.suppression(address)));
 }
@@ -101,10 +133,22 @@ export async function suppressionsAdmin(ctx: RouteContext, config: SignupConfig)
   }
   const input = record(ctx.input);
   const action = input["action_id"];
-  if (action !== "lookup" && action !== "lift") return page();
+  const recorded = !!config.restoreRecord;
+  if (action !== "lookup" && action !== "lift" && !(action === REAPPLY && recorded)) return page(...restores(recorded));
   try {
     const vaults = await openVaults();
     if (!vaults.length) return page(banner("Suppressions", "Set EMDASH_ENCRYPTION_KEY first.", "error"));
+    if (action === REAPPLY) {
+      const from = record(input["value"])["cursor"];
+      const done = await applyPage(ctx, config, typeof from === "string" ? from : undefined);
+      ctx.log.info("newsletter restore record applied", { user: ctx.user?.id ?? null, changed: done.changed });
+      const applied = `${done.read} entries checked, ${done.changed} changed the list.`;
+      const message = done.cursor ? `${applied} There are more: press Continue.` : `${applied} That was the last of them.`;
+      return {
+        ...page(banner("Restore record", message, "default"), ...restores(true, done.cursor ?? undefined)),
+        toast: { type: "success", message },
+      };
+    }
     let address: string;
     try {
       address = normaliseEmail(record(action === "lookup" ? input["values"] : input["value"])["address"]);
@@ -114,6 +158,7 @@ export async function suppressionsAdmin(ctx: RouteContext, config: SignupConfig)
     const subscribers = config.subscribers(ctx, { vaults });
     if (action === "lookup") return await show(subscribers, address);
     const reason = await subscribers.lift(address);
+    await forgetReports(ctx, config, vaults, address);
     // Never the address, or its hash.
     if (reason) ctx.log.info("newsletter suppression lifted", { reason, user: ctx.user?.id ?? null });
     const standing = await subscribers.suppression(address);

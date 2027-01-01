@@ -4,7 +4,7 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { libsqlSubscriberStore, postgresSubscriberStore } from "@cultpodcasts/emdash-newsletter-sql";
+import { libsqlRestoreRecord, libsqlSubscriberStore, postgresRestoreRecord, postgresSubscriberStore } from "@cultpodcasts/emdash-newsletter-sql";
 
 export const backend = () => (process.env.NEWSLETTER_TEST_BACKEND === "postgres" ? postgres() : libsql());
 
@@ -16,6 +16,7 @@ async function libsql() {
   return {
     NAME: "libSQL",
     subscriberStore: libsqlSubscriberStore,
+    restoreRecord: libsqlRestoreRecord,
     connect(url = ":memory:") {
       const client = createClient({ url });
       clients.push(client);
@@ -46,7 +47,8 @@ async function postgres() {
     return schemas.get(schema);
   };
   const connect = (schema = name()) => {
-    const pool = new pg.Pool({ connectionString, max: 3, options: `-c search_path=${schema}` });
+    // Idle connections are given up at once, or the many databases the tests make use all the server has.
+    const pool = new pg.Pool({ connectionString, max: 3, idleTimeoutMillis: 100, options: `-c search_path=${schema}` });
     pools.push(pool);
     const query = async (text, values) => {
       await create(schema);
@@ -64,6 +66,7 @@ async function postgres() {
   return {
     NAME: "Postgres",
     subscriberStore: postgresSubscriberStore,
+    restoreRecord: postgresRestoreRecord,
     connect: (url) => connect(url === ":memory:" ? undefined : url),
     fileUrl: name,
     stored: async (schema) => {

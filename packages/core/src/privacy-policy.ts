@@ -12,6 +12,7 @@
 import type { PluginContext, StorageCollection } from "emdash";
 import { sha256 } from "./crypto.js";
 import type { ResolvedOptions } from "./options.js";
+import { RESTORE_KEPT_DAYS } from "./restore-record.js";
 import { DELIVERY_KEPT_DAYS } from "./send.js";
 import { chosenTransport, type SignupConfig } from "./signup.js";
 import { DAY_MS, HOUR_MS, MAX_PENDING_MS } from "./subscribers.js";
@@ -66,11 +67,13 @@ const names = (all: string[]) => (all.length < 2 ? all.join("") : `${all.slice(0
 export interface PolicyFacts {
   options: ResolvedOptions;
   subscribers: SubscriberFacts;
+  /** Set when unsubscribes and erasures are also recorded elsewhere, for restores: what is known of where. */
+  restoreRecord?: { dataLocation?: string; backupRetention?: string };
   /** The transport that sends, or none while none is chosen. */
   email?: { id: string; name: string; facts: TransportPrivacyFacts; reports: boolean };
 }
 
-export function policySections({ options, subscribers, email }: PolicyFacts): PolicySection[] {
+export function policySections({ options, subscribers, restoreRecord, email }: PolicyFacts): PolicySection[] {
   const { privacy, newsletters, confirmHours } = options;
   const supplied = email ? privacy.emailServices?.[email.id] : undefined;
   const service = email?.name;
@@ -174,6 +177,10 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
           `We delete the records of who a newsletter was sent to ${DELIVERY_KEPT_DAYS} days after it has finished sending, or after its sending is cancelled; this may not happen at once. While it is still being sent, or if its sending is paused, they are kept with no set time limit.`,
           "We keep a copy of each newsletter we send, with no set time limit. These copies contain no subscriber's address.",
           backups.filter(Boolean).join(" "),
+          !!restoreRecord &&
+            `So that it can be done again after a backup is restored, we also note in a separate database each unsubscribe, erasure, and report that an address cannot receive email or that a message was spam: the code calculated from your address, a label for the secret key used, which of these it was, the newsletter if only one, and the date, but not your address. A note is deleted after ${RESTORE_KEPT_DAYS} days; this may not happen at once.`,
+          restoreRecord?.dataLocation && `That separate database is held in ${restoreRecord.dataLocation}.`,
+          restoreRecord?.backupRetention && `Backups of it are kept for ${restoreRecord.backupRetention}.`,
         ),
         {
           ...paragraph(
@@ -202,6 +209,7 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
           "the code calculated from your address, with any note that it could not receive email or reported spam;",
           "the limited record of a newsletter that has not finished sending, described above;",
           "database backups;",
+          !!restoreRecord && `the note kept for ${RESTORE_KEPT_DAYS} days in case a backup is restored;`,
           `what ${service ?? "our email service"} holds, the servers' own logs, or emails already in your mailbox.`,
         ),
       ],
@@ -217,7 +225,11 @@ export async function retentionStatements(ctx: PluginContext, config: SignupConf
 }
 
 async function factsFor(ctx: PluginContext, config: SignupConfig): Promise<PolicyFacts> {
-  const facts: PolicyFacts = { options: config.options, subscribers: await config.subscriberFacts(ctx) };
+  const facts: PolicyFacts = {
+    options: config.options,
+    subscribers: await config.subscriberFacts(ctx),
+    ...(config.restoreRecord ? { restoreRecord: config.restoreRecord.privacyFacts ?? {} } : {}),
+  };
   const transport = await chosenTransport(ctx, config);
   if (!transport) return facts;
   const { id, name } = transport;

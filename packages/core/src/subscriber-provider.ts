@@ -40,6 +40,7 @@
  *   confirms anyone for an admin.
  */
 import { PluginRouteError } from "emdash";
+import type { RestoreEntry } from "./restore-record.js";
 import type { Consent, ConsentRequest, Report, SignupSource } from "./subscribers.js";
 
 export interface SignupInput {
@@ -189,6 +190,16 @@ export interface SubscriberProvider {
    * with what the list holds under each. Changes nothing.
    */
   stored(address: string): Promise<Stored[]>;
+  /** Whose confirmation link a token is, if anyone's. Changes nothing. */
+  holderOf(token: string): Promise<string | undefined>;
+  /** Which key a reference was made under, if anything is held under it. Changes nothing. */
+  keyIdOf(subscriber: string): Promise<string | undefined>;
+  /**
+   * Applies one entry of the record kept for restores (restore-record.ts) to a list that may be
+   * older than it. Whatever was asked for or confirmed after the entry's date is left. True if
+   * anything changed. Safe to repeat. Throws {@link unavailable} if it cannot record it.
+   */
+  reapply(entry: RestoreEntry): Promise<boolean>;
   /** Deletes whatever was never confirmed and is too old to keep. */
   purge(limits: PurgeLimits): Promise<void>;
 }
