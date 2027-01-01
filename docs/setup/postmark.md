@@ -8,12 +8,14 @@ There are two ways: the web console, and Postmark's API with `curl`. No Terrafor
 
 Postmark has two tokens. The **Account API token** (account's API Tokens page) manages domains. The **Server API token** (the server's **API Tokens** tab) sends and manages webhooks, and is the only one the plugin needs. Keep the account token out of the site.
 
-For the commands, read tokens into the shell without putting them in its history:
+The commands in this guide are for bash or zsh (on Windows, Git Bash or WSL): `read -rs` and the quoting do not work in PowerShell. Read tokens into the shell so that they stay out of its history:
 
 ```sh
 read -rs POSTMARK_ACCOUNT_TOKEN   # paste, press Enter
 read -rs POSTMARK_SERVER_TOKEN
 ```
+
+The tokens, and the webhook password below, are still given to `curl` as arguments, so others on the same machine may see them in the process list while a command runs. Use a machine only you use.
 
 ## 1. Server and streams
 

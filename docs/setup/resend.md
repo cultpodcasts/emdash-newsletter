@@ -9,8 +9,10 @@ There are three ways: the web dashboard, Resend's [CLI](https://resend.com/docs/
 The CLI and `curl` need an API key with **full access** for setting up. Keep it out of the site: the plugin gets its own key with sending access only. For the commands:
 
 ```sh
-read -rs RESEND_API_KEY && export RESEND_API_KEY
+read -rs RESEND_API_KEY && export RESEND_API_KEY   # paste, press Enter
 ```
+
+The commands in this guide are for bash or zsh (on Windows, Git Bash or WSL): `read -rs` and the quoting do not work in PowerShell. `read -rs` keeps the key out of the shell's history, but `curl` is given it as an argument, so others on the same machine may see it in the process list while a command runs.
 
 ## 1. Sending domain and DNS
 
@@ -86,6 +88,9 @@ The CLI and API answers include the `signing_secret`. A report the site cannot t
 | From address | on the verified domain |
 | Resend: API key | the key from step 2 |
 | Resend: Webhook signing secret | from step 3 |
+| Postal address | needed to sign up while **Meet CASL** is on (the default) |
+| Contact email or web address | needed to sign up while **Meet CASL** is on |
+| From name | needed with CASL on only if the site has no name |
 
 ## 5. Suppressions
 
@@ -99,7 +104,7 @@ Resend has [test addresses](https://resend.com/docs/dashboard/emails/send-test-e
 2. The site's log should show `newsletter address suppressed`, and **Plugins**, **Suppressions** should say it bounced.
 3. Repeat with `complained@resend.dev`.
 
-Labels such as `bounced+two@resend.dev` give a fresh address for another try. This needs the signup form and its settings to be complete.
+Labels such as `bounced+two@resend.dev` give a fresh address for another try. This needs a [signup form](../../README.md#7-add-a-signup-form) on your site and the [settings above](#4-plugin-settings), the CASL ones included: until they are set, signup is refused.
 
 ## What could not be checked
 

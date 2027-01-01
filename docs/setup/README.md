@@ -55,4 +55,7 @@ If the site already has a key, keep it: see [changing the key](../../README.md#c
 
 These are entered in the site's admin: **Plugins**, then the newsletter plugin's settings (`https://example.com/_emdash/admin/plugins-manager/emdash-newsletter/settings`). The plugin has no command line or Terraform way to set them. They are kept in the site's database, with `secret` fields encrypted by EmDash.
 
-What each general setting does is in the [main README](../../README.md#6-fill-in-the-settings). The fields of each service are in its guide. For a test of bounce reports you need at least **From address**, **Test address** and the service's fields.
+What each general setting does is in the [main README](../../README.md#6-fill-in-the-settings). The fields of each service are in its guide. What a test of bounce reports needs differs:
+
+- **SES and Postmark** (a test send from the Round-up page): **From address**, **Test address**, the service's fields and a published post.
+- **Resend** (a real signup, as it sends no newsletters): **From address**, the service's fields, a [signup form](../../README.md#7-add-a-signup-form) and, with **Meet CASL** on as it is by default, **Postal address**, **Contact email or web address** and a sender name (**From name**, or the site's name).

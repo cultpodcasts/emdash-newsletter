@@ -56,7 +56,7 @@ SES publishes them to an SNS topic, and SNS posts them to the site. In the same 
    aws sns set-topic-attributes --topic-arn TOPIC_ARN --attribute-name SignatureVersion --attribute-value 2
    ```
 
-   SES also needs permission to publish: add `sns:Publish` for `ses.amazonaws.com` to the topic's access policy ([the statement](https://github.com/cultpodcasts/emdash-newsletter/blob/main/docs/setup/amazon-ses.md#4-bounce-and-complaint-reports)).
+   SES also needs permission to publish: replace the topic's default access policy with one allowing `sns:Publish` to `ses.amazonaws.com` ([the policy](https://github.com/cultpodcasts/emdash-newsletter/blob/main/docs/setup/amazon-ses.md#4-bounce-and-complaint-reports)).
 
 2. Subscribe `https://your-site/_emdash/api/plugins/emdash-newsletter/email-events?transport=ses` to the topic with the **HTTPS** protocol. Leave **raw message delivery off**: it removes the signature. The site confirms the subscription itself; check that it shows as confirmed.
 3. Keep reports the site cannot take. **By default SNS [retries 3 times, 20 seconds apart](https://docs.aws.amazon.com/sns/latest/dg/sns-message-delivery-retries.html), then discards the message**, so one sent during an outage or a deploy, or before a setting is fixed, is lost. It does not retry a `403` at all. On the subscription, do one or both:

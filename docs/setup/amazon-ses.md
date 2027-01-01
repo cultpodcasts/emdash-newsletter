@@ -44,7 +44,14 @@ provider "aws" { region = var.region }
 provider "cloudflare" {} # reads CLOUDFLARE_API_TOKEN
 
 data "aws_caller_identity" "current" {}
+
+# The identity's ARN, built from the domain, so the later blocks work however the identity was made.
+locals {
+  identity_arn = "arn:aws:ses:${var.region}:${data.aws_caller_identity.current.account_id}:identity/${var.domain}"
+}
 ```
+
+Sections 2, 4 and 5 do not need section 1 to have been done with Terraform: if you made the identity by console or CLI, leave out section 1's blocks and keep these.
 
 With DNS elsewhere, leave out the `cloudflare` provider, `zone_id` and the `cloudflare_dns_record` blocks, and add the records with your DNS host.
 
@@ -90,17 +97,28 @@ The AWS CLI does not manage DNS outside Route 53. Add the records at your DNS ho
 
 ### Terraform
 
-The provider's documentation lists no attribute for the signing hosted zone, so look it up once with the `get-email-identity` command above (or the console's records) and set `dkim_zone` to it.
+This takes **two applies**. The provider's documentation lists no attribute for the signing hosted zone, which differs between regions, so there is no default: the first apply makes the identity and no DKIM records; then look the zone up with the `get-email-identity` command above (or in the console's records), set `dkim_zone` to it (in a `.tfvars` file, so that it stays set) and apply again. Until it is set, Terraform warns, and the identity cannot verify.
 
 ```hcl
-variable "dkim_zone" { default = "dkim.amazonses.com" } # check yours
+variable "dkim_zone" {
+  description = "SigningHostedZone of the identity. Unset on the first apply."
+  type        = string
+  default     = null
+}
+
+check "dkim_zone_set" {
+  assert {
+    condition     = var.dkim_zone != null
+    error_message = "No DKIM records yet: set dkim_zone to the identity's SigningHostedZone and apply again."
+  }
+}
 
 resource "aws_sesv2_email_identity" "sending" {
   email_identity = var.domain
 }
 
 resource "cloudflare_dns_record" "dkim" {
-  count   = 3
+  count   = var.dkim_zone == null ? 0 : 3
   zone_id = var.zone_id
   name    = "${aws_sesv2_email_identity.sending.dkim_signing_attributes[0].tokens[count.index]}._domainkey.${var.domain}"
   type    = "CNAME"
@@ -196,7 +214,7 @@ resource "aws_iam_user_policy" "newsletter_send" {
     Statement = [{
       Effect    = "Allow"
       Action    = "ses:SendEmail"
-      Resource  = aws_sesv2_email_identity.sending.arn
+      Resource  = local.identity_arn
       Condition = { StringEquals = { "ses:FromAddress" = var.from_address } }
     }]
   })
@@ -233,14 +251,16 @@ SES publishes to an SNS topic, and SNS posts to
 The order matters:
 
 1. Create the topic.
-2. Allow SES to publish to it.
+2. Replace its access policy with one that allows SES to publish to it.
 3. Put its ARN in the **SNS topic ARN** setting. The site refuses everything else, the subscription request included.
 4. Subscribe the site, with raw message delivery **off** (it removes the signature).
-5. Tell SES to publish bounces and complaints to the topic.
+5. Once the subscription is confirmed, tell SES to publish bounces and complaints to the topic. AWS lists a [subscribed endpoint as a prerequisite](https://docs.aws.amazon.com/ses/latest/dg/configure-sns-notifications.html) of this step.
 
 Keeping what could not be delivered (a longer retry and a dead-letter queue) is strongly advised: [why](../../packages/ses/README.md#bounces-and-complaints).
 
 Anyone who can publish to the topic can suppress addresses, so give nothing else that permission.
+
+A new topic's default access policy lets [the account that owns it](https://docs.aws.amazon.com/sns/latest/dg/sns-create-topic.html) publish. **Replace it** with the one below rather than adding to it, as every method here does. AWS's SES page says to add the statement, which leaves the default in place. Users and roles of your account whose own IAM policies allow `sns:Publish` on the topic can still publish after replacing it.
 
 The topic's access policy, saved as `topic-policy.json`:
 
@@ -298,12 +318,12 @@ The dead-letter queue's access policy, which lets only this topic send to it:
 ### Console
 
 1. [SNS console](https://console.aws.amazon.com/sns/): **Topics**, **Create topic**, type **Standard** (SES cannot use FIFO), name `newsletter-ses-reports`. Under **Delivery retry policy (HTTP/S)** set the retry values above, then **Create topic**.
-2. On the topic, **Edit**, open **Access policy**, and **add** the statement above to the policy already there.
+2. On the topic, **Edit**, open **Access policy**, and in the JSON editor **replace the whole policy** with the one above (`topic-policy.json`). **Save changes**.
 3. Copy the topic's ARN into the plugin's **SNS topic ARN** setting and save.
 4. Dead-letter queue: in the [SQS console](https://console.aws.amazon.com/sqs/), **Create queue** (standard) `newsletter-ses-dlq`, **Message retention period** 14 days, and an **Access policy** with the policy above.
 5. In SNS: **Subscriptions**, **Create subscription**: the topic's ARN, protocol **HTTPS**, the endpoint above, raw message delivery off. Under **Redrive policy (dead-letter queue)** enable it with the queue's ARN. **Create subscription**.
 6. The site confirms the subscription itself. Refresh and check it no longer shows as pending. If it does, check the ARN setting and the site's log, then create the subscription again.
-7. SES console: **Identities**, your domain, **Notifications** tab, **Feedback notifications**, **Edit**: choose the topic for **Bounce** and **Complaint**, **Save changes**.
+7. Once it is confirmed, in the SES console: **Identities**, your domain, **Notifications** tab, **Feedback notifications**, **Edit**: choose the topic for **Bounce** and **Complaint**, **Save changes**.
 
 The console steps leave the topic signing with SHA-1 (`SignatureVersion` 1), which the plugin accepts. SHA-256 is better; set it with the one CLI command below or with Terraform.
 
@@ -318,7 +338,7 @@ aws sns set-topic-attributes --topic-arn $TOPIC \
   --attribute-name Policy --attribute-value file://topic-policy.json
 ```
 
-The second command **replaces** the topic's access policy. Your own IAM permissions still let you manage it.
+The second command **replaces** the topic's default access policy. You can still manage the topic through your own IAM permissions.
 
 Now put the ARN in the plugin's **SNS topic ARN** setting. Then the dead-letter queue, with the policy above, saved as `dlq-attributes.json` (`Policy` is that JSON inside a string):
 
@@ -386,7 +406,7 @@ resource "aws_sns_topic_policy" "reports" {
       Resource  = aws_sns_topic.reports.arn
       Condition = { StringEquals = {
         "AWS:SourceAccount" = data.aws_caller_identity.current.account_id
-        "AWS:SourceArn"     = aws_sesv2_email_identity.sending.arn
+        "AWS:SourceArn"     = local.identity_arn
       } }
     }]
   })
@@ -431,16 +451,17 @@ resource "aws_sns_topic_subscription" "site" {
   depends_on     = [aws_sqs_queue_policy.reports_dlq]
 }
 
+# Only with the subscription: AWS lists a subscribed endpoint as a prerequisite.
 resource "aws_ses_identity_notification_topic" "reports" {
-  for_each          = toset(["Bounce", "Complaint"])
-  identity          = aws_sesv2_email_identity.sending.email_identity
+  for_each          = var.subscribe ? toset(["Bounce", "Complaint"]) : toset([])
+  identity          = var.domain
   notification_type = each.key
   topic_arn         = aws_sns_topic.reports.arn
-  depends_on        = [aws_sns_topic_policy.reports]
+  depends_on        = [aws_sns_topic_policy.reports, aws_sns_topic_subscription.site]
 }
 ```
 
-Run `terraform apply`, save the `topic_arn` output in the plugin's settings, then `terraform apply -var subscribe=true`. Keep `subscribe = true` afterwards (in a `.tfvars` file), or a later apply removes the subscription. The provider cannot delete a subscription that was never confirmed.
+Run `terraform apply`, save the `topic_arn` output in the plugin's settings, then `terraform apply -var subscribe=true`. The second apply makes the subscription and then sets the identity's **Bounce** and **Complaint** topic. Keep `subscribe = true` afterwards (in a `.tfvars` file), or a later apply removes both. The provider cannot delete a subscription that was never confirmed.
 
 ### A configuration set instead
 
