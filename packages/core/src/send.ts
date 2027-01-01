@@ -531,8 +531,11 @@ async function sweepRecords(ctx: PluginContext, { deliveries }: DeliveryRecords,
     try {
       const ids = page.items.filter(({ data }) => recordsDeleted(data)).map(({ id }) => id);
       if (!ids.length) return;
-      const { items } = await deliveries.query({ where: { campaign: { in: ids } }, limit: 100 });
-      if (!items.length) return;
+      const where = { campaign: { in: ids } };
+      // Counted first: a count goes by the campaign index, but a query is read in the order the records
+      // were made, so in EmDash's storage one that finds none reads every record there is.
+      if (!(await deliveries.count(where))) return;
+      const { items } = await deliveries.query({ where, limit: 100 });
       await deliveries.deleteMany(items.map((item) => item.id));
       // There may be more, so the next run looks at the same sends.
       if (items.length === 100) next = { due: now, ...(cursor ? { cursor } : {}) };

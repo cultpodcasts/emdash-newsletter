@@ -89,6 +89,9 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
             return target.count(where);
           };
         }
+        if (fault.asked && (key === "query" || key === "count")) {
+          return async (asked) => (fault.asked.push(key), target[key](asked));
+        }
         if (fault.beforeCut && key === "compareAndSet") {
           return async (id, revision, data) => {
             if (data.cut) await fault.beforeCut();
@@ -1512,4 +1515,26 @@ test("the records of a send that can still run, or of an earlier build's, are no
   s.clock.now += HOUR;
   await s.run();
   assert.equal(await s.deliveries.count(), before);
+});
+
+test("a pass that finds nothing only counts the records, and queries them only to delete some", async () => {
+  const s = await site();
+  await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  const { id: campaign } = await s.send();
+  s.clock.now += 30 * DAY;
+  await s.run();
+  /** What one pass of the sweep asks of the delivery records. */
+  const pass = async () => {
+    s.clock.now += HOUR;
+    s.fault.asked = [];
+    await s.run();
+    return s.fault.asked;
+  };
+  // A query that finds none reads every record in EmDash's storage; a count goes by the campaign index.
+  assert.deepEqual(await pass(), ["count"]);
+  await bringBack(s, campaign);
+  assert.deepEqual(await pass(), ["count", "query"]);
+  assert.equal(await records(s, campaign), 0);
 });
