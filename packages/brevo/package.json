@@ -1,0 +1,37 @@
+{
+  "name": "@cultpodcasts/emdash-newsletter-brevo",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Brevo contact list service for the EmDash newsletter plugin (in development; the plugin cannot use it yet)",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "!dist/tsconfig.tsbuildinfo"
+  ],
+  "scripts": {
+    "prepack": "node ../../scripts/build.mjs brevo"
+  },
+  "engines": {
+    "node": ">=22.23.5"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cultpodcasts/emdash-newsletter.git",
+    "directory": "packages/brevo"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "@cultpodcasts:registry": "https://npm.pkg.github.com"
+  },
+  "peerDependencies": {
+    "@cultpodcasts/emdash-newsletter": ">=0.0.1 <0.1.0"
+  }
+}

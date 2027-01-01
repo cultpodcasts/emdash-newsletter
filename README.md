@@ -38,6 +38,8 @@ Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not 
 | [Resend](packages/resend/README.md) (`packages/resend`) | Written; not yet tried against Resend |
 | Your own | Works: [write one](#writing-an-email-transport) |
 
+Contact services: [Brevo](packages/brevo/README.md) (`packages/brevo`) is written against an interface the plugin does not use yet, so it cannot be chosen. It has not been tried against Brevo and is not published.
+
 ## Install
 
 Needs Node 22.23.5 or later and an EmDash site on EmDash 1.8.0 or a later 1.x (only 1.8.0 has been tried).
