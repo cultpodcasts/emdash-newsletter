@@ -673,7 +673,7 @@ test("plugin on libSQL: while the subscriber database is not in use, a send's du
 });
 
 test("plugin on libSQL: records brought back to a send whose records were deleted are deleted again", async () => {
-  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const store = subscriberStore(connect(fileUrl()));
   const s = await site(store);
   await s.subscribe(EMAIL);
   await s.approve();
