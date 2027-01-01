@@ -11,7 +11,10 @@ import { runMigrations } from "emdash/db";
 import { createDialect } from "emdash/db/sqlite";
 import { createSettingsAccess, OptionsRepository, PluginStorageRepository } from "emdash/internal/plugins/host";
 import { Kysely } from "kysely";
+import { builtinSubscribers } from "../packages/core/dist/builtin-subscribers.js";
+import { resolveOptions } from "../packages/core/dist/options.js";
 import { renderPortableText } from "../packages/core/dist/portable-text.js";
+import { openVaults } from "../packages/core/dist/vault.js";
 import { THUMBNAIL_HOSTS } from "../packages/core/dist/embeds.js";
 
 const SITE = "https://news.example.com";
@@ -62,7 +65,8 @@ async function site({ settings = SETTINGS, transport, siteUrl = SITE, body = BOD
       site: { ...ctx.site, name: "Example News", url: siteUrl },
       url: (path) => siteUrl + path,
       // In place of EmDash's, which would go to the internet and need a storage backend.
-      ...(web ? { http: { fetch: web }, media: library } : {}),
+      ...(web ? { http: { fetch: web } } : {}),
+      media: library ?? usual(),
       log: { debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") },
     });
   const manager = new PluginManager({ db });
@@ -93,10 +97,19 @@ async function site({ settings = SETTINGS, transport, siteUrl = SITE, body = BOD
     subscribers,
     content,
     sends: new PluginStorageRepository(db, PLUGIN_ID, "sends", plugin.storage.sends.indexes),
+    pictures: new PluginStorageRepository(db, PLUGIN_ID, "pictures", plugin.storage.pictures.indexes),
     load: () => admin({ type: "page_load", page: "/roundup" }),
+    buttons: (response) => response.blocks.filter(({ type }) => type === "actions").flatMap(({ elements }) => elements),
     preview: (values = choice) => admin({ type: "form_submit", action_id: "preview", values }),
     sendTest: (value = choice) => admin({ type: "block_action", action_id: "send_test", value }),
   };
+}
+
+/** A library holding the file that {@link picture} names. */
+function usual() {
+  const away = outside();
+  away.put("01ABC");
+  return away.library;
 }
 
 const find = (response, type) => response.blocks.find((block) => block.type === type);
@@ -239,6 +252,25 @@ test("Portable Text becomes nested lists, quotes and code, and unsafe links are 
 });
 
 const FILE = "/_emdash/api/media/file";
+const bytesOf = (value) => [...value].map((c) => c.charCodeAt(0));
+/** A JPEG segment: its marker, then its length and what it holds. */
+const segment = (marker, text) => [0xff, marker, (text.length + 2) >> 8, (text.length + 2) & 255, ...bytesOf(text)];
+/** An Exif segment saying the picture is turned a quarter, with more that it should not give away. */
+const EXIF = "Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0GPS-51.5";
+/** A JPEG with metadata, and something after its end. `data` stands for the picture. */
+const jpeg = (data = "pixels") =>
+  new Uint8Array([
+    0xff, 0xd8,
+    ...segment(0xe0, "JFIF\0\x01\x02"),
+    ...segment(0xe1, EXIF),
+    ...segment(0xfe, "taken by Ada"),
+    ...segment(0xda, "\x01\x01\0\0?\0"),
+    ...bytesOf(data),
+    0xff, 0xd9,
+    ...bytesOf("motion photo"),
+  ]);
+const JPEG = jpeg();
+const held = (attachment) => Buffer.from(attachment.content, "base64").toString("latin1");
 const picture = (url, extra = {}) => ({ _type: "image", _key: crypto.randomUUID(), asset: { _ref: "01ABC", url }, ...extra });
 const render = (blocks) => renderPortableText(blocks, { url: (path) => SITE + path, articleUrl: `${SITE}/posts/week-1` });
 
@@ -252,17 +284,18 @@ test("the post's images are in both versions of the email, with alt text, captio
   });
   const banners = (await s.preview()).blocks.filter((block) => block.type === "banner");
   assert.equal(banners.find(({ title }) => title === "Left out of the email"), undefined);
-  assert.match(banners.find(({ title }) => title === "Images").description, /^2 images are loaded.*Without alt text: 1\./);
+  assert.match(banners.find(({ title }) => title === "Images").description, /^2 images are attached to each email.*Without alt text: 1\./);
   await s.sendTest();
-  const { html, text } = s.fake.sent[0].message;
+  const { html, text, attachments } = s.fake.sent[0].message;
+  const cid = `cid:${attachments[0].contentId}`;
   assert.ok(
     html.includes(
-      `<img src="${SITE}${FILE}/01AAA.jpg" alt="A &quot;court&quot; &lt;room&gt;" width="568" style="display:block;max-width:100%;height:auto;border:0">` +
+      `<img src="${cid}" alt="A &quot;court&quot; &lt;room&gt;" width="568" style="display:block;max-width:100%;height:auto;border:0">` +
         `<p class="caption">Outside &amp; in</p>`,
     ),
     html,
   );
-  assert.ok(html.includes(`<a href="${SITE}/sources"><img src="${SITE}${FILE}/01BBB.png" alt="" style=`), html);
+  assert.ok(html.includes(`<a href="${SITE}/sources"><img src="${cid}" alt="" style=`), html);
   assert.ok(text.includes(`[Image: A "court" <room>]\nOutside & in\n\n[Image] (${SITE}/sources)`), text);
 });
 
@@ -325,12 +358,14 @@ test("an image is no wider than the email or stretched to it, and a gallery's im
 });
 
 test("approval holds the previewed images: a changed one refuses it, and an approved copy keeps them", async () => {
-  const body = [para([span("Words")]), picture(`${FILE}/01AAA.jpg`)];
-  const s = await site({ body });
+  const away = outside();
+  away.put("first", jpeg("first"));
+  away.put("second", jpeg("second"));
+  const of = (id) => ({ _type: "image", _key: id, asset: { _ref: id, url: `${FILE}/${id}.jpg` } });
+  const body = [para([span("Words")]), of("first")];
+  const s = await site({ body, ...away });
   const change = () =>
-    s.content.update("posts", s.published.id, {
-      data: { title: "Weekly summary", content: [body[0], picture(`${FILE}/01BBB.jpg`)] },
-    });
+    s.content.update("posts", s.published.id, { data: { title: "Weekly summary", content: [body[0], of("second")] } });
   const approval = async () =>
     find(await s.preview(), "actions").elements.find(({ action_id }) => action_id === "approve").value;
   const approve = (value) => s.admin({ type: "block_action", action_id: "approve", value });
@@ -341,7 +376,10 @@ test("approval holds the previewed images: a changed one refuses it, and an appr
   await approve(await approval());
   await s.content.update("posts", s.published.id, { data: { title: "Weekly summary", content: [body[0]] } });
   const [{ data }] = (await s.sends.query({})).items;
-  assert.ok(data.approved.content.html.includes(`${SITE}${FILE}/01BBB.jpg`));
+  const [kept] = data.approved.pictures;
+  assert.ok(data.approved.content.html.includes(`cid:${kept.contentId}`));
+  const [{ data: copy }] = (await s.pictures.query({ limit: 10 })).items;
+  assert.ok(Buffer.from(copy.content, "base64").includes("second"));
 });
 
 test("an image's alt text is the block's, or else the file's", () => {
@@ -354,7 +392,6 @@ test("an image's alt text is the block's, or else the file's", () => {
 
 /* Videos and social posts (cultpodcasts/freedomtimes#342). */
 
-const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
 const ARTICLE = `${SITE}/posts/week-1`;
 
 /** The media library, and what the providers answer. `asked` gets every address fetched. */
@@ -362,7 +399,11 @@ function outside({ bluesky = {}, down = false, bytes = JPEG } = {}) {
   const asked = [];
   const files = new Map();
   let made = 0;
+  /** Puts a file in the library, or replaces the one of that id. */
+  const put = (id, data = JPEG, width = 480) =>
+    files.set(id, { id, url: `/_emdash/api/media/asset/${id}/${id}.jpg`, width, size: data.byteLength, data });
   return {
+    put,
     asked,
     files,
     web: async (address) => {
@@ -374,9 +415,14 @@ function outside({ bluesky = {}, down = false, bytes = JPEG } = {}) {
     },
     library: {
       get: async (id) => files.get(id) ?? null,
+      readBytes: async (id, { maxBytes }) => {
+        const file = files.get(id);
+        if (!file || file.size > maxBytes) throw new Error("cannot be read");
+        return { bytes: file.data };
+      },
       upload: async (filename, contentType, data) => {
         const mediaId = `media${++made}`;
-        files.set(mediaId, { id: mediaId, filename, contentType, width: 480, size: data.byteLength });
+        put(mediaId, new Uint8Array(data));
         return { mediaId, storageKey: `${mediaId}.jpg`, url: `${FILE}/${mediaId}.jpg` };
       },
       delete: async (id) => files.delete(id),
@@ -394,7 +440,8 @@ test("a video shows as the website's own copy of its thumbnail, linking to the a
   assert.match(JSON.stringify(banners), /picture linking to the article: 1\. As a link only, having no picture to copy: 0\./);
   await s.sendTest();
   const { html, text } = s.fake.sent[0].message;
-  assert.ok(html.includes(`<a href="${ARTICLE}"><img src="${SITE}${FILE}/media1.jpg" alt="Video on YouTube: A film" width="480"`), html);
+  const [attached] = s.fake.sent[0].message.attachments;
+  assert.ok(html.includes(`<a href="${ARTICLE}"><img src="cid:${attached.contentId}" alt="Video on YouTube: A film" width="480"`), html);
   assert.ok(html.includes(`<a href="${ARTICLE}">Video on YouTube: A film</a>`));
   assert.ok(text.includes(`[Video on YouTube: A film] (${ARTICLE})`));
   assert.ok(!/ytimg|youtu\.be|youtube\.com/.test(html + text), "nothing of the host's is in the email");
@@ -447,14 +494,94 @@ test("with no picture to copy, there is a link naming what is there", async () =
   }
 });
 
-test("a video's own holding picture on the website is used, and nothing is fetched", async () => {
+test("a video's own holding picture from the media library is used, and nothing is fetched", async () => {
   const away = outside();
-  const body = [words, { _type: "embed", provider: "video", id: `${FILE}/clip.mp4`, poster: `${FILE}/still.jpg` }, { ...youtube, poster: `${FILE}/film.png` }];
+  away.put("still", jpeg("still"));
+  away.put("film", jpeg("film"));
+  const poster = (id) => ({ _ref: id, url: `${FILE}/${id}.jpg` });
+  const body = [words, { _type: "embed", provider: "video", id: `${FILE}/clip.mp4`, poster: poster("still") }, { ...youtube, poster: poster("film") }];
   const s = await site({ body, ...away });
   await s.sendTest();
-  const { html } = s.fake.sent[0].message;
-  assert.ok(html.includes(`src="${SITE}${FILE}/still.jpg"`) && html.includes(`src="${SITE}${FILE}/film.png"`), html);
+  const { attachments } = s.fake.sent[0].message;
+  assert.deepEqual(attachments.map((a) => held(a).includes("still")), [true, false]);
   assert.deepEqual(away.asked, []);
+});
+
+/* Pictures attached to each email (cultpodcasts/freedomtimes#343). */
+
+const photo = { _type: "image", _key: "p", asset: { _ref: "photo", url: `${FILE}/01PHOTO.jpg` }, alt: "The court" };
+
+test("a picture is attached without its metadata, and the email fetches nothing from the website", async () => {
+  const away = outside();
+  away.put("photo");
+  const s = await site({ body: [words, photo, { ...photo, _key: "again" }], ...away });
+  await s.sendTest();
+  const { html, attachments } = s.fake.sent[0].message;
+  assert.equal(attachments.length, 1, "shown twice, attached once");
+  const [attached] = attachments;
+  assert.equal(attached.contentType, "image/jpeg");
+  assert.equal(html.split(`<img src="cid:${attached.contentId}" alt="The court"`).length, 3);
+  assert.ok(!html.includes("/_emdash/api/media/"), html);
+  const file = held(attached);
+  for (const gone of ["GPS", "Ada", "motion photo"]) assert.ok(!file.includes(gone), gone);
+  for (const kept of ["JFIF", "pixels"]) assert.ok(file.includes(kept), kept);
+  // Which way up it is, is still said.
+  assert.ok(file.includes("Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06"));
+});
+
+test("a picture that cannot be attached is said in the preview, and the email cannot be approved", async () => {
+  for (const [file, why] of [
+    [null, /not in the media library/],
+    [new Uint8Array(2_000_001), /over 2 MB/],
+    [new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'/>"), /not a JPEG/],
+  ]) {
+    const away = outside();
+    if (file) away.put("photo", file);
+    const s = await site({ body: [words, photo], ...away });
+    const response = await s.preview();
+    assert.match(JSON.stringify(response.blocks.filter(({ type }) => type === "banner")), why);
+    assert.ok(!s.buttons(response).some((b) => b.action_id === "approve"));
+    await s.sendTest();
+    const { message } = s.fake.sent[0];
+    assert.ok(message.html.includes("Part of this article is only on the website") && !message.attachments);
+  }
+});
+
+test("a transport that cannot attach is not sent a newsletter with pictures", async () => {
+  const away = outside();
+  away.put("photo");
+  const transport = createFakeTransport({ attachments: false });
+  const s = await site({ body: [words, photo], transport, ...away });
+  const response = await s.preview();
+  assert.match(JSON.stringify(response.blocks), /cannot attach pictures/);
+  assert.ok(!s.buttons(response).some((b) => b.action_id === "approve"));
+  assert.match((await s.sendTest()).toast.message, /cannot attach pictures/);
+  assert.equal(transport.sent.length, 0);
+});
+
+test("what is sent keeps the picture as approved, and the copy is deleted when the send finishes", async () => {
+  const away = outside();
+  away.put("photo", jpeg("as previewed"));
+  const s = await site({ body: [words, photo], ...away });
+  const approval = async () => s.buttons(await s.preview()).find((b) => b.action_id === "approve").value;
+  const press = (action_id, value) => s.admin({ type: "block_action", action_id, value });
+  const provider = builtinSubscribers(s.subscribers, resolveOptions(), { now: Date.now, vaults: await openVaults() });
+  await provider.confirm((await provider.signup({ email: "reader@example.org", newsletters: ["weekly"], source: "form" })).token);
+
+  // Replaced between the preview and the approval: preview again.
+  const stale = await approval();
+  away.put("photo", jpeg("as approved"));
+  assert.match((await press("approve", stale)).toast.message, /changed since that preview/);
+  await press("approve", await approval());
+  assert.equal((await s.pictures.query({ limit: 10 })).items.length, 1);
+
+  away.put("photo", jpeg("changed since"));
+  away.files.delete("photo");
+  await press("send_batch", { id: `weekly.${s.published.id}` });
+  assert.equal(s.fake.sent.length, 1);
+  assert.ok(held(s.fake.sent[0].message.attachments[0]).includes("as approved"));
+  assert.equal((await s.sends.get(`weekly.${s.published.id}`)).status, "sent");
+  assert.deepEqual((await s.pictures.query({ limit: 10 })).items, []);
 });
 
 test("other embeds are still left on the website", () => {

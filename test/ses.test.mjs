@@ -77,6 +77,21 @@ test("signs with Signature Version 4 for the ses service", async () => {
   assert.ok(!JSON.stringify(init).includes(SECRET));
 });
 
+test("attaches pictures inline, under their content ids", async () => {
+  const picture = { contentId: "abc@newsletter", filename: "picture-abc.jpg", contentType: "image/jpeg", content: "/9j/" };
+  const { body } = await send({ message: { attachments: [picture] } });
+  assert.deepEqual(body.Content.Simple.Attachments, [
+    {
+      FileName: "picture-abc.jpg",
+      ContentType: "image/jpeg",
+      ContentId: "abc@newsletter",
+      ContentDisposition: "INLINE",
+      ContentTransferEncoding: "BASE64",
+      RawContent: "/9j/",
+    },
+  ]);
+});
+
 test("adds the configuration set and extra headers only when given", async () => {
   const { body } = await send({
     settings: { configurationSet: " staging_set " },

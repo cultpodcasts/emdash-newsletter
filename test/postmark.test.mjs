@@ -59,6 +59,15 @@ test("posts one email to the transactional stream, with tracking off", async () 
   });
 });
 
+const PICTURE = { contentId: "abc@newsletter", filename: "picture-abc.jpg", contentType: "image/jpeg", content: "/9j/" };
+
+test("attaches pictures inline, under their content ids", async () => {
+  const { body } = await send({ message: { attachments: [PICTURE] } });
+  assert.deepEqual(body.Attachments, [
+    { Name: "picture-abc.jpg", Content: "/9j/", ContentType: "image/jpeg", ContentID: "cid:abc@newsletter" },
+  ]);
+});
+
 test("passes extra headers on", async () => {
   const headers = { "List-Unsubscribe": "<https://example.com/u>", "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" };
   const { body } = await send({ message: { headers } });

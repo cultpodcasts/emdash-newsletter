@@ -135,3 +135,10 @@ test("the plugin accepts the transport and allows its host", () => {
 test("does not offer to send newsletters", () => {
   assert.ok(!resendTransport().newsletters);
 });
+
+test("attaches pictures inline, under their content ids", async () => {
+  const picture = { contentId: "abc@newsletter", filename: "picture-abc.jpg", contentType: "image/jpeg", content: "/9j/" };
+  const { body } = await send({ message: { attachments: [picture] } });
+  assert.deepEqual(body.attachments, [{ filename: "picture-abc.jpg", content: "/9j/", content_id: "abc@newsletter" }]);
+});
+

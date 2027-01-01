@@ -46,7 +46,8 @@ registerHooks({
   },
 });
 const { EmDashRuntime } = await import("emdash/internal/plugin-test-runtime");
-const { ContentRepository, SchemaRegistry } = await import("emdash");
+const { ContentRepository, MediaRepository, SchemaRegistry } = await import("emdash");
+const { createStorage } = await import("emdash/storage/local");
 const { onRequest } = await import("emdash/internal/middleware/auth");
 const mcpRoute = await import("emdash/internal/routes/api/mcp");
 const pluginRoute = await import("emdash/internal/routes/api/plugins/_pluginId_/_...path_");
@@ -61,7 +62,12 @@ await registry.createCollection({ slug: "posts", label: "Posts", urlPattern: "/p
 await registry.createField("posts", { slug: "title", label: "Title", type: "string" });
 await registry.createField("posts", { slug: "content", label: "Content", type: "portableText" });
 const content = new ContentRepository(db);
-const body = [{ _type: "block", _key: "a", style: "normal", markDefs: [], children: [{ _type: "span", _key: "b", text: "This week's news", marks: [] }] }, { _type: "image", _key: "i", asset: { _ref: "01ABC", url: "/_emdash/api/media/file/01AAA.jpg" } }];
+// A picture in EmDash's own media library and storage, for the preview and approval to read.
+const storageConfig = { directory: join(directory, "media"), baseUrl: "/_emdash/api/media/file" };
+const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 7, 0x4a, 0x46, 0x49, 0x46, 0, 0xff, 0xda, 0, 2, 1, 2, 3, 0xff, 0xd9]);
+await createStorage(storageConfig).upload({ key: "01AAA.jpg", body: Buffer.from(jpeg), contentType: "image/jpeg" });
+const picture = await new MediaRepository(db).create({ filename: "court.jpg", mimeType: "image/jpeg", storageKey: "01AAA.jpg", size: jpeg.length });
+const body = [{ _type: "block", _key: "a", style: "normal", markDefs: [], children: [{ _type: "span", _key: "b", text: "This week's news", marks: [] }] }, { _type: "image", _key: "i", asset: { _ref: picture.id, url: "/_emdash/api/media/file/01AAA.jpg" } }];
 const post = (slug, title, status) =>
   content.create({
     type: "posts",
@@ -77,10 +83,13 @@ await new OptionsRepository(db).set("site:url", SITE);
 const fake = createFakeTransport();
 const plugin = createNewsletterPlugin({}, { transports: [fake] });
 const emdash = await EmDashRuntime.create({
-  config: { database: { entrypoint: "emdash/db/sqlite", config: { url }, type: "sqlite" } },
+  config: {
+    database: { entrypoint: "emdash/db/sqlite", config: { url }, type: "sqlite" },
+    storage: { entrypoint: "emdash/storage/local", config: storageConfig },
+  },
   plugins: [plugin],
   createDialect,
-  createStorage: null,
+  createStorage,
   sandboxEnabled: false,
   sandboxedPluginEntries: [],
   createSandboxRunner: null,

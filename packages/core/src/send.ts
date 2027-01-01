@@ -269,7 +269,12 @@ export async function approve(
   // Changed meanwhile: approved by someone else, or closed by the send task.
   if (!written.applied) return refusalOf(await sendsOf(ctx).get(id), now) ?? "The send changed meanwhile. Try again.";
   // Nothing holds the cancelled send's place in the list any more, and it names a subscriber.
-  if (current) await records.dropPosition(current.value.cursor);
+  if (current) {
+    await records.dropPosition(current.value.cursor);
+    // The cancelled one's pictures that this one does not have.
+    const held = new Set(pictures.map(({ contentId }) => contentId));
+    await dropPictures(ctx, id, current.value.approved.pictures?.filter(({ contentId }) => !held.has(contentId)));
+  }
   return null;
 }
 
