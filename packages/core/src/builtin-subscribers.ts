@@ -416,6 +416,11 @@ export function builtinSubscribers(
       await purgeExpiredSignups(subscribers, now(), limits);
     },
 
+    async holderOf(token) {
+      if (!TOKEN_PATTERN.test(token)) return undefined;
+      return (await subscribers.query({ where: { tokenHash: await sha256(token) }, limit: 1 })).items[0]?.id;
+    },
+
     async keyIdOf(id) {
       return (await subscribers.getVersioned(id))?.value.keyId;
     },

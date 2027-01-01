@@ -8,7 +8,7 @@
 import type { RouteContext } from "emdash";
 import { banner, record, type Block } from "./blocks.js";
 import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
-import { catchUp, forgetReports, isBehind, RESTORE_KEPT_DAYS } from "./restore-record.js";
+import { applyPage, forgetReports, RESTORE_KEPT_DAYS } from "./restore-record.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
 import type { Standing, SubscriberProvider } from "./subscriber-provider.js";
 import type { Report } from "./subscribers.js";
@@ -93,7 +93,7 @@ const page = (...blocks: Block[]): Response => ({ blocks: [...HEADER, ...blocks]
 const REAPPLY = "reapply";
 
 /** What the admin is told, and can do, about restoring the subscriber database. */
-function restores(recorded: boolean, behind = false): Block[] {
+function restores(recorded: boolean, cursor?: string): Block[] {
   if (!recorded) {
     return [
       {
@@ -103,21 +103,20 @@ function restores(recorded: boolean, behind = false): Block[] {
     ];
   }
   return [
-    ...(behind
-      ? [
-          banner(
-            "The list is older than the record",
-            "Nothing is sent or confirmed until the record has been applied. The scheduled tasks are doing it; pressing the button does more now.",
-          ),
-        ]
-      : []),
     {
       type: "context",
-      text: `A restore of the subscriber database is noticed, and the unsubscribes, erasures, bounces and complaints of the last ${RESTORE_KEPT_DAYS} days are applied to it again by itself.`,
+      text: `The unsubscribes, erasures, bounces and complaints of the last ${RESTORE_KEPT_DAYS} days are applied to the list again and again by the scheduled tasks, so a restored database is brought up to date by itself. After a restore you can also do it now.`,
     },
     {
       type: "actions",
-      elements: [{ type: "button", action_id: REAPPLY, label: "Re-apply now", value: {} }],
+      elements: [
+        {
+          type: "button",
+          action_id: REAPPLY,
+          label: cursor ? "Continue re-applying" : "Re-apply now",
+          value: cursor ? { cursor } : {},
+        },
+      ],
     },
   ];
 }
@@ -135,21 +134,18 @@ export async function suppressionsAdmin(ctx: RouteContext, config: SignupConfig)
   const input = record(ctx.input);
   const action = input["action_id"];
   const recorded = !!config.restoreRecord;
-  if (action !== "lookup" && action !== "lift" && !(action === REAPPLY && recorded)) {
-    // The page still opens if the record cannot be reached.
-    const behind = await isBehind(ctx, config).catch(() => false);
-    return page(...restores(recorded, behind));
-  }
+  if (action !== "lookup" && action !== "lift" && !(action === REAPPLY && recorded)) return page(...restores(recorded));
   try {
     const vaults = await openVaults();
     if (!vaults.length) return page(banner("Suppressions", "Set EMDASH_ENCRYPTION_KEY first.", "error"));
     if (action === REAPPLY) {
-      const done = await catchUp(ctx, config, true);
+      const from = record(input["value"])["cursor"];
+      const done = await applyPage(ctx, config, typeof from === "string" ? from : undefined);
       ctx.log.info("newsletter restore record applied", { user: ctx.user?.id ?? null, changed: done.changed });
       const applied = `${done.read} entries checked, ${done.changed} changed the list.`;
-      const message = done.done ? `${applied} That was the last of them.` : `${applied} There are more: press again.`;
+      const message = done.cursor ? `${applied} There are more: press Continue.` : `${applied} That was the last of them.`;
       return {
-        ...page(banner("Restore record", message, "default"), ...restores(true, !done.done)),
+        ...page(banner("Restore record", message, "default"), ...restores(true, done.cursor ?? undefined)),
         toast: { type: "success", message },
       };
     }

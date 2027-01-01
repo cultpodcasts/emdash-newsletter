@@ -190,6 +190,8 @@ export interface SubscriberProvider {
    * with what the list holds under each. Changes nothing.
    */
   stored(address: string): Promise<Stored[]>;
+  /** Whose confirmation link a token is, if anyone's. Changes nothing. */
+  holderOf(token: string): Promise<string | undefined>;
   /** Which key a reference was made under, if anything is held under it. Changes nothing. */
   keyIdOf(subscriber: string): Promise<string | undefined>;
   /**

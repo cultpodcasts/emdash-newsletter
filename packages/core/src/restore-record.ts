@@ -7,10 +7,10 @@
  * The site gives the database, in its own code (`restoreRecord`). It must not be the one being
  * restored. Without one nothing is recorded, and a restore loses what happened since its restore point.
  *
- * A restore is noticed by itself. The record holds a mark, changed with each entry, and the list's
- * database a copy of it: a list whose copy differs is older than the record. The whole record is then
- * applied to it, a page at a time by the scheduled tasks, and until that is done nothing is sent or
- * confirmed and no entry is deleted. A restore to a point after the last entry needs nothing.
+ * A restore is not detected: nothing here has to tell a restored list from a healthy one. Instead the
+ * record is gone through again and again, and it is asked about the people concerned before each
+ * batch is sent, before a signup and before a confirmation. Applying an entry the list already
+ * reflects changes nothing, and nothing asked for since its date is undone.
  */
 import type { PluginContext, StorageCollection } from "emdash";
 import { queueCleanup } from "./person.js";
@@ -45,9 +45,6 @@ export interface RestoreRecord {
   remove(subscribers: string[], kinds: RestoreKind[]): Promise<void>;
   /** Deletes entries dated before this. */
   removeBefore(at: string): Promise<void>;
-  /** What `setMark` last kept; null if nothing was. */
-  mark(): Promise<string | null>;
-  setMark(mark: string): Promise<void>;
   /** What the privacy text says of this database. Give only what you have checked. */
   readonly privacyFacts?: {
     /** Completing "That separate database is held in …". */
@@ -60,18 +57,18 @@ export interface RestoreRecord {
 /** The longest a backup of the subscriber database may be kept (cultpodcasts/freedomtimes#301). */
 export const RESTORE_KEPT_DAYS = 30;
 
-/** The list's copy of the mark, kept with its queued cleanups: it has none of their fields. */
-const MARK = "_restore-record";
+/** How long after going through the whole record it is gone through again. */
+const REST_MS = 60 * 60_000;
+const SWEEP = "applying-restore-record";
 
-interface Mark {
-  /** "" while the record is being applied, which matches no mark. */
-  stamp: string;
-  /** Where applying the record has got to. */
+/** Where going through the record has got to, kept in the site's own database. */
+interface Sweep {
+  /** When it goes on. */
+  due: number;
   cursor?: string;
+  /** When this time through began. */
+  started?: number;
 }
-
-const copies = (ctx: PluginContext, config: SignupConfig) =>
-  config.records(ctx).cleanups as unknown as StorageCollection<Mark>;
 
 /** A subscriber's id. A test email's links name none. */
 const SUBSCRIBER_ID = /^[0-9a-f]{64}$/;
@@ -84,23 +81,6 @@ async function reached<T>(ctx: PluginContext, work: () => Promise<T>): Promise<T
     ctx.log.error("newsletter restore record failed", { error: errorName(error) });
     throw unavailable();
   }
-}
-
-/**
- * Changes the mark, after an entry. The list's copy is changed with it only if it matched: one that
- * is behind the record stays behind. Throws {@link unavailable} if it cannot.
- */
-export async function markChange(ctx: PluginContext, config: SignupConfig): Promise<void> {
-  const record = config.restoreRecord;
-  if (!record) return;
-  await reached(ctx, async () => {
-    const before = await record.mark();
-    const own = copies(ctx, config);
-    const mine = await own.getVersioned(MARK);
-    const next = crypto.randomUUID();
-    await record.setMark(next);
-    if ((mine?.value.stamp ?? null) === before) await own.compareAndSet(MARK, mine?.revision ?? null, { stamp: next });
-  });
 }
 
 /** Records what someone did with a link of theirs. Throws {@link unavailable} if it cannot. */
@@ -116,12 +96,10 @@ export async function recordUnsubscribe(
   const keyId = (await list.keyIdOf(subscriber)) ?? "";
   const at = new Date(config.now()).toISOString();
   await reached(ctx, () => record.add({ subscriber, keyId, kind: "unsubscribe", newsletter, at }));
-  await markChange(ctx, config);
 }
 
 /**
  * Records something about an address, under every key. Throws {@link unavailable} if it cannot.
- * {@link markChange} is to follow, once the list has been changed.
  */
 export async function recordAddress(
   ctx: PluginContext,
@@ -152,85 +130,86 @@ export async function forgetReports(
   await reached(ctx, () => record.remove(ids, ["bounce", "complaint"]));
 }
 
-/** Applies entries to the list, and queues the delivery records an unsubscribe or erasure deletes. */
+/**
+ * Applies entries to the list. The delivery records are queued for the send task where the list had
+ * to be changed, and for an erasure always, as it can delete records while the list stays as it is.
+ */
 async function apply(ctx: PluginContext, config: SignupConfig, entries: RestoreEntry[]): Promise<number> {
   if (!entries.length) return 0;
   const list = config.subscribers(ctx);
   const records = config.records(ctx);
   let changed = 0;
   for (const entry of entries) {
-    if (await list.reapply(entry)) changed++;
+    const applied = await list.reapply(entry);
+    if (applied) changed++;
     const { subscriber, kind, newsletter, at } = entry;
-    if (kind === "unsubscribe" || kind === "erase") {
+    if (kind === "erase" || (kind === "unsubscribe" && applied)) {
       await queueCleanup(records, subscriber, newsletter, at, config.now(), kind === "erase");
     }
   }
   return changed;
 }
 
-/** Applies what the record holds of one address, before it is signed up on a list that may be old. */
+/**
+ * Applies what the record holds of these subscribers, so that a restored list is right about them
+ * before anything is done with them. One query where it holds nothing. Throws if it cannot be read.
+ */
+export async function applyTo(ctx: PluginContext, config: SignupConfig, subscribers: string[]): Promise<void> {
+  const record = config.restoreRecord;
+  if (!record || !subscribers.length) return;
+  await apply(ctx, config, await reached(ctx, () => record.find(subscribers)));
+}
+
+/** {@link applyTo} for an address, under every key. */
 export async function applyToAddress(
   ctx: PluginContext,
   config: SignupConfig,
   vaults: Vault[],
   address: string,
 ): Promise<void> {
-  const record = config.restoreRecord;
-  if (!record) return;
-  const ids = await Promise.all(vaults.map((vault) => vault.idFor(address)));
-  await apply(ctx, config, await reached(ctx, () => record.find(ids)));
-}
-
-/** Whether the list is older than the record. Changes nothing. */
-export async function isBehind(ctx: PluginContext, config: SignupConfig): Promise<boolean> {
-  const record = config.restoreRecord;
-  if (!record) return false;
-  const current = await reached(ctx, () => record.mark());
-  return current !== null && (await copies(ctx, config).get(MARK))?.stamp !== current;
-}
-
-export interface CaughtUp {
-  /** The list is not behind the record: nothing more is to be applied. */
-  done: boolean;
-  read: number;
-  changed: number;
+  if (!config.restoreRecord) return;
+  await applyTo(ctx, config, await Promise.all(vaults.map((vault) => vault.idFor(address))));
 }
 
 /**
- * If the list is older than the record, applies the next page of it: `sendBatchSize` entries, so that
- * it stays within a host's limits. `again` applies it whether or not that seems needed. Safe to repeat.
+ * One page of the record, applied: `sendBatchSize` entries, so that it stays within a host's limits.
+ * `cursor` carries on; null once the end is reached. Safe to repeat.
  */
-export async function catchUp(ctx: PluginContext, config: SignupConfig, again = false): Promise<CaughtUp> {
-  const record = config.restoreRecord;
-  const nothing = { done: true, read: 0, changed: 0 };
-  if (!record) return nothing;
-  const current = await reached(ctx, () => record.mark());
-  if (current === null && !again) return nothing;
-  const own = copies(ctx, config);
-  const mine = await own.getVersioned(MARK);
-  if (!again && mine?.value.stamp === current) return nothing;
-  const page = await reached(ctx, () => record.page(config.options.sendBatchSize, mine?.value.cursor));
+export async function applyPage(
+  ctx: PluginContext,
+  config: SignupConfig,
+  cursor?: string,
+): Promise<{ read: number; changed: number; cursor: string | null }> {
+  const record = config.restoreRecord!;
+  const page = await reached(ctx, () => record.page(config.options.sendBatchSize, cursor));
   const changed = await apply(ctx, config, page.items);
-  // At the end, the mark as it is now: what was recorded meanwhile was done to this list at the time.
-  const next: Mark = page.cursor
-    ? { stamp: "", cursor: page.cursor }
-    : { stamp: (await reached(ctx, () => record.mark())) ?? "" };
-  await own.compareAndSet(MARK, mine?.revision ?? null, next);
-  return { done: !page.cursor, read: page.items.length, changed };
+  return { read: page.items.length, changed, cursor: page.cursor };
 }
 
 /**
- * Applies a page of what is still to be applied, and once nothing is, deletes entries older than any
- * backup. Never throws.
+ * The scheduled tasks' turn at going through the record, which brings a restored list up to date
+ * without anyone asking. Entries older than any backup are deleted only once a time through is over,
+ * and only those old enough when it began, so that each is applied before it goes. Gives how many
+ * entries were read. Never throws.
  */
-export async function expireRecord(ctx: PluginContext, config: SignupConfig): Promise<void> {
+export async function sweepRecord(ctx: PluginContext, config: SignupConfig): Promise<number> {
   const record = config.restoreRecord;
-  if (!record) return;
+  if (!record) return 0;
   try {
-    // One not yet applied to a restored list is kept, however old.
-    if (!(await catchUp(ctx, config)).done) return;
-    await record.removeBefore(new Date(config.now() - RESTORE_KEPT_DAYS * DAY_MS).toISOString());
+    const counters = ctx.storage["counters"] as StorageCollection<Sweep>;
+    const now = config.now();
+    const current = await counters.getVersioned(SWEEP);
+    const { due = 0, cursor, started = now } = current?.value ?? {};
+    if (due > now) return 0;
+    const done = await applyPage(ctx, config, cursor);
+    if (!done.cursor) {
+      await record.removeBefore(new Date(started - RESTORE_KEPT_DAYS * DAY_MS).toISOString());
+    }
+    const next: Sweep = done.cursor ? { due: now, cursor: done.cursor, started } : { due: now + REST_MS };
+    await counters.compareAndSet(SWEEP, current?.revision ?? null, next);
+    return done.read;
   } catch (error) {
     ctx.log.error("newsletter restore record could not be applied or expired", { error: errorName(error) });
+    return 0;
   }
 }

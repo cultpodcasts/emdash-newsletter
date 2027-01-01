@@ -34,7 +34,7 @@ import { loadSender, senderLine, WITHDRAWAL } from "./sender.js";
 import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
 import { externalList, type ExternalSubscriberStore } from "./external-store.js";
 import { siteRecords } from "./delivery-records.js";
-import { applyToAddress, catchUp, expireRecord, type RestoreRecord } from "./restore-record.js";
+import { applyTo, applyToAddress, sweepRecord, type RestoreRecord } from "./restore-record.js";
 import { currentPolicy, POLICY_INDEXES, policyVersion } from "./privacy-policy.js";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter";
@@ -195,7 +195,8 @@ export function createNewsletterPlugin(
         async confirm(token) {
           await outside?.requireExternal();
           // A link on a restored list may be to something ended since.
-          if (!(await catchUp(ctx, config)).done) throw unavailable();
+          const holder = restoreRecord ? await list.holderOf(token) : undefined;
+          if (holder) await applyTo(ctx, config, [holder]);
           return list.confirm(token);
         },
       };
@@ -275,7 +276,7 @@ export function createNewsletterPlugin(
         timeout: Math.max(purgeBudgetMs, sendBudgetMs + sendTimeoutMs) + 10_000,
         handler: async (event, ctx) => {
           if (event.name === PURGE_TASK) {
-            await expireRecord(ctx, config);
+            await sweepRecord(ctx, config);
             const outside = external(ctx);
             if (outside) {
               // Both, whichever is in use: what was never confirmed is deleted on time.
@@ -291,9 +292,9 @@ export function createNewsletterPlugin(
             const records = config.records(ctx);
             // Nothing else until all are where they belong, or some would be missed.
             if (!(await records.settled(config.now(), MOVE_PAGES))) return;
-            // A restored list is caught up with the record even with nothing to send.
-            if ((await catchUp(ctx, config)).read) return;
-            if (!(await runCleanups(ctx, records, config.now()))) await expireDeliveries(ctx, records, config.now());
+            if (await runCleanups(ctx, records, config.now())) return;
+            if (await sweepRecord(ctx, config)) return;
+            await expireDeliveries(ctx, records, config.now());
           }
         },
       },

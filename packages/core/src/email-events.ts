@@ -4,7 +4,7 @@
  */
 import { pluginResponse, type RouteContext } from "emdash";
 import { forgetAddress } from "./person.js";
-import { markChange, recordAddress } from "./restore-record.js";
+import { recordAddress } from "./restore-record.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
 import type { DeliveryEvent, EmailTransport } from "./transport.js";
 import { openVaults } from "./vault.js";
@@ -72,9 +72,7 @@ export async function emailEvents(ctx: RouteContext, config: SignupConfig) {
       // A bounce or complaint is not them unsubscribing, so their delivery records stay.
       if (type === "unsubscribe") await forgetAddress(ctx, config.records(ctx), subscribers, email, config.now());
       // The rest are still suppressed if this one cannot be recorded.
-      await recordAddress(ctx, config, vaults, email, type)
-        .then(() => markChange(ctx, config))
-        .catch(() => (unrecorded = true));
+      await recordAddress(ctx, config, vaults, email, type).catch(() => (unrecorded = true));
     }
     // So that the service sends the report again.
     return answer(unrecorded ? 503 : 200);

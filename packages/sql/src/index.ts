@@ -437,7 +437,6 @@ export function postgresSubscriberStore(client: PostgresClient, options: SqlStor
 }
 
 const RECORD = "newsletter_restore_record";
-const MARKS = "newsletter_restore_mark";
 /** What a database holding the list has: its own tables, or EmDash's plugin storage. */
 const LIST_TABLES = [SUBSCRIBERS.name, "_plugin_storage"];
 const KEY = "at, subscriber, kind, newsletter";
@@ -458,12 +457,11 @@ function restoreRecord(database: Database, { dataLocation, backupRetention, time
   const execute = prepared(
     database,
     timeoutMs,
-    [RECORD, `${RECORD}_at`, MARKS],
+    [RECORD, `${RECORD}_at`],
     async (run) => {
       for (const statement of [
         `CREATE TABLE IF NOT EXISTS ${RECORD} (subscriber ${text} NOT NULL, kind ${text} NOT NULL, newsletter ${text} NOT NULL, at ${text} NOT NULL, key_id ${text} NOT NULL, PRIMARY KEY (subscriber, kind, newsletter))`,
         `CREATE INDEX IF NOT EXISTS ${RECORD}_at ON ${RECORD} (${KEY})`,
-        `CREATE TABLE IF NOT EXISTS ${MARKS} (id ${text} PRIMARY KEY, mark ${text} NOT NULL)`,
       ]) {
         await run(statement).catch((error: unknown) => {
           if (!database.createdElsewhere(error)) throw error;
@@ -490,13 +488,6 @@ function restoreRecord(database: Database, { dataLocation, backupRetention, time
 
   return {
     privacyFacts: { ...(dataLocation ? { dataLocation } : {}), ...(backupRetention ? { backupRetention } : {}) },
-    async mark() {
-      const [found] = (await execute(`SELECT mark FROM ${MARKS} WHERE id = ?`, ["latest"])).rows;
-      return found ? String(found["mark"]) : null;
-    },
-    async setMark(mark) {
-      await execute(`INSERT INTO ${MARKS} (id, mark) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET mark = excluded.mark`, ["latest", mark]);
-    },
     async add({ subscriber, keyId, kind, newsletter, at }) {
       await execute(
         `INSERT INTO ${RECORD} (subscriber, kind, newsletter, at, key_id) VALUES (?, ?, ?, ?, ?) ` +

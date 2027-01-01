@@ -14,7 +14,7 @@ import type { DeliveryRecords } from "./delivery-records.js";
 import { COUNTS_ONLY, isSignedInPerson } from "./caller.js";
 import type { ResolvedOptions } from "./options.js";
 import { retentionStatements } from "./privacy-policy.js";
-import { markChange, recordAddress, type RestoreKind } from "./restore-record.js";
+import { recordAddress, type RestoreKind } from "./restore-record.js";
 import { cleanupsWaiting, eraseAll, forgetAddress, roundupsSentTo, type Erased } from "./person.js";
 import { DELIVERY_KEPT_DAYS } from "./send.js";
 import { errorName, normaliseEmail, type SignupConfig } from "./signup.js";
@@ -215,13 +215,6 @@ async function recorded(
   }
 }
 
-/** Changes the mark, once the list has been changed. False if it could not. */
-const marked = (ctx: RouteContext, config: SignupConfig) =>
-  markChange(ctx, config).then(
-    () => true,
-    () => false,
-  );
-
 /** Done on this site, but not in the record that a restore needs. */
 const NOT_RECORDED = "but not recorded for restores, as that database could not be reached";
 
@@ -248,9 +241,8 @@ async function erase(
   const { deleted, kept, busy, moving } = erased;
   // Never the address, or its hash.
   if (held || deleted || kept) ctx.log.info("newsletter subscriber data erased", { user: ctx.user?.id ?? null });
-  const unrecorded = !written || (known && !(await marked(ctx, config)));
   const page = await detail(subscribers, options, address);
-  if (unrecorded) {
+  if (!written) {
     return { ...page, toast: { type: "error", message: `Erased here, ${NOT_RECORDED}. Erase again.` } };
   }
   if (moving) {
@@ -361,7 +353,7 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
         // Never the address, or its hash.
         ctx.log.info("newsletter subscriber removed", { user: ctx.user?.id ?? null });
         await forgetAddress(ctx, config.records(ctx), subscribers, address, config.now());
-        if (!written || !(await marked(ctx, config))) {
+        if (!written) {
           const message = `Removed, ${NOT_RECORDED}. Use Erase their data on this address to record it.`;
           return { ...(await detail(subscribers, config.options, address)), toast: { type: "error", message } };
         }

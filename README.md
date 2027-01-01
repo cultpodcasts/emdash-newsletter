@@ -362,9 +362,9 @@ return createNewsletterPlugin(options, {
 ```
 
 - **Others:** `postgresRestoreRecord(client)` takes the same client as `postgresSubscriberStore`, and `d1RestoreRecord(env.NEWSLETTER_RECORD)` a D1 binding. With the list in the site's own database (no `subscriberStore`), the record still goes in one of its own.
-- **Tables:** `newsletter_restore_record` and `newsletter_restore_mark`, created on first use. A database holding `newsletter_subscribers` or EmDash's `_plugin_storage` is refused, checked the first time each instance of the site uses it; a database that shares an account or server with the list is not, and does not protect against losing either.
+- **Table:** `newsletter_restore_record`, created on first use. A database holding `newsletter_subscribers` or EmDash's `_plugin_storage` is refused, checked the first time each instance of the site uses it; a database that shares an account or server with the list is not, and does not protect against losing either.
 - **An entry** is the keyed hash of the address, a label for the key that made it, the kind (unsubscribe, erase, bounce or complaint), the newsletter if only one, and the date. Never the address. A repeat moves the date on. Lifting a bounce or complaint deletes that address's bounce and complaint entries.
-- **Kept 30 days**, the longest a backup of the list should be kept. The scheduled task deletes older entries, but none while a restored list is still to be caught up, so keep no backup of the list longer than that. The [privacy text](#privacy-policy-text) says what is noted, and **Show their data** includes it. For it also to say where the record is held and how long its backups are kept, give `{ dataLocation, backupRetention }` as the second argument, with only what you have checked.
+- **Kept 30 days**, the longest a backup of the list should be kept. The scheduled tasks delete older entries, after applying them a last time, so keep no backup of the list longer than that. The [privacy text](#privacy-policy-text) says what is noted, and **Show their data** includes it. For it also to say where the record is held and how long its backups are kept, give `{ dataLocation, backupRetention }` as the second argument, with only what you have checked.
 - **If it cannot be written to,** the person is still taken off the list, but the answer is a failure: the unsubscribe page and one-click answer say so, a bounce report is answered 503 so the service sends it again, and the admin is told. Doing it again records it. Nothing retries on its own, so one that is not repeated is not in the record; the log says `newsletter restore record failed`.
 - **If it cannot be read,** no newsletter is sent (the send stalls, says why, and pauses after 10 runs), and signups and confirmations fail.
 - **Erase their data** and **Remove from the list** write the entry before making the change. Nothing is written for an address that was never on the list.
@@ -377,11 +377,13 @@ return createNewsletterPlugin(options, {
 2. Restore into a new database and point `subscriberStore` at it. Keep `restoreRecord` where it is, and never restore it at the same time.
 3. Start the send task again. Approve only posts first published after the restore.
 
-The record is applied to the restored list by itself. The plugin keeps a mark in the record, changed with each entry, and a copy of it with the list: a copy that differs means the list is older than the record. Until the whole record has been applied, **nothing is sent, no signup is confirmed and no entry is deleted**. The scheduled tasks apply `sendBatchSize` entries a run (the send task every minute once a round-up has ever been approved, otherwise the purge every 15 minutes). **Re-apply now**, on the **Suppressions** page under **Plugins**, does the same number at each press, and shows whether the list is still behind. A signup is first checked against the record for its own address, whether or not the rest is done.
+Nothing has to notice the restore, and nothing waits for it:
+
+- **Before each batch is sent, before a signup and before a confirmation,** the record is asked about the people concerned and applied to them. Someone it names is not emailed, even straight after the restore.
+- **The scheduled tasks go through the whole record again and again,** `sendBatchSize` entries a run (the purge every 15 minutes, and the send task every minute when it has nothing else to do), resting an hour after each time through. That reaches those no batch holds, such as erased people and unconfirmed signups. A large record takes a while: 500 entries at 5 a run of the purge alone is about a day.
+- **Re-apply now,** on the **Suppressions** page under **Plugins**, does the same number at each press, from the start. It holds nothing up and is safe at any time.
 
 Applying takes off the list what an entry names, up to its date: someone who asked to subscribe again after it stays. The delivery records an unsubscribe or erasure deletes are queued for the send task, which keeps what stops a second copy.
-
-This relies on the list and its copy of the mark being restored together. Restoring the record's own database, or copying rows into the list by hand, is not noticed: press **Re-apply now** until it says that was the last.
 
 Signups and confirmations made after the restore point are lost. A contact service that holds the list is outside your database, and is not covered by any of this.
 

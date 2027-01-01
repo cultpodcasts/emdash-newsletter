@@ -772,10 +772,23 @@ const PEOPLE = {
   stays: "stays@example.org",
 };
 
+const HOUR = 60 * 60 * 1000;
+
+/** Runs the scheduled purge until it has been through the whole record. */
+async function sweep(s) {
+  s.clock.now += HOUR;
+  for (let run = 0; run < 12; run++) await s.run("purge-unconfirmed");
+}
+
 /** Presses the admin's button until the whole record has been applied. */
 async function reapplyAll(s) {
+  let cursor;
+  let changed = 0;
   for (let press = 0; press < 20; press++) {
-    if (/That was the last of them/.test((await s.asAdmin("reapply", {})).toast.message)) return;
+    const done = await s.asAdmin("reapply", cursor ? { cursor } : {});
+    changed += Number(done.toast.message.match(/, (\d+) changed/)[1]);
+    cursor = done.blocks.flatMap((b) => b.elements ?? []).find((b) => b.action_id === "reapply")?.value.cursor;
+    if (!cursor) return changed;
   }
   assert.fail("the record was never finished");
 }
@@ -819,8 +832,7 @@ test("plugin on libSQL: after a restore, re-applying the record undoes nothing d
   }
   assert.deepEqual(await s.newslettersOf(PEOPLE.partial), ["daily"]);
   assert.deepEqual(await s.newslettersOf(PEOPLE.stays), ["daily", "weekly"]);
-  assert.match((await s.asAdmin("reapply", {})).toast.message, / 0 changed/);
-  await reapplyAll(s);
+  assert.equal(await reapplyAll(s), 0);
 
   s.clock.now += 60 * 60_000;
   await s.subscribeTo(PEOPLE.back, ["weekly"]);
@@ -828,38 +840,75 @@ test("plugin on libSQL: after a restore, re-applying the record undoes nothing d
   assert.deepEqual(await s.newslettersOf(PEOPLE.back), ["weekly"], "confirmed since, so it stays");
 });
 
-test("plugin on libSQL: a restored list is caught up by itself before anything is sent, even to those no batch holds", async () => {
-  const s = await beforeAndAfterBackup({ ...TWO, sendBatchSize: 2 });
+test("plugin on libSQL: a restored list is not sent to anyone the record names, straight after the restore", async () => {
+  const s = await beforeAndAfterBackup({ ...TWO, sendBatchSize: 10 });
   s.restore();
   s.fake.sent.length = 0;
   await s.approve();
-  await s.run("send-roundup");
-  assert.equal(s.fake.sent.length, 0, "not while there is more of the record to apply");
-  assert.match((await s.send()).problem, /older than the record/);
-  // Long after the entries would have been deleted, none is until all are applied.
-  s.clock.now += 40 * DAY;
-  await s.run("purge-unconfirmed");
-  assert.ok((await s.entries()).length >= 6);
-  for (let n = 0; n < 15; n++) await s.run("send-roundup");
+  for (let n = 0; n < 4; n++) await s.run("send-roundup");
   assert.deepEqual(s.fake.sent.map(({ message }) => message.to), [PEOPLE.stays]);
   assert.equal((await s.send()).status, "sent");
-  assert.equal((await s.held(PEOPLE.erased)).email, undefined);
-  await s.run("purge-unconfirmed");
+});
+
+test("plugin on libSQL: the scheduled tasks bring a restored list up to date, and apply old entries before deleting them", async () => {
+  const s = await beforeAndAfterBackup({ ...TWO, sendBatchSize: 2 });
+  s.restore();
+  // Older than any entry is kept, and none applied yet.
+  s.clock.now += 40 * DAY;
+  await sweep(s);
+  for (const email of [PEOPLE.left, PEOPLE.erased, PEOPLE.removed, PEOPLE.back]) {
+    assert.equal((await s.held(email)).email, undefined, email);
+  }
+  assert.deepEqual(await s.newslettersOf(PEOPLE.partial), ["daily"]);
+  assert.deepEqual(await s.newslettersOf(PEOPLE.stays), ["daily", "weekly"]);
   assert.deepEqual(await s.entries(), []);
 });
 
-test("plugin on libSQL: with nothing to send, the scheduled tasks catch a restored list up, pending signups too", async () => {
+test("plugin on libSQL: a pending signup ended since the backup cannot be confirmed, and is removed", async () => {
   const s = await recorded();
-  assert.ok((await s.invoke("signup", { email: PEOPLE.erased, newsletters: ["weekly"] })).success);
-  const [, token] = s.fake.sent.at(-1).message.text.match(/token=([A-Za-z0-9_-]{43})/);
+  const tokens = {};
+  for (const email of [PEOPLE.erased, PEOPLE.left]) {
+    assert.ok((await s.invoke("signup", { email, newsletters: ["weekly"] })).success);
+    [, tokens[email]] = s.fake.sent.at(-1).message.text.match(/token=([A-Za-z0-9_-]{43})/);
+  }
   const restore = await s.backUp();
   await s.person("erase", PEOPLE.erased);
+  await s.person("erase", PEOPLE.left);
   restore();
-  assert.equal((await s.held(PEOPLE.erased)).status, "pending");
-  await s.run("purge-unconfirmed");
+  const confirm = await s.invoke("confirm", { entries: [{ name: "token", kind: "text", value: tokens[PEOPLE.erased] }] });
+  assert.match(new Headers(confirm.data.headers).get("location"), /result=invalid-link/);
+  assert.equal((await s.held(PEOPLE.left)).status, "pending");
+  await sweep(s);
+  assert.equal((await s.held(PEOPLE.left)).status, "unsubscribed");
+});
+
+test("plugin on libSQL: simultaneous unsubscribes, and re-applying on a healthy list, hold nothing up", async () => {
+  const s = await recorded({ ...TWO, sendBatchSize: 1 });
+  for (const email of [PEOPLE.left, PEOPLE.partial, PEOPLE.stays]) await s.subscribeTo(email, ["weekly"]);
+  assert.deepEqual(await Promise.all([s.unsubscribe(PEOPLE.left, null), s.unsubscribe(PEOPLE.partial, null)]), [200, 200]);
+  await s.subscribeTo(PEOPLE.back, ["weekly"]);
+  assert.ok((await s.held(PEOPLE.back)).status === "active");
+  // One press of several, so the rest of the record is not yet gone through.
+  assert.match((await s.asAdmin("reapply", {})).toast.message, /There are more/);
+  s.fake.sent.length = 0;
+  await s.approve();
+  for (let n = 0; n < 4; n++) await s.run("send-roundup");
+  assert.deepEqual(s.fake.sent.map(({ message }) => message.to).sort(), [PEOPLE.back, PEOPLE.stays]);
+});
+
+test("plugin on libSQL: an erasure cut off after it was recorded is still done, and survives a restore", async () => {
+  const s = await recorded();
+  await s.subscribeTo(PEOPLE.erased, ["weekly"]);
+  const restore = await s.backUp();
+  // The list takes no write, as if the request stopped there.
+  const { compareAndSet } = s.store;
+  s.store.compareAndSet = () => Promise.reject(new Error("gone"));
+  await s.person("erase", PEOPLE.erased);
+  s.store.compareAndSet = compareAndSet;
+  assert.equal((await s.held(PEOPLE.erased)).status, "active");
+  restore();
+  await sweep(s);
   assert.equal((await s.held(PEOPLE.erased)).status, "unsubscribed");
-  const result = await s.invoke("confirm", { entries: [{ name: "token", kind: "text", value: token }] });
-  assert.match(new Headers(result.data.headers).get("location"), /result=invalid-link/);
 });
 
 test("plugin on libSQL: a signup on a restored list is checked against the record first", async () => {
@@ -940,10 +989,10 @@ test("plugin on libSQL: a reported address is recorded, lifting it forgets that,
 
   await s.invoke("email-events", new Uint8Array(), "POST", "?transport=fake");
   s.clock.now += 29 * DAY;
-  await s.run("purge-unconfirmed");
+  await sweep(s);
   assert.equal((await s.entries()).length, 1);
   s.clock.now += 2 * DAY;
-  await s.run("purge-unconfirmed");
+  await sweep(s);
   assert.deepEqual(await s.entries(), []);
 });
 
@@ -956,10 +1005,6 @@ test("libSQL: the record is refused a database that holds the list", async () =>
 
 /** What every restore record must do. */
 async function recordContract(record) {
-  assert.equal(await record.mark(), null);
-  await record.setMark("one");
-  await record.setMark("two");
-  assert.equal(await record.mark(), "two");
   const entry = (subscriber, at, more = {}) => ({ subscriber, keyId: "k", kind: "unsubscribe", newsletter: null, at, ...more });
   await record.add(entry("a", "2030-01-02T00:00:00.000Z"));
   await record.add(entry("a", "2030-01-01T00:00:00.000Z"));
