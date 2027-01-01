@@ -47,7 +47,8 @@ async function postgres() {
     return schemas.get(schema);
   };
   const connect = (schema = name()) => {
-    const pool = new pg.Pool({ connectionString, max: 3, options: `-c search_path=${schema}` });
+    // Idle connections are given up at once, or the many databases the tests make use all the server has.
+    const pool = new pg.Pool({ connectionString, max: 3, idleTimeoutMillis: 100, options: `-c search_path=${schema}` });
     pools.push(pool);
     const query = async (text, values) => {
       await create(schema);
