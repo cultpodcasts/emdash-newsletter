@@ -1,14 +1,10 @@
-// The libSQL subscriber store against the subscriber provider contract, then under the plugin. Only
-// local SQLite, in memory or in a temporary file: no account and no network.
+// The SQL subscriber stores against the subscriber provider contract, then under the plugin. libSQL
+// is local SQLite, in memory or in a temporary file. postgres-subscribers.test.mjs runs the same tests
+// against the Postgres server it is given.
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { after, test } from "node:test";
+import { after, test as nodeTest } from "node:test";
 import { createNewsletterPlugin, PLUGIN_ID } from "@cultpodcasts/emdash-newsletter";
 import { createFakeTransport } from "@cultpodcasts/emdash-newsletter/testing";
-import { libsqlSubscriberStore } from "@cultpodcasts/emdash-newsletter-sql";
-import { createClient } from "@libsql/client";
 import { ContentRepository, PluginManager, SchemaRegistry } from "emdash";
 import { runMigrations } from "emdash/db";
 import { createDialect } from "emdash/db/sqlite";
@@ -20,29 +16,19 @@ import { unsubscribeLinks } from "../packages/core/dist/unsubscribe.js";
 import { SUBSCRIBER_INDEXES } from "../packages/core/dist/subscribers.js";
 import { openVaults } from "../packages/core/dist/vault.js";
 import { subscriberProviderContract } from "./subscriber-provider-contract.mjs";
+import { backend } from "./sql-backend.mjs";
 
 const SITE = "https://news.example.com";
 const EMAIL = "reader@example.org";
 // A throwaway key, made for this run.
 process.env.EMDASH_ENCRYPTION_KEY = `emdash_enc_v1_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}`;
 
-const directory = await mkdtemp(join(tmpdir(), "newsletter-sql-"));
-const clients = [];
-after(async () => {
-  for (const client of clients) client.close();
-  // Windows may still hold the file for a moment.
-  await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
-});
-const connect = (url = ":memory:") => {
-  const client = createClient({ url });
-  clients.push(client);
-  return client;
-};
-let files = 0;
-const fileUrl = () => `file:${join(directory, `list-${++files}.db`).replaceAll("\\", "/")}`;
+const { NAME, subscriberStore, connect, fileUrl, stored, close } = await backend();
+after(close);
+const test = (title, body) => nodeTest(title.replace("libSQL", NAME), body);
 
-subscriberProviderContract("libSQL", async ({ options, now }) => {
-  const store = libsqlSubscriberStore(connect());
+subscriberProviderContract(NAME, async ({ options, now }) => {
+  const store = subscriberStore(connect());
   const vaults = await openVaults();
   return {
     provider: builtinSubscribers(store, options, { now, vaults }),
@@ -54,10 +40,10 @@ subscriberProviderContract("libSQL", async ({ options, now }) => {
 
 /** A provider on its own connection to one database file. */
 const providerOn = async (url, options = resolveOptions()) =>
-  builtinSubscribers(libsqlSubscriberStore(connect(url)), options, { now: Date.now, vaults: await openVaults() });
+  builtinSubscribers(subscriberStore(connect(url)), options, { now: Date.now, vaults: await openVaults() });
 
 test("libSQL: of two confirms that both read before either writes, one succeeds", async () => {
-  const store = libsqlSubscriberStore(connect());
+  const store = subscriberStore(connect());
   let waiting = 0;
   let release;
   let bothRead;
@@ -95,7 +81,7 @@ test("libSQL: the file holds no address or link, and after unsubscribing only th
   const client = connect(url);
   const rows = async () => (await client.execute("SELECT * FROM newsletter_subscribers")).rows;
   const [before] = await rows();
-  const bytes = (await readFile(url.slice("file:".length))).toString("latin1");
+  const bytes = await stored(url);
   for (const secret of [EMAIL, "example.org", token]) {
     assert.ok(!bytes.includes(secret), secret);
     assert.ok(!JSON.stringify(before).includes(secret), secret);
@@ -114,7 +100,7 @@ test("libSQL: the file holds no address or link, and after unsubscribing only th
 });
 
 test("libSQL: pages do not skip or repeat records, and an unknown condition is refused", async () => {
-  const store = libsqlSubscriberStore(connect());
+  const store = subscriberStore(connect());
   for (let n = 0; n < 5; n++) {
     await store.compareAndSet(`id${n}`, null, { status: "active", createdAt: `2030-01-0${1 + (n % 2)}`, keyId: "k" });
   }
@@ -140,9 +126,9 @@ test("libSQL: pages do not skip or repeat records, and an unknown condition is r
 });
 
 test("libSQL: a statement that is not answered is given up, and a missing client is refused", async () => {
-  const silent = libsqlSubscriberStore({ execute: () => new Promise(() => {}) }, { timeoutMs: 20 });
+  const silent = subscriberStore({ execute: () => new Promise(() => {}) }, { timeoutMs: 20 });
   await assert.rejects(silent.count(), { name: "TimeoutError" });
-  assert.throws(() => libsqlSubscriberStore(undefined));
+  assert.throws(() => subscriberStore(undefined));
   assert.throws(() => createNewsletterPlugin({}, { subscriberStore: undefined }));
 });
 
@@ -237,7 +223,7 @@ async function site(subscriberStore, options) {
 }
 
 test("plugin on libSQL: signups are kept there, and a round-up run twice at once reaches each reader once", async () => {
-  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const store = subscriberStore(connect(fileUrl()));
   const s = await site(store);
   const readers = ["one@example.org", "two@example.org", "three@example.org"];
   for (const email of readers) await s.subscribe(email);
@@ -279,7 +265,7 @@ const losingAnswer = (store, lost) => {
 };
 
 test("plugin on libSQL: a signup written but not answered is not taken as emailed, and a retry sends it", async () => {
-  const store = libsqlSubscriberStore(connect());
+  const store = subscriberStore(connect());
   const s = await site(losingAnswer(store, 1));
   assert.equal((await s.signup(EMAIL)).status, 503);
   assert.equal(s.fake.sent.length, 0);
@@ -291,7 +277,7 @@ test("plugin on libSQL: a signup written but not answered is not taken as emaile
 });
 
 test("plugin on libSQL: an email that went but could not be recorded as sent is still answered as sent", async () => {
-  const store = libsqlSubscriberStore(connect());
+  const store = subscriberStore(connect());
   const s = await site({ ...store, compareAndSet: failingFrom(store, 2) });
   assert.ok((await s.signup(EMAIL)).success);
   assert.equal(s.fake.sent.length, 1);
@@ -300,7 +286,7 @@ test("plugin on libSQL: an email that went but could not be recorded as sent is 
 
 test("plugin on libSQL: an unreachable database fails signup, with nothing kept or sent and no detail logged", async () => {
   const secret = "libsql://secret-host.example?authToken=secret";
-  const down = libsqlSubscriberStore({ execute: () => Promise.reject(new Error(`cannot reach ${secret}`)) });
+  const down = subscriberStore({ execute: () => Promise.reject(new Error(`cannot reach ${secret}`)) });
   const s = await site(down);
   const result = await s.signup(EMAIL);
   assert.equal(result.success, false);
@@ -345,7 +331,7 @@ async function switched(store) {
 }
 
 test("plugin on libSQL: while the site's own storage holds the list, it stays there and nothing is added or sent", async () => {
-  const store = libsqlSubscriberStore(connect(), { dataLocation: "Frankfurt" });
+  const store = subscriberStore(connect(), { dataLocation: "Frankfurt" });
   const s = await switched(store);
   const text = await textOf(s);
   assert.match(text, /ourselves, in this website's own database\./);
@@ -364,7 +350,7 @@ test("plugin on libSQL: while the site's own storage holds the list, it stays th
 });
 
 test("plugin on libSQL: with records in both databases neither is used, and the privacy text names both", async () => {
-  const store = libsqlSubscriberStore(connect());
+  const store = subscriberStore(connect());
   await store.compareAndSet("a".repeat(64), null, { status: "unsubscribed", keyId: "k" });
   const s = await switched(store);
   assert.equal((await s.unsubscribeAll()).data.status, 503);
@@ -373,7 +359,7 @@ test("plugin on libSQL: with records in both databases neither is used, and the 
 });
 
 test("plugin on libSQL: a send that cannot read the list says so, and pauses", async () => {
-  const store = libsqlSubscriberStore(connect());
+  const store = subscriberStore(connect());
   let down = false;
   const s = await site({
     ...store,
@@ -398,13 +384,13 @@ test("plugin on libSQL: the privacy text describes the separate database, and on
       .flatMap((section) => section.blocks.flatMap((b) => b.text ?? b.items))
       .join("\n");
 
-  const plain = await text(libsqlSubscriberStore(connect()));
+  const plain = await text(subscriberStore(connect()));
   assert.match(plain, /in a database that we connect to for that purpose/);
   assert.match(plain, /This website's database is held in Ireland/);
   assert.match(plain, /Backups of this website's database are kept for 30 days/);
   assert.doesNotMatch(plain, /ourselves, in this website's own database|That database is held|mailing list database/);
 
-  const told = await text(libsqlSubscriberStore(connect(), { dataLocation: "Frankfurt", backupRetention: "one day" }));
+  const told = await text(subscriberStore(connect(), { dataLocation: "Frankfurt", backupRetention: "one day" }));
   assert.match(told, /The mailing list database is held in Frankfurt\./);
   assert.match(told, /Backups of the mailing list database are kept for one day\./);
 
@@ -441,7 +427,7 @@ async function upgraded({ store, options, readers }) {
 const READERS = ["one@example.org", "two@example.org", "three@example.org"];
 
 test("plugin on libSQL: records left in the site's storage are moved, and nobody is sent a round-up twice", async () => {
-  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const store = subscriberStore(connect(fileUrl()));
   const s = await upgraded({ store, options: { sendBatchSize: 1 }, readers: READERS });
   assert.equal(s.fake.sent.length, 1);
   assert.doesNotMatch((await s.send()).cursor, /^ref:/, "as the earlier build left it");
@@ -468,7 +454,7 @@ test("plugin on libSQL: records left in the site's storage are moved, and nobody
 });
 
 test("plugin on libSQL: while records are being moved, an unsubscribe waits its turn and erasure says so", async () => {
-  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const store = subscriberStore(connect(fileUrl()));
   const s = await upgraded({ store, options: {}, readers: READERS.slice(0, 2) });
   assert.equal((await s.send()).status, "sent");
   for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, state: "sent" });
@@ -491,7 +477,7 @@ test("plugin on libSQL: while records are being moved, an unsubscribe waits its 
 });
 
 test("plugin on libSQL: with the delivery records unreachable a send stalls and says why, and can still be cancelled", async () => {
-  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const store = subscriberStore(connect(fileUrl()));
   let down = false;
   const gone = (records) =>
     Object.fromEntries(
@@ -522,7 +508,7 @@ test("libSQL: a database from before delivery records gets their tables, and aft
   const url = fileUrl();
   const client = connect(url);
   const statements = [];
-  const counted = () => libsqlSubscriberStore({ execute: (statement) => (statements.push(statement.sql), client.execute(statement)) });
+  const counted = () => subscriberStore({ execute: (statement) => (statements.push(statement.sql), client.execute(statement)) });
   await counted().count();
   for (const table of ["newsletter_deliveries", "newsletter_cleanups", "newsletter_send_positions"]) {
     await client.execute(`DROP TABLE ${table}`);
@@ -534,7 +520,7 @@ test("libSQL: a database from before delivery records gets their tables, and aft
 });
 
 test("plugin on libSQL: a store that cannot hold delivery records is refused", () => {
-  const { records: _, ...old } = libsqlSubscriberStore(connect());
+  const { records: _, ...old } = subscriberStore(connect());
   assert.throws(() => createNewsletterPlugin({}, { subscriberStore: old }), /cannot hold delivery records/);
 });
 
@@ -542,7 +528,7 @@ test("plugin on libSQL: a store that cannot hold delivery records is refused", (
 const positionsIn = async (store) => (await store.records.positions.query({ limit: 100 })).items.length;
 
 test("plugin on libSQL: while moving fails, the waiting send says why and pauses", async () => {
-  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const store = subscriberStore(connect(fileUrl()));
   let down = false;
   const deliveries = {
     ...store.records.deliveries,
@@ -563,7 +549,7 @@ test("plugin on libSQL: while moving fails, the waiting send says why and pauses
 });
 
 test("plugin on libSQL: a long move is said on the send and does not pause it", async () => {
-  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const store = subscriberStore(connect(fileUrl()));
   const s = await upgraded({ store, options: { sendBatchSize: 1 }, readers: READERS });
   for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, state: "sent" });
   await s.run("send-roundup");
@@ -573,7 +559,7 @@ test("plugin on libSQL: a long move is said on the send and does not pause it", 
 });
 
 test("plugin on libSQL: of two movers one waits, so an erased record is not put back", async () => {
-  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const store = subscriberStore(connect(fileUrl()));
   let hold = null;
   let reached;
   const deliveries = {
@@ -604,7 +590,7 @@ test("plugin on libSQL: of two movers one waits, so an erased record is not put 
 });
 
 test("plugin on libSQL: approving a cancelled send again leaves no position behind", async () => {
-  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const store = subscriberStore(connect(fileUrl()));
   const s = await site(store, { sendBatchSize: 1 });
   for (const email of READERS) await s.subscribe(email);
   s.clock.now += 60_000;
@@ -619,7 +605,7 @@ test("plugin on libSQL: approving a cancelled send again leaves no position behi
 });
 
 test("plugin on libSQL: a cancelled send's records there are deleted after 30 days, one from an earlier build too", async () => {
-  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const store = subscriberStore(connect(fileUrl()));
   const s = await site(store, { sendBatchSize: 1 });
   for (const email of READERS) await s.subscribe(email);
   s.clock.now += 60_000;
@@ -639,7 +625,7 @@ test("plugin on libSQL: a cancelled send's records there are deleted after 30 da
 });
 
 test("plugin on libSQL: erasure and expiry delete a position that no send holds", async () => {
-  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const store = subscriberStore(connect(fileUrl()));
   const s = await site(store);
   await s.subscribe(EMAIL);
   s.clock.now += 60_000;
@@ -656,7 +642,7 @@ test("plugin on libSQL: erasure and expiry delete a position that no send holds"
 });
 
 test("plugin on libSQL: while the subscriber database is not in use, a send's due date and counts are left", async () => {
-  const store = libsqlSubscriberStore(connect(fileUrl()));
+  const store = subscriberStore(connect(fileUrl()));
   const s = await site(store);
   await s.subscribe(EMAIL);
   s.clock.now += 60_000;
