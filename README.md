@@ -382,24 +382,28 @@ A plugin task runs every minute and sends one batch: at most `sendBatchSize` ema
 
 ### Stopping the send task
 
-Do this before [restoring a database](#either-database). The task is recorded in the site's database, so restoring that database can bring it back switched on, and disabling the plugin in the admin also takes away the page where sends are cancelled. So stop whatever runs it, then switch it off in the database as it will be used.
+Do this before [restoring a database](#either-database). The task is a row in the site's database, so restoring that database can bring it back due to run. The steps put its next run in the year 9999, which holds even if the plugin is then enabled in the admin, or a send approved or resumed. Switching the task or the plugin off would not: enabling the plugin switches its tasks on again.
 
-1. Stop what runs EmDash's scheduled tasks, and do not press **Send next batch now**. This stops all of them, including the [purge](#scheduled-purge) and EmDash's own.
+The statement that does this, run in the site's database with that database's own tool (for D1, `npx wrangler d1 execute` with `--remote`):
+
+```sql
+UPDATE _emdash_cron_tasks SET next_run_at = '9999-01-01T00:00:00.000Z' WHERE plugin_id = 'emdash-newsletter' AND task_name = 'send-roundup';
+```
+
+It changes no row where the task has not been created yet. Do not press **Send next batch now** at any point before the last step.
+
+1. Stop what runs EmDash's scheduled tasks, so that no run is under way. This stops all of them, including the [purge](#scheduled-purge) and EmDash's own.
    - **Node:** stop every instance of the server.
-   - **Cloudflare:** set `"triggers": { "crons": [] }` in `wrangler.jsonc` and deploy. Leaving `triggers` out [keeps the ones already deployed](https://developers.cloudflare.com/workers/configuration/cron-triggers/#remove-a-cron-trigger). The change can take up to 15 minutes to take effect.
-2. Restore.
-3. In the site's database, restored or not, run this with that database's own tool (for D1, `npx wrangler d1 execute` with `--remote`):
+   - **Cloudflare:** set `"triggers": { "crons": [] }` in `wrangler.jsonc` and deploy. Leaving `triggers` out [keeps the ones already deployed](https://developers.cloudflare.com/workers/configuration/cron-triggers/#remove-a-cron-trigger). **Then wait at least 15 minutes**, which the change can take to apply, and check with `npx wrangler tail` that no more scheduled events arrive.
+2. Run the statement.
+3. Cancel the sends the [restore notes](#either-database) say to cancel before restoring. On Node, start the server for this (the task will not run), then stop every instance again.
+4. Restore.
+5. Run the statement again, whichever database was restored, before a Node server is started.
+6. If the site's database was restored: start the server (Node) and cancel sends as the [restore notes](#either-database) say, enabling the plugin first if it is disabled. Do not approve or resume a send until every restore is done: where the task is not in the restored database, either creates it, due at once.
+7. Start the server if it is stopped, or put the Cron Trigger back and deploy. Then let the task run again:
 
    ```sql
-   UPDATE _emdash_cron_tasks SET enabled = 0 WHERE plugin_id = 'emdash-newsletter' AND task_name = 'send-roundup';
-   ```
-
-   It changes no row where the task has not been created yet.
-4. Start the server, or put the Cron Trigger back and deploy. Deal with unfinished sends as the [restore notes](#either-database) say. Do not approve or resume a send until every restore is done: either switches the task on again.
-5. Switch it on:
-
-   ```sql
-   UPDATE _emdash_cron_tasks SET enabled = 1 WHERE plugin_id = 'emdash-newsletter' AND task_name = 'send-roundup';
+   UPDATE _emdash_cron_tasks SET next_run_at = '2000-01-01T00:00:00.000Z' WHERE plugin_id = 'emdash-newsletter' AND task_name = 'send-roundup';
    ```
 
    Do this even if no send is left: the task also [deletes old delivery records](#after-30-days) and works [queued unsubscribes](#delivery-records).
