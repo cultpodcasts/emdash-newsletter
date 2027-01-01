@@ -52,10 +52,10 @@ test("unsubscribe from one newsletter by the link, then from all, then rejoin", 
   const oneLink = linkIn(first, "unsubscribe", "Unsubscribe from Weekly round-up");
 
   // Opening the link, as a mail scanner does, changes nothing.
-  assert.match((await s.open(oneLink)).html, /Press a button/);
+  assert.match((await s.open(oneLink)).html, /Press the button/);
   assert.deepEqual(addresses(await s.sendRoundup({ title: "Still here" })), [READER]);
 
-  assert.equal(await s.press(oneLink, "Unsubscribe from Weekly round-up"), "/newsletter?result=unsubscribed");
+  assert.equal(await s.press(oneLink, "Unsubscribe from Weekly round-up"), "/newsletter?result=unsubscribed&newsletter=weekly");
   assert.deepEqual(await s.sendRoundup({ title: "Weekly again" }), []);
   const [extra] = await s.sendRoundup({ newsletter: "extra", title: "An extra" });
   assert.equal(extra.to, READER);
@@ -141,4 +141,31 @@ test("the links in every email are the site's own", async () => {
   for (const message of s.emails()) {
     for (const [, link] of message.html.matchAll(/href="([^"]+)"/g)) assert.ok(link.startsWith(`${SITE}/`), link);
   }
+});
+
+test("(freedomtimes#325) the one newsletter chosen in the email is all that is asked about, and is named", async () => {
+  const s = await startSite();
+  await s.subscribe(READER);
+  s.clock.now += DAY;
+  await s.signupForm(READER); // Signing up again sends the "already subscribed" email.
+  const link = linkIn(s.lastTo(READER), "unsubscribe", "Unsubscribe from Weekly round-up");
+
+  const page = await s.open(link);
+  assert.deepEqual(page.buttons.map(({ label }) => label), ["Unsubscribe from Weekly round-up"]);
+  assert.equal((await s.exportData(READER)).notEmailed.unsubscribed, false, "opening it changes nothing");
+
+  // It was their only newsletter, so everything ends, but the page says what they chose.
+  const location = await page.buttons[0].press();
+  assert.equal(location, "/newsletter?result=unsubscribed-all&newsletter=weekly");
+  assert.equal((await s.exportData(READER)).notEmailed.unsubscribed, true);
+  const said = (await s.open(SITE + location)).html;
+  assert.match(said, /You are unsubscribed from Weekly round-up\./);
+  assert.doesNotMatch(said, /all newsletters/);
+
+  // A newsletter no longer configured has no name, and nothing typed into the address is shown.
+  const gone = (await s.open(`${SITE}/newsletter?result=unsubscribed-all&newsletter=gone`)).html;
+  assert.match(gone, /You are unsubscribed from that newsletter\./);
+  const typed = (await s.open(`${SITE}/newsletter?result=unsubscribed&newsletter=%3Cb%3E`)).html;
+  assert.match(typed, /You are unsubscribed from that newsletter\./);
+  assert.doesNotMatch(typed, /<b>/);
 });

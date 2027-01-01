@@ -26,7 +26,7 @@ async function ask(
   url: URL,
   route: "token-status" | "unsubscribe-info",
   check: string,
-  token: string,
+  input: { token: string } | { newsletter: string },
   locals: PublicPluginRuntimeLocals | undefined,
 ): Promise<Record<string, unknown> | undefined> {
   const handler = getPublicPluginApiRouteHandler(locals);
@@ -34,7 +34,7 @@ async function ask(
   const request = new Request(new URL(`/_emdash/api/plugins/${PLUGIN_ID}/${route}`, url), {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ token }),
+    body: JSON.stringify(input),
   });
   try {
     const result = await handler(PLUGIN_ID, "POST", `/${route}`, request);
@@ -47,24 +47,25 @@ async function ask(
   return undefined;
 }
 
-/** The buttons for a signed unsubscribe link, or null if the link is not this site's. */
+/** The button for a signed unsubscribe link, or null if the link is not this site's. */
 async function unsubscribeForm(url: URL, token: string, locals: PublicPluginRuntimeLocals | undefined) {
   // The shape only; the plugin checks the signature. It also keeps the token safe to write into HTML.
   const match = /^u1\.[A-Za-z0-9_-]+\.(_all|[a-z0-9-]+)\.[A-Za-z0-9_-]{43}$/.exec(token);
   if (!match) return null;
-  const info = await ask(url, "unsubscribe-info", "unsubscribe-link", token, locals);
+  const info = await ask(url, "unsubscribe-info", "unsubscribe-link", { token }, locals);
   if (info && info["valid"] !== true) return null;
-  const button = (query: string, label: string) =>
-    `<form method="post" action="/_emdash/api/plugins/${PLUGIN_ID}/unsubscribe?token=${token}&amp;from=page${query}">` +
-    `<button type="submit">${label}</button></form>`;
-  const name = typeof info?.["newsletter"] === "string" ? escapeHtml(info["newsletter"]) : "this newsletter";
+  // Only what the link they chose names: an email that offers one newsletter has its own link for all.
+  const label = match[1] === "_all" ? "all newsletters" : newsletterName(info, "this newsletter");
   return (
-    `<p>Press a button to stop these emails. If you unsubscribe from everything, we delete your details ` +
+    `<p>Press the button to stop these emails. If this leaves you with no newsletters, we delete your details ` +
     `and keep only a coded record so that we do not send you anything unless you sign up again.</p>` +
-    (match[1] === "_all" ? "" : button("", `Unsubscribe from ${name}`)) +
-    button("&amp;all=1", "Unsubscribe from all newsletters")
+    `<form method="post" action="/_emdash/api/plugins/${PLUGIN_ID}/unsubscribe?token=${token}&amp;from=page">` +
+    `<button type="submit">Unsubscribe from ${label}</button></form>`
   );
 }
+
+const newsletterName = (info: Record<string, unknown> | undefined, otherwise: string) =>
+  typeof info?.["newsletter"] === "string" ? escapeHtml(info["newsletter"]) : otherwise;
 
 /**
  * The page the emails link to, to confirm or to unsubscribe, mounted by `newsletterPages()`. Opening
@@ -75,7 +76,7 @@ export async function GET({ url, locals }: { url: URL; locals?: PublicPluginRunt
   let result = url.searchParams.get("result") ?? "";
   const unsubscribeToken = url.searchParams.get("unsubscribe");
   if (token && TOKEN_PATTERN.test(token)) {
-    if ((await ask(url, "token-status", "used-link", token, locals))?.["used"] === true) {
+    if ((await ask(url, "token-status", "used-link", { token }, locals))?.["used"] === true) {
       token = null;
       result = "already-confirmed";
     }
@@ -104,6 +105,12 @@ export async function GET({ url, locals }: { url: URL; locals?: PublicPluginRunt
     status = message ? 200 : 404;
     title = heading;
     content = `<p>${text}</p>`;
+    // Name the one newsletter they chose, even where it was their last and so ended everything.
+    const chosen = url.searchParams.get("newsletter") ?? "";
+    if (message && (result === "unsubscribed" || result === "unsubscribed-all") && /^[a-z0-9-]{1,32}$/.test(chosen)) {
+      const info = await ask(url, "unsubscribe-info", "newsletter-name", { newsletter: chosen }, locals);
+      content = `<p>You are unsubscribed from ${newsletterName(info, "that newsletter")}.</p>`;
+    }
   }
   const html =
     `<!doctype html><html lang="en"><head><meta charset="utf-8">` +

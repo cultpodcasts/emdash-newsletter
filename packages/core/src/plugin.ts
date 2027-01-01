@@ -224,13 +224,15 @@ export function createNewsletterPlugin(
       return pluginResponse({ status: 303, headers: { location } });
     }
     let result: string;
+    let chosen: string | null = null;
     try {
-      result = await unsubscribe(ctx, config, token, query.get("all") === "1");
+      ({ result, chosen } = await unsubscribe(ctx, config, token, query.get("all") === "1"));
     } catch (error) {
       ctx.log.error("newsletter unsubscribe failed", { error: errorName(error) });
       result = "unsubscribe-failed";
     }
-    if (query.get("from") === "page") return redirect(result);
+    // The page names what was chosen. A newsletter id is safe in a URL.
+    if (query.get("from") === "page") return redirect(chosen ? `${result}&newsletter=${chosen}` : result);
     const status = result === "unsubscribe-failed" ? 503 : result === "invalid-unsubscribe" ? 400 : 200;
     return pluginResponse({ status, headers: { "content-type": "text/plain; charset=utf-8" } });
   };
@@ -349,14 +351,17 @@ export function createNewsletterPlugin(
         response: "raw",
         handler: (ctx: RouteContext) => emailEvents(ctx, config),
       },
-      // For the unsubscribe page: whether a link is this site's, and the newsletter's name. Changes nothing.
+      // For the unsubscribe page: whether a link is this site's, and the name of the newsletter it, or
+      // else `newsletter`, gives. Changes nothing.
       "unsubscribe-info": {
         public: true,
         methods: ["POST"],
         request: { body: "json", maxBytes: 1024 },
         handler: async (ctx: RouteContext) => {
-          const target = await unsubscribeTarget(ctx, ((ctx.input ?? {}) as Record<string, unknown>)["token"]);
-          const name = resolved.newsletters.find(({ id }) => id === target?.newsletter)?.name;
+          const input = (ctx.input ?? {}) as Record<string, unknown>;
+          const target = await unsubscribeTarget(ctx, input["token"]);
+          const asked = target?.newsletter ?? input["newsletter"];
+          const name = resolved.newsletters.find(({ id }) => id === asked)?.name;
           return { valid: target !== null, newsletter: name ?? null };
         },
       },
