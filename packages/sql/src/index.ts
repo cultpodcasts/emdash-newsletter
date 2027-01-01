@@ -1,6 +1,6 @@
 /**
- * The plugin's subscriber store on libSQL (Turso): the list, the delivery records, queued cleanups and
- * each send's place in the list. One row for each document the plugin keeps, with the values it looks
+ * The plugin's subscriber store on libSQL (Turso) or Postgres: the list, the delivery records, queued
+ * cleanups and each send's place in the list. One row for each document the plugin keeps, with the values it looks
  * records up by copied into columns. Addresses and tokens in it are already encrypted or hashed by the
  * plugin, which holds the key; this never sees them.
  *
@@ -23,6 +23,21 @@ export interface SqlClient {
   execute(statement: { sql: string; args: Value[] }): Promise<{
     rows: ReadonlyArray<Record<string, unknown>>;
     rowsAffected: number;
+  }>;
+}
+
+/**
+ * What is needed of a Postgres client: a `Pool` or `Client` from `pg` fits. On Cloudflare, connect
+ * through Hyperdrive with its query caching off, with a new client for each query (see the README).
+ * Give it the primary, not a replica.
+ */
+export interface PostgresClient {
+  query(
+    text: string,
+    values: Value[],
+  ): Promise<{
+    rows: ReadonlyArray<Record<string, unknown>>;
+    rowCount: number | null;
   }>;
 }
 
@@ -84,12 +99,14 @@ const POSITIONS: Table = { name: "newsletter_send_positions", columns: {}, index
 
 const TABLES = [SUBSCRIBERS, DELIVERIES, CLEANUPS, POSITIONS];
 
-const SCHEMA = TABLES.flatMap(({ name, columns, indexes }) => [
-  `CREATE TABLE IF NOT EXISTS ${name} (id TEXT PRIMARY KEY, revision TEXT NOT NULL, data TEXT NOT NULL${Object.values(columns)
-    .map((column) => `, ${column.join(" ")}`)
-    .join("")})`,
-  ...Object.entries(indexes).map(([suffix, on]) => `CREATE INDEX IF NOT EXISTS ${name}_${suffix} ON ${name} (${on})`),
-]);
+/** The tables and indexes, with a database's own types for the ids and the two kinds of column. */
+const schema = (id: string, types: Record<"TEXT" | "INTEGER", string>) =>
+  TABLES.flatMap(({ name, columns, indexes }) => [
+    `CREATE TABLE IF NOT EXISTS ${name} (id ${id} PRIMARY KEY, revision TEXT NOT NULL, data TEXT NOT NULL${Object.values(columns)
+      .map(([column, type]) => `, ${column} ${types[type]}`)
+      .join("")})`,
+    ...Object.entries(indexes).map(([suffix, on]) => `CREATE INDEX IF NOT EXISTS ${name}_${suffix} ON ${name} (${on})`),
+  ]);
 
 const SCHEMA_NAMES = TABLES.flatMap(({ name, indexes }) => [name, ...Object.keys(indexes).map((suffix) => `${name}_${suffix}`)]);
 
@@ -105,14 +122,14 @@ type Where = Parameters<RecordCollection["count"]>[0];
 const bound = (value: unknown): Value => (typeof value === "boolean" ? Number(value) : ((value ?? null) as Value));
 
 /**
- * Equality, `{ in }` and `{ lte }`, which is what the plugin asks. In SQL, a `+` before a column stops
- * an index being used for it; `ordered` does that to the status.
+ * Equality, `{ in }` and `{ lte }`, which is what the plugin asks. In SQLite, a `+` before a column
+ * stops an index being used for it; `unindexed` does that to the status.
  */
-function conditions(table: Table, where: Where = {}, ordered = false): { sql: string[]; args: Value[] } {
+function conditions(table: Table, where: Where = {}, unindexed = false): { sql: string[]; args: Value[] } {
   const sql: string[] = [];
   const args: Value[] = [];
   for (const [field, condition] of Object.entries(where)) {
-    const name = (ordered && field === "status" ? "+" : "") + column(table, field);
+    const name = (unindexed && field === "status" ? "+" : "") + column(table, field);
     if (["string", "number", "boolean"].includes(typeof condition)) {
       sql.push(`${name} = ?`);
       args.push(bound(condition));
@@ -142,12 +159,44 @@ const values = ({ columns }: Table, document: object): Value[] => [
 
 type Execute = (sql: string, args?: Value[]) => ReturnType<SqlClient["execute"]>;
 
+/** What differs between the databases. Statements are written with `?` for each value. */
+interface Database {
+  execute: Execute;
+  schema: string[];
+  /** How many of `SCHEMA_NAMES` exist, as `total`. */
+  existing: string;
+  /** Whether an error creating the schema only says that another request created it first. */
+  createdElsewhere(error: unknown): boolean;
+  /** SQLite needs telling which index not to use. Postgres chooses from its statistics. */
+  hints: boolean;
+  /**
+   * The placeholder of a number in an insert. Postgres takes those of an insert of several rows for
+   * text unless told.
+   */
+  number: string;
+}
+
+/**
+ * Whether a conditional write was made. Above read committed, Postgres's default, the loser of two
+ * simultaneous writers gets error 40001 in place of no rows: its statement changed nothing either way.
+ * Only for one record: of several, it would hide that none was written.
+ */
+const wrote = (write: ReturnType<Execute>) =>
+  write.then(
+    ({ rowsAffected }) => rowsAffected === 1,
+    (error: unknown) => {
+      if ((error as { code?: string } | null)?.code === "40001") return false;
+      throw error;
+    },
+  );
+
 /** One table with the operations of EmDash's plugin storage that the plugin uses. */
-function collection(execute: Execute, table: Table): RecordCollection {
+function collection(execute: Execute, { hints, number }: Database, table: Table): RecordCollection {
   const { name } = table;
   const names = ["data", ...Object.values(table.columns).map(([column]) => column)];
   const into = `INSERT INTO ${name} (id, revision, ${names.join(", ")}) VALUES `;
-  const row = `(${marks(names.length + 2)})`;
+  const numbers = Object.values(table.columns).map(([, type]) => (type === "INTEGER" ? number : "?"));
+  const row = `(${["?", "?", "?", ...numbers].join(", ")})`;
 
   return {
     async getVersioned(id) {
@@ -164,19 +213,19 @@ function collection(execute: Execute, table: Table): RecordCollection {
     async compareAndSet(id, expected, document) {
       // Random, so that a revision read before a delete never matches the record made after it.
       const revision = crypto.randomUUID();
-      const written =
+      const applied = await wrote(
         expected === null
-          ? await execute(`${into}${row} ON CONFLICT (id) DO NOTHING`, [id, revision, ...values(table, document)])
-          : await execute(
+          ? execute(`${into}${row} ON CONFLICT (id) DO NOTHING`, [id, revision, ...values(table, document)])
+          : execute(
               `UPDATE ${name} SET revision = ?, ${names.map((column) => `${column} = ?`).join(", ")} WHERE id = ? AND revision = ?`,
               [revision, ...values(table, document), id, expected],
-            );
-      return written.rowsAffected === 1 ? { applied: true, revision } : { applied: false };
+            ),
+      );
+      return applied ? { applied: true, revision } : { applied: false };
     },
 
     async compareAndDelete(id, revision) {
-      const { rowsAffected } = await execute(`DELETE FROM ${name} WHERE id = ? AND revision = ?`, [id, revision]);
-      return { applied: rowsAffected === 1 };
+      return { applied: await wrote(execute(`DELETE FROM ${name} WHERE id = ? AND revision = ?`, [id, revision])) };
     },
 
     async insertMany(items) {
@@ -200,11 +249,11 @@ function collection(execute: Execute, table: Table): RecordCollection {
       const key = field ? column(table, field) : null;
       // In order (the admin's list), the order's index is read along, not the status's, which would
       // need every match sorted. A record without the field is left out.
-      const { sql, args } = conditions(table, where, key !== null);
+      const { sql, args } = conditions(table, where, hints && key !== null);
       if (key) sql.push(`${key} IS NOT NULL`);
       // By id when no order is asked for. A lookup by another field uses that field's index, so the
       // `+`: reading along the ids would read the whole table.
-      const id = !key && Object.keys(where ?? {}).some((name) => name !== "status") ? "+id" : "id";
+      const id = hints && !key && Object.keys(where ?? {}).some((name) => name !== "status") ? "+id" : "id";
       const [way, after] = direction === "desc" ? ["DESC", "<"] : ["ASC", ">"];
       // With the id, a position stays good while records change.
       if (cursor) {
@@ -232,11 +281,11 @@ function collection(execute: Execute, table: Table): RecordCollection {
   };
 }
 
-export function libsqlSubscriberStore(
-  client: SqlClient,
-  { dataLocation, backupRetention, timeoutMs = 10_000 }: SqlStoreOptions = {},
+/** The store on one kind of database. */
+function subscriberStore(
+  database: Database,
+  { dataLocation, backupRetention, timeoutMs = 10_000 }: SqlStoreOptions,
 ): ExternalSubscriberStore {
-  if (typeof client?.execute !== "function") throw new Error("newsletter-sql: a libSQL client is needed");
   for (const fact of [dataLocation, backupRetention]) {
     if (fact !== undefined && !fact.trim()) throw new Error("newsletter-sql: privacy facts must be text, or left out");
   }
@@ -250,7 +299,7 @@ export function libsqlSubscriberStore(
       );
     });
     try {
-      return await Promise.race([client.execute({ sql, args }), timeout]);
+      return await Promise.race([database.execute(sql, args), timeout]);
     } finally {
       clearTimeout(timer);
     }
@@ -261,20 +310,28 @@ export function libsqlSubscriberStore(
    * Creates the tables before the first statement, asking first, in one statement, whether they are
    * there: a host may allow one request only so many. Only success is remembered, never a promise: on
    * Cloudflare one left by a cancelled request may never settle, and would hold up all later ones.
-   * Simultaneous first statements each create them, which `IF NOT EXISTS` allows.
+   * Simultaneous first statements each create them, which `IF NOT EXISTS` allows (Postgres can still
+   * fail one of them, saying it is there already).
    */
   const execute: Execute = async (sql, args) => {
     if (!ready) {
-      const [row] = (await run(`SELECT COUNT(*) AS total FROM sqlite_master WHERE name IN (${marks(SCHEMA_NAMES.length)})`, SCHEMA_NAMES))
-        .rows;
-      if (Number(row!["total"]) < SCHEMA_NAMES.length) for (const statement of SCHEMA) await run(statement);
+      const [row] = (await run(database.existing, SCHEMA_NAMES)).rows;
+      if (Number(row!["total"]) < SCHEMA_NAMES.length) {
+        for (const statement of database.schema) {
+          await run(statement).catch((error: unknown) => {
+            if (!database.createdElsewhere(error)) throw error;
+          });
+        }
+      }
       ready = true;
     }
     return run(sql, args);
   };
 
+  const records = (table: Table) => collection(execute, database, table);
+
   // The list has only the operations of it that the built-in provider uses.
-  const { getVersioned, compareAndSet, compareAndDelete, query, count } = collection(execute, SUBSCRIBERS) as unknown as ExternalSubscriberStore;
+  const { getVersioned, compareAndSet, compareAndDelete, query, count } = records(SUBSCRIBERS) as unknown as ExternalSubscriberStore;
 
   return {
     getVersioned,
@@ -290,9 +347,51 @@ export function libsqlSubscriberStore(
     },
 
     records: {
-      deliveries: collection(execute, DELIVERIES),
-      cleanups: collection(execute, CLEANUPS),
-      positions: collection(execute, POSITIONS),
+      deliveries: records(DELIVERIES),
+      cleanups: records(CLEANUPS),
+      positions: records(POSITIONS),
     },
   };
+}
+
+export function libsqlSubscriberStore(client: SqlClient, options: SqlStoreOptions = {}): ExternalSubscriberStore {
+  if (typeof client?.execute !== "function") throw new Error("newsletter-sql: a libSQL client is needed");
+  return subscriberStore(
+    {
+      execute: (sql, args = []) => client.execute({ sql, args }),
+      schema: schema("TEXT", { TEXT: "TEXT", INTEGER: "INTEGER" }),
+      existing: `SELECT COUNT(*) AS total FROM sqlite_master WHERE name IN (${marks(SCHEMA_NAMES.length)})`,
+      createdElsewhere: () => false,
+      hints: true,
+      number: "?",
+    },
+    options,
+  );
+}
+
+/** The Postgres codes for a table or index that another request has just created. */
+const ALREADY_THERE = new Set(["23505", "42710", "42P07"]);
+
+export function postgresSubscriberStore(client: PostgresClient, options: SqlStoreOptions = {}): ExternalSubscriberStore {
+  if (typeof client?.query !== "function") throw new Error("newsletter-sql: a Postgres client is needed");
+  return subscriberStore(
+    {
+      execute: async (sql, args = []) => {
+        let n = 0;
+        // `now()` in each read stops Hyperdrive answering it from its cache, should that be left on:
+        // a cached read could say that someone who has just unsubscribed still wants the email.
+        const text = sql.replace(/^SELECT /, "SELECT now() AS asked_at, ").replace(/\?/g, () => `$${++n}`);
+        const { rows, rowCount } = await client.query(text, args);
+        return { rows, rowsAffected: rowCount ?? 0 };
+      },
+      // Byte order, as SQLite compares text, and times in milliseconds, which a number holds exactly.
+      schema: schema('TEXT COLLATE "C"', { TEXT: 'TEXT COLLATE "C"', INTEGER: "DOUBLE PRECISION" }),
+      // Looked for on the connection's `search_path`, which is where they are used from.
+      existing: `SELECT COUNT(to_regclass(names.name)) AS total FROM (VALUES ${SCHEMA_NAMES.map(() => "(?::text)").join(", ")}) AS names(name)`,
+      createdElsewhere: (error) => ALREADY_THERE.has((error as { code?: string } | null)?.code ?? ""),
+      hints: false,
+      number: "?::double precision",
+    },
+    options,
+  );
 }

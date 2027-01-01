@@ -22,13 +22,13 @@ It can [preview a round-up, send a test and, once approved, send it to subscribe
 | Amazon SES, Postmark and Resend transports (tested only against a fake `fetch`) | |
 | [MCP tools](#mcp-tools) to prepare, preview and test-send the round-up | |
 | [Privacy policy text](#privacy-policy-text) written from the settings | |
-| [Subscribers and their delivery records in a Turso/libSQL database](#external-subscriber-database) (tried only against local SQLite) | |
+| [Subscribers and their delivery records in a Turso/libSQL or Postgres database](#external-subscriber-database) (tried only against local SQLite and a Postgres server in CI) | |
 
 Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not been tried](#what-has-not-been-tried).
 
 ## Two providers
 
-- **Subscriber provider**: who holds the list. Built in: EmDash's plugin storage, in whatever database your site uses, or an [external Turso/libSQL database](#external-subscriber-database). The code reaches the list through a `SubscriberProvider` interface (signup, confirm, used-link check, unsubscribe, suppressions, the admin's list, purge; rules in [`test/subscriber-provider-contract.mjs`](test/subscriber-provider-contract.mjs)), but it is internal: a site cannot plug in a provider of its own, and Postgres and contact services are only planned. The interface will change as other providers are built.
+- **Subscriber provider**: who holds the list. Built in: EmDash's plugin storage, in whatever database your site uses, or an [external Turso/libSQL or Postgres database](#external-subscriber-database). The code reaches the list through a `SubscriberProvider` interface (signup, confirm, used-link check, unsubscribe, suppressions, the admin's list, purge; rules in [`test/subscriber-provider-contract.mjs`](test/subscriber-provider-contract.mjs)), but it is internal: a site cannot plug in a provider of its own, and contact services are only planned. The interface will change as other providers are built.
 - **Email transport**: who sends the email. You pass one or more into the plugin and choose in the admin.
 
 | Email transport | State |
@@ -256,9 +256,9 @@ To build your own confirmation page: the link is `pagePath?token=...`; post `tok
 
 ## External subscriber database
 
-The list, and everything else kept about a subscriber, can be kept in a [Turso](https://turso.tech)/libSQL database instead of your site's own, with [`@cultpodcasts/emdash-newsletter-sql`](packages/sql/README.md). **Tried only against local SQLite, never a Turso account or on Cloudflare.** Postgres is not built.
+The list, and everything else kept about a subscriber, can be kept in a [Turso](https://turso.tech)/libSQL or [Postgres](#postgres) database instead of your site's own, with [`@cultpodcasts/emdash-newsletter-sql`](packages/sql/README.md). **Tried only against local SQLite and a Postgres server in CI: never a Turso account, a hosted Postgres, Hyperdrive or on Cloudflare.**
 
-Install the package and a libSQL client, and pass the store in the file where you [pass the transport](#2-pass-it-to-the-plugin). On Cloudflare, with the URL and token as Worker secrets:
+For Turso, install the package and a libSQL client, and pass the store in the file where you [pass the transport](#2-pass-it-to-the-plugin). On Cloudflare, with the URL and token as Worker secrets:
 
 ```ts
 import { createNewsletterPlugin, type NewsletterOptions } from "@cultpodcasts/emdash-newsletter";
@@ -272,6 +272,52 @@ export const createPlugin = (options: NewsletterOptions) => {
   return createNewsletterPlugin(options, { transports: [sesTransport()], subscriberStore: libsqlSubscriberStore(client) });
 };
 ```
+
+### Postgres
+
+Use `postgresSubscriberStore` with [`pg`](https://node-postgres.com). In a long-running Node server, give it a pool:
+
+```ts
+import { createNewsletterPlugin, type NewsletterOptions } from "@cultpodcasts/emdash-newsletter";
+import { postgresSubscriberStore } from "@cultpodcasts/emdash-newsletter-sql";
+import { sesTransport } from "@cultpodcasts/emdash-newsletter-ses";
+import pg from "pg";
+
+const pool = new pg.Pool({ connectionString: process.env.NEWSLETTER_DATABASE_URL, connectionTimeoutMillis: 10_000, query_timeout: 10_000 });
+// Without a listener, a dropped idle connection stops Node. The message is left out: it can name the server.
+pool.on("error", () => console.error("newsletter database connection lost"));
+
+export const createPlugin = (options: NewsletterOptions) =>
+  createNewsletterPlugin(options, { transports: [sesTransport()], subscriberStore: postgresSubscriberStore(pool) });
+```
+
+On Cloudflare, connect through [Hyperdrive](https://developers.cloudflare.com/hyperdrive/) (binding `HYPERDRIVE`, compatibility flag `nodejs_compat`, `pg` 8.16.3 or later). A Worker cannot share a connection between requests, so give the store a client that opens one for each query, and use it in place of the pool above:
+
+```ts
+import { env } from "cloudflare:workers";
+
+const database = {
+  async query(text: string, values: unknown[]) {
+    const client = new pg.Client({ connectionString: env.HYPERDRIVE.connectionString, connectionTimeoutMillis: 10_000, query_timeout: 10_000 });
+    await client.connect();
+    try {
+      return await client.query(text, values);
+    } finally {
+      await client.end();
+    }
+  },
+};
+```
+
+- **Turn Hyperdrive's query caching off** for this database (`npx wrangler hyperdrive update <id> --caching-disabled`). A cached read could say that someone who has just unsubscribed still wants the email. As a second guard each read calls `now()`, which Cloudflare documents as never cached; neither has been tried here.
+- **Connect to the primary**, not a read replica, and require TLS where the connection leaves the machine.
+- **Tables** are created on first use in the first schema of the connection's `search_path`. The user then needs `USAGE` on that schema and `SELECT`, `INSERT`, `UPDATE` and `DELETE` on them; to create them it also needs `CREATE` on the schema, which Postgres 15 and later do not give on `public` by default.
+- **Isolation:** the store expects read committed, Postgres's default. Under repeatable read or serializable, the loser of two simultaneous writes to one record is still told it was not written, but other statements can fail now and then, which is answered as "unavailable".
+- **Deleted and replaced rows** stay in Postgres's files until it vacuums the table, and in its write-ahead log and backups for as long as those are kept. Addresses in them are encrypted.
+
+### Either database
+
+The examples and notes below apply to Turso and Postgres alike.
 
 - **Credentials** stay in your secrets and your own code. The plugin has no option or setting for them, and logs only the kind of a database error.
 - **The tables** `newsletter_subscribers`, `newsletter_deliveries`, `newsletter_cleanups` and `newsletter_send_positions` are created on first use. Use a database of its own, or one where those names are free, and give the client the primary URL, not an embedded replica.
@@ -292,7 +338,7 @@ export const createPlugin = (options: NewsletterOptions) => {
 - **While the external database is not in use** (`subscriberStore` taken away, or subscribers in both), the delivery records in it are not expired or counted; a finished send keeps its due date for when it is back.
 - **A write that lands after the timeout** (or whose answer is lost) leaves a signup recorded although no email was sent. The visitor sees an error. The record is not marked as sent, so trying again a minute or more later sends the same link. Within that minute it cannot be told from a simultaneous request whose email is on its way, so it is answered "check your email". The attempt counts towards the daily limit.
 - **Backups, export and uninstall** of the external database are yours: EmDash's do not cover it.
-- **Privacy text:** it says the list is in a database connected to for that purpose. The `privacy` option's `dataLocation` and `backupRetention` are about your site's database; say what you have checked about this one with `libsqlSubscriberStore(client, { dataLocation, backupRetention })`. It does not name the company hosting it, which your own policy should.
+- **Privacy text:** it says the list is in a database connected to for that purpose. The `privacy` option's `dataLocation` and `backupRetention` are about your site's database; say what you have checked about this one with `libsqlSubscriberStore(client, { dataLocation, backupRetention })`, or the same options to `postgresSubscriberStore`. It does not name the company hosting it, which your own policy should.
 
 ## Round-up preview, test and send
 
@@ -645,7 +691,8 @@ The plugin's routes need EmDash to run them. [`test/signup.test.mjs`](test/signu
 
 - Cloudflare Workers, including the Cron Trigger and D1.
 - The "Already confirmed" check on opening a link in a running Astro site; the tests stand in for `locals.emdash`.
-- Postgres, and a real Turso database. The plugin uses EmDash's plugin storage and settings, so it is not tied to a database, but only SQLite has been run, for the site and for the [external subscriber database](#external-subscriber-database).
+- A real Turso database, a hosted Postgres, and Hyperdrive. The [external subscriber database](#external-subscriber-database) has been run only on local SQLite and a Postgres 17 server in CI.
+- A site whose own database is Postgres. The plugin uses EmDash's plugin storage and settings, so it is not tied to a database, but only SQLite has been run.
 - The MCP tools from a real agent or on a running site, and the admin screens for switching them on and making their token; the tests call EmDash's MCP endpoint in process.
 - Any real email service, including Amazon SES, Postmark and Resend, and their bounce and complaint reports.
 - A send on a running site, its scheduled task, and how long a batch takes against a real service.
