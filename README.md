@@ -392,7 +392,7 @@ Signups and confirmations made after the restore point are lost. A contact servi
 In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest published posts and a newsletter, then **Preview**. **Send test email** sends it, with `[Test]` before the subject, to the **Test address** setting and nowhere else. **Approve and send to subscribers** is described [below](#approval-and-sending).
 
 - The email is HTML with a plain-text version. The title is the subject. It links to the article, has a fluid layout up to 600px and colours for dark mode.
-- Carried over: paragraphs, headings, lists, quotes, links, code, dividers and [images](#images-in-the-round-up). Embeds and other blocks stay on the website, with a note in the email; the preview names them.
+- Carried over: paragraphs, headings, lists, quotes, links, code, dividers, [images](#images-in-the-round-up) and [videos and social posts](#videos-and-social-posts-in-the-round-up). Other blocks stay on the website, with a note in the email; the preview names them.
 - Both versions carry links to unsubscribe from that newsletter and from all, and the [one-click headers](#unsubscribing) on https sites. In a send each subscriber gets their own; in a test the links open the real page, but the buttons change nothing.
 - The preview shows the plain text. To see the HTML, send a test: the admin cannot show it.
 - The page is for users who can manage plugins (admins). EmDash requires its CSRF header on it. **An API token with the `admin` scope can also call it, including to approve a real send**, so give that scope only to what you would let email your subscribers. It shows counts, never subscribers.
@@ -404,6 +404,13 @@ In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest p
 - **Only the website's own picture files** (JPEG, PNG, GIF, WebP, AVIF, by the file name), over https, without a query string. Images on other sites, SVGs, other paths and blocks that give no file address are left out, with the note. So the site URL must be https, and the files must be readable without signing in (EmDash's media file route is public).
 - **They are linked, not attached.** The mail program loads each from the website, at the same address for every reader. Approval fixes which files the email shows, so editing the post afterwards changes nothing. But **a file deleted or replaced in the media library also changes in emails already sent or still to go**; a deleted one shows its alt text.
 - Images are sent as stored, not resized. Some mail programs do not show WebP or AVIF, and many ask before loading any picture.
+
+### Videos and social posts in the round-up
+
+- A video (YouTube, Vimeo or your own) or a social post (X, Bluesky, Mastodon) shows as a picture that links to the article, with its name under it, such as `Video on YouTube: A title`. Link previews, gists, audio and other embeds stay on the website, with the note.
+- **The picture is the website's own.** A block's holding picture (`poster`) is used if it is one of the site's files. Otherwise the thumbnail of a YouTube or Vimeo video, or the first picture of a Bluesky post, is copied into your media library when the email is previewed, tested or approved, so that opening the email tells that host nothing. It is copied once and used again, and again if you delete it. Bluesky posts that their author or a label hides from signed-out readers are not copied.
+- **Where there is no picture to copy** (X, Mastodon, a video of your own without a `poster`, or a copy that failed), the email has only the name, as a link to the article.
+- For this the plugin declares `media:write` and may reach `i.ytimg.com`, `vimeo.com`, `i.vimeocdn.com`, `public.api.bsky.app`, `cdn.bsky.app` and `video.bsky.app` from your server. Only the address of the embed is sent to them. Your site needs media storage, and you are responsible for having the right to show the pictures.
 
 ### Approval and sending
 

@@ -7,7 +7,8 @@
  */
 import type { PluginContext, RouteContext } from "emdash";
 import { banner, record, type Block } from "./blocks.js";
-import { renderPortableText } from "./portable-text.js";
+import { copyThumbnails } from "./embeds.js";
+import { hasPoster, renderPortableText } from "./portable-text.js";
 import {
   approve,
   changeSend,
@@ -199,8 +200,14 @@ async function compose(ctx: RouteContext, config: SignupConfig, choice: Record<s
     throw new Refused("Set EMDASH_ENCRYPTION_KEY and the site URL first: unsubscribe links need both.");
   }
   const articleUrl = (await ctx.content!.getPublicUrl?.(options.roundupCollection, post.id)) ?? "";
-  const content = renderPortableText(post.data[options.roundupField], { url: (path) => ctx.url(path), articleUrl });
-  if (!content.hasText) throw new Refused(`The post has no text in its "${options.roundupField}" field.`);
+  const rendering = { url: (path: string) => ctx.url(path), articleUrl };
+  const body = post.data[options.roundupField];
+  // Nothing is copied for a post that will not be emailed.
+  if (!renderPortableText(body, rendering).hasText) {
+    throw new Refused(`The post has no text in its "${options.roundupField}" field.`);
+  }
+  const thumbnails = await copyThumbnails(ctx, body, (embed) => hasPoster(embed, rendering));
+  const content = renderPortableText(body, { ...rendering, thumbnails });
 
   const { casl, addressForRoundups, sender } = await loadSender(ctx);
 
@@ -282,6 +289,16 @@ async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<s
         `${count === 1 ? "1 image is" : `${count} images are`} loaded from the website when the email is shown, ` +
           "so a file deleted or replaced there later changes in the email too." +
           (withoutAlt ? ` Without alt text: ${withoutAlt}.` : ""),
+        "default",
+      ),
+    );
+  }
+  const { pictured, linked } = content.embeds;
+  if (pictured || linked) {
+    warnings.push(
+      banner(
+        "Videos and social posts",
+        `Shown as a picture linking to the article: ${pictured}. As a link only, having no picture to copy: ${linked}.`,
         "default",
       ),
     );

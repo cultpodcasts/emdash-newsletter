@@ -12,6 +12,7 @@ import { createDialect } from "emdash/db/sqlite";
 import { createSettingsAccess, OptionsRepository, PluginStorageRepository } from "emdash/internal/plugins/host";
 import { Kysely } from "kysely";
 import { renderPortableText } from "../packages/core/dist/portable-text.js";
+import { THUMBNAIL_HOSTS } from "../packages/core/dist/embeds.js";
 
 const SITE = "https://news.example.com";
 const TESTER = "editor@example.org";
@@ -29,7 +30,7 @@ const BODY = [
 
 const SETTINGS = { fromAddress: "news@example.com", testAddress: TESTER, postalAddress: "1 Example Street", contactDetails: "hello@example.com" };
 
-async function site({ settings = SETTINGS, transport, siteUrl = SITE, body = BODY } = {}) {
+async function site({ settings = SETTINGS, transport, siteUrl = SITE, body = BODY, web, library } = {}) {
   const fake = transport ?? createFakeTransport();
   const logs = [];
   const db = new Kysely({ dialect: createDialect({ url: ":memory:" }) });
@@ -60,6 +61,8 @@ async function site({ settings = SETTINGS, transport, siteUrl = SITE, body = BOD
       content: { ...ctx.content, getPublicUrl: async () => `${siteUrl}/posts/week-1` },
       site: { ...ctx.site, name: "Example News", url: siteUrl },
       url: (path) => siteUrl + path,
+      // In place of EmDash's, which would go to the internet and need a storage backend.
+      ...(web ? { http: { fetch: web }, media: library } : {}),
       log: { debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") },
     });
   const manager = new PluginManager({ db });
@@ -348,3 +351,114 @@ test("an image's alt text is the block's, or else the file's", () => {
   assert.equal(alt({ _type: "image", asset, alt: "From the post" }), "From the post");
   assert.deepEqual(render([{ _type: "image", asset }]).images, { count: 1, withoutAlt: 0 });
 });
+
+/* Videos and social posts (cultpodcasts/freedomtimes#342). */
+
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+const ARTICLE = `${SITE}/posts/week-1`;
+
+/** The media library, and what the providers answer. `asked` gets every address fetched. */
+function outside({ bluesky = {}, down = false, bytes = JPEG } = {}) {
+  const asked = [];
+  const files = new Map();
+  let made = 0;
+  return {
+    asked,
+    files,
+    web: async (address) => {
+      asked.push(address);
+      if (down) return new Response("", { status: 500 });
+      if (address.startsWith("https://vimeo.com/api/oembed.json")) return Response.json({ thumbnail_url: "https://i.vimeocdn.com/video/1_640" });
+      if (address.startsWith("https://public.api.bsky.app/")) return Response.json({ thread: { post: bluesky } });
+      return new Response(bytes);
+    },
+    library: {
+      get: async (id) => files.get(id) ?? null,
+      upload: async (filename, contentType, data) => {
+        const mediaId = `media${++made}`;
+        files.set(mediaId, { id: mediaId, filename, contentType, width: 480, size: data.byteLength });
+        return { mediaId, storageKey: `${mediaId}.jpg`, url: `${FILE}/${mediaId}.jpg` };
+      },
+      delete: async (id) => files.delete(id),
+    },
+  };
+}
+
+const words = para([span("The first words")]);
+const youtube = { _type: "youtube", id: "https://youtu.be/dQw4w9WgXcQ", title: "A film" };
+
+test("a video shows as the website's own copy of its thumbnail, linking to the article, copied once", async () => {
+  const away = outside();
+  const s = await site({ body: [words, youtube], ...away });
+  const banners = (await s.preview()).blocks.filter(({ type }) => type === "banner");
+  assert.match(JSON.stringify(banners), /picture linking to the article: 1\. As a link only, having no picture to copy: 0\./);
+  await s.sendTest();
+  const { html, text } = s.fake.sent[0].message;
+  assert.ok(html.includes(`<a href="${ARTICLE}"><img src="${SITE}${FILE}/media1.jpg" alt="Video on YouTube: A film" width="480"`), html);
+  assert.ok(html.includes(`<a href="${ARTICLE}">Video on YouTube: A film</a>`));
+  assert.ok(text.includes(`[Video on YouTube: A film] (${ARTICLE})`));
+  assert.ok(!/ytimg|youtu\.be|youtube\.com/.test(html + text), "nothing of the host's is in the email");
+  assert.deepEqual(away.asked, ["https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"]);
+  // Deleted from the library: copied again.
+  away.files.clear();
+  await s.preview();
+  assert.equal(away.asked.length, 2);
+  assert.equal(away.files.size, 1);
+});
+
+test("a Vimeo video and a Bluesky post with a picture are copied too", async () => {
+  const away = outside({ bluesky: { embed: { images: [{ thumb: "https://cdn.bsky.app/img/1@jpeg" }] } } });
+  const body = [
+    words,
+    { _type: "embed", url: "https://vimeo.com/12345", caption: "Talk" },
+    { _type: "bluesky", id: "https://bsky.app/profile/news.example.org/post/3kabc" },
+  ];
+  const s = await site({ body, ...away });
+  await s.sendTest();
+  const { html } = s.fake.sent[0].message;
+  assert.equal(html.match(/<img /g).length, 2);
+  assert.ok(html.includes("Video on Vimeo: Talk") && html.includes("Post on Bluesky"));
+  assert.equal(away.asked.length, 4);
+  for (const address of away.asked) assert.ok(THUMBNAIL_HOSTS.includes(new URL(address).hostname), address);
+});
+
+test("with no picture to copy, there is a link naming what is there", async () => {
+  const cases = [
+    [{ _type: "tweet", id: "https://x.com/someone/status/1" }, {}, "Post on X"],
+    [{ _type: "mastodon", id: "https://mastodon.example/@a/1" }, {}, "Post on Mastodon"],
+    [{ _type: "video", asset: { url: `${FILE}/clip.mp4` } }, {}, "Video"],
+    [youtube, { down: true }, "Video on YouTube: A film"],
+    [youtube, { bytes: new TextEncoder().encode("<html>") }, "Video on YouTube: A film"],
+    [
+      { _type: "bluesky", id: "https://bsky.app/profile/a.example.org/post/3k" },
+      { bluesky: { author: { labels: [{ val: "!no-unauthenticated" }] }, embed: { thumbnail: "https://video.bsky.app/t.jpg" } } },
+      "Post on Bluesky",
+    ],
+  ];
+  for (const [block, answers, name] of cases) {
+    const away = outside(answers);
+    const s = await site({ body: [words, block], ...away });
+    await s.sendTest();
+    const { html, text } = s.fake.sent[0].message;
+    assert.ok(!html.includes("<img"), name);
+    assert.ok(html.includes(`<p class="caption"><a href="${ARTICLE}">${name}</a></p>`), name);
+    assert.ok(text.includes(`[${name}] (${ARTICLE})`), name);
+    assert.equal(away.files.size, 0, name);
+  }
+});
+
+test("a video's own holding picture on the website is used, and nothing is fetched", async () => {
+  const away = outside();
+  const body = [words, { _type: "embed", provider: "video", id: `${FILE}/clip.mp4`, poster: `${FILE}/still.jpg` }, { ...youtube, poster: `${FILE}/film.png` }];
+  const s = await site({ body, ...away });
+  await s.sendTest();
+  const { html } = s.fake.sent[0].message;
+  assert.ok(html.includes(`src="${SITE}${FILE}/still.jpg"`) && html.includes(`src="${SITE}${FILE}/film.png"`), html);
+  assert.deepEqual(away.asked, []);
+});
+
+test("other embeds are still left on the website", () => {
+  const { omitted, embeds } = render([{ _type: "linkPreview", id: "https://example.org" }, { _type: "embed", url: "https://example.org/widget" }]);
+  assert.deepEqual([omitted, embeds], [["linkPreview", "embed"], { pictured: 0, linked: 0 }]);
+});
+

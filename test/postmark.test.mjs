@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createNewsletterPlugin } from "@cultpodcasts/emdash-newsletter";
 import { PostmarkError, postmarkTransport } from "@cultpodcasts/emdash-newsletter-postmark";
+import { THUMBNAIL_HOSTS } from "../packages/core/dist/embeds.js";
 
 const FROM = "news@example.com";
 const TO = "reader@example.org";
@@ -145,7 +146,7 @@ test("accepts a 200 without a readable body", async () => {
 
 test("gives the plugin its host and an encrypted setting for the token", () => {
   const plugin = createNewsletterPlugin({}, { transports: [postmarkTransport()] });
-  assert.deepEqual(plugin.allowedHosts, ["api.postmarkapp.com"]);
+  assert.deepEqual(plugin.allowedHosts, ["api.postmarkapp.com", ...THUMBNAIL_HOSTS]);
   assert.equal(plugin.admin.settingsSchema.postmark_serverToken.type, "secret");
 });
 

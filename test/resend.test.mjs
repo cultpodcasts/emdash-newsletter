@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createNewsletterPlugin } from "@cultpodcasts/emdash-newsletter";
 import { ResendError, resendTransport } from "@cultpodcasts/emdash-newsletter-resend";
+import { THUMBNAIL_HOSTS } from "../packages/core/dist/embeds.js";
 
 const FROM = "news@example.com";
 const TO = "reader@example.org";
@@ -127,7 +128,7 @@ test("no answer is reported by the cause's kind only, and not retried", async ()
 
 test("the plugin accepts the transport and allows its host", () => {
   const plugin = createNewsletterPlugin({}, { transports: [resendTransport()] });
-  assert.deepEqual(plugin.allowedHosts, ["api.resend.com"]);
+  assert.deepEqual(plugin.allowedHosts, ["api.resend.com", ...THUMBNAIL_HOSTS]);
   assert.equal(plugin.admin.settingsSchema["resend_apiKey"].type, "secret");
 });
 

@@ -1,9 +1,11 @@
 /**
  * Portable Text (EmDash's rich text) as email HTML and as plain text. Text and pictures are carried
- * over; embeds and other blocks are left on the website. A picture is linked, not attached: the mail
- * program loads it from the website when it shows the email. Only the website's own files are linked,
- * at the same address for every reader.
+ * over, and a video or social post shows as a picture or a link to the article (embeds.ts); other
+ * blocks are left on the website. A picture is linked, not attached: the mail program loads it from
+ * the website when it shows the email. Only the website's own files are linked, at the same address
+ * for every reader.
  */
+import { embedOf, thumbnailKey, type Embed, type Thumbnail } from "./embeds.js";
 import { escapeHtml } from "./messages.js";
 
 export interface RenderedContent {
@@ -15,6 +17,8 @@ export interface RenderedContent {
   omitted: string[];
   /** How many pictures the email links, and how many of them have no alt text. */
   images: { count: number; withoutAlt: number };
+  /** The videos and social posts: how many show a picture, and how many only a link. */
+  embeds: { pictured: number; linked: number };
 }
 
 export interface RenderOptions {
@@ -22,6 +26,8 @@ export interface RenderOptions {
   url: (path: string) => string;
   /** The article on the website, or "". */
   articleUrl: string;
+  /** The website's copies of embeds' pictures, by {@link thumbnailKey}. */
+  thumbnails?: ReadonlyMap<string, Thumbnail>;
 }
 
 /** The width of the email's text column, which no picture is wider than. */
@@ -102,6 +108,30 @@ function image(block: Node, options: RenderOptions) {
   };
 }
 
+/** Whether an embed's own holding picture can be linked, so that none need be copied. */
+export const hasPoster = (embed: Embed, options: Pick<RenderOptions, "url">) =>
+  !!embed.poster && !!imageSource(embed.poster, options as RenderOptions);
+
+/** A video or social post as email HTML and plain text: its picture and its name, both to the article. */
+function embedded(embed: Embed, options: RenderOptions) {
+  const copied = embed.source ? options.thumbnails?.get(thumbnailKey(embed.source)) : undefined;
+  const own = embed.poster;
+  const ownSrc = own ? imageSource(own, options) : "";
+  const src = ownSrc || (copied ? imageSource({ url: copied.url }, options) : "");
+  const stored = Number(ownSrc ? own!["width"] : copied?.width);
+  const { articleUrl } = options;
+  const linked = (html: string) => (articleUrl ? `<a href="${escapeHtml(articleUrl)}">${html}</a>` : html);
+  const width = stored >= 1 ? ` width="${Math.round(Math.min(stored, IMAGE_WIDTH))}"` : "";
+  const img = src
+    ? linked(`<img src="${escapeHtml(src)}" alt="${escapeHtml(embed.name)}"${width} style="display:block;max-width:100%;height:auto;border:0">`)
+    : "";
+  return {
+    pictured: !!src,
+    html: `<div class="image">${img}<p class="caption">${linked(escapeHtml(embed.name))}</p></div>`,
+    text: articleUrl ? `[${embed.name}] (${articleUrl})` : `[${embed.name}]`,
+  };
+}
+
 function inline(block: Node, options: RenderOptions): { html: string; text: string } {
   const links = new Map<string, string>();
   for (const def of nodes(block["markDefs"])) {
@@ -143,6 +173,7 @@ export function renderPortableText(content: unknown, options: RenderOptions): Re
   let noted = false;
   let hasText = false;
   const images = { count: 0, withoutAlt: 0 };
+  const embeds = { pictured: 0, linked: 0 };
   const carried = (value: string) => {
     if (value.trim()) hasText = true;
   };
@@ -229,11 +260,21 @@ export function renderPortableText(content: unknown, options: RenderOptions): Re
       if (!all.length || shown < all.length) leaveOut(type);
       continue;
     } else {
-      leaveOut(type || "unknown");
-      continue;
+      const embed = embedOf(block);
+      if (!embed) {
+        leaveOut(type || "unknown");
+        continue;
+      }
+      const shown = embedded(embed, options);
+      html.push(shown.html);
+      plain.push(shown.text);
+      if (shown.pictured) {
+        embeds.pictured++;
+        images.count++;
+      } else embeds.linked++;
     }
     noted = false;
   }
   closeLists(0);
-  return { html: html.join(""), text: plain.join("\n\n"), hasText, omitted: [...omitted], images };
+  return { html: html.join(""), text: plain.join("\n\n"), hasText, omitted: [...omitted], images, embeds };
 }
