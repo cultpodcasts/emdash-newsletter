@@ -334,9 +334,9 @@ The examples and notes below apply to Turso and Postgres alike.
   - the external database has to be reachable to know which of these it is; if it is not, they are refused too;
   - the scheduled purge still deletes what was never confirmed, in both.
 - **Taking `subscriberStore` away** leaves the external list behind, **including who unsubscribed or bounced**, and the delivery records, and nothing warns of that.
-- **Before restoring the external database from a backup, stop the send task, cancel every unfinished send and do not approve it again.** If your site's database is to be restored as well, leave the task stopped until both are restored and every unfinished send is cancelled: running in between, it can delete records just brought back for a send that the second restore shows as unfinished. The restored delivery records do not show who was sent it since the backup. Records it brings back of sends whose records had been [deleted by age](#after-30-days) are deleted again by the send task.
+- **Before restoring the external database from a backup, [stop the send task](#stopping-the-send-task), cancel every unfinished send and do not approve it again.** If your site's database is to be restored as well, leave the task stopped until both are restored and every unfinished send is cancelled: running in between, it can delete records just brought back for a send that the second restore shows as unfinished. The restored delivery records do not show who was sent it since the backup. Records it brings back of sends whose records had been [deleted by age](#after-30-days) are deleted again by the send task.
 - **Do not go back to an earlier build of this plugin while a send is unfinished**: it looks for delivery records only in the site's storage, so it can send people the same round-up again. Cancel every unfinished send first and do not approve it again.
-- **Restoring your site's database to when a send was unfinished can send it twice** if its delivery records have [expired](#after-30-days) since: they are no longer restored with the send. Stop the send task before restoring either database, leave it stopped until every restore is done, then cancel every send shown as unfinished that had in fact finished, and do not approve it again. The same goes for a send that had been cancelled more than 30 days before: if it is restored as unfinished or without its cancelling time, do not approve it again.
+- **Restoring your site's database to when a send was unfinished can send it twice** if its delivery records have [expired](#after-30-days) since: they are no longer restored with the send. [Stop the send task](#stopping-the-send-task) before restoring either database, leave it stopped until every restore is done, then cancel every send shown as unfinished that had in fact finished, and do not approve it again. The same goes for a send that had been cancelled more than 30 days before: if it is restored as unfinished or without its cancelling time, do not approve it again.
 - **While the external database is not in use** (`subscriberStore` taken away, or subscribers in both), the delivery records in it are not expired or counted; a finished send keeps its due date for when it is back.
 - **A write that lands after the timeout** (or whose answer is lost) leaves a signup recorded although no email was sent. The visitor sees an error. The record is not marked as sent, so trying again a minute or more later sends the same link. Within that minute it cannot be told from a simultaneous request whose email is on its way, so it is answered "check your email". The attempt counts towards the daily limit.
 - **Backups, export and uninstall** of the external database are yours: EmDash's do not cover it.
@@ -351,7 +351,7 @@ In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest p
 - Both versions carry links to unsubscribe from that newsletter and from all, and the [one-click headers](#unsubscribing) on https sites. In a send each subscriber gets their own; in a test the links open the real page, but the buttons change nothing.
 - The preview shows the plain text. To see the HTML, send a test: the admin cannot show it.
 - The page is for users who can manage plugins (admins). EmDash requires its CSRF header on it. **An API token with the `admin` scope can also call it, including to approve a real send**, so give that scope only to what you would let email your subscribers. It shows counts, never subscribers.
-- Only transports that say they can send newsletters are used: [Amazon SES](packages/ses/README.md) and [Postmark](packages/postmark/README.md#transactional-and-broadcast), not [Resend](packages/resend/README.md).
+- Only transports that say they can send newsletters are used: [Amazon SES](packages/ses/README.md) and [Postmark](packages/postmark/README.md#streams-and-terms), not [Resend](packages/resend/README.md).
 
 ### Images in the round-up
 
@@ -379,6 +379,32 @@ Not handled: if instances run with different first keys while you [change the ke
 ### Batches and limits
 
 A plugin task runs every minute and sends one batch: at most `sendBatchSize` emails (5 by default, so about 300 an hour), one at a time, starting none after 20 seconds. Each recipient takes about 5 database queries or requests (with an [external subscriber database](#external-subscriber-database), most are requests to it), so size the batch to your host: Cloudflare limits both [per Worker invocation](https://developers.cloudflare.com/workers/platform/limits/), and the free plan allows about 50. Going over the limit part way through can leave a subscriber recorded as "outcome not known" and never sent; the send then [pauses](#approval-and-sending). On Cloudflare the task needs the same [`scheduled()` handler and Cron Trigger](#scheduled-purge) as the purge, at `* * * * *`; without them, use **Send next batch now**.
+
+### Stopping the send task
+
+Do this before [restoring a database](#either-database). The task is recorded in the site's database, so restoring that database can bring it back switched on, and disabling the plugin in the admin also takes away the page where sends are cancelled. So stop whatever runs it, then switch it off in the database as it will be used.
+
+1. Stop what runs EmDash's scheduled tasks, and do not press **Send next batch now**. This stops all of them, including the [purge](#scheduled-purge) and EmDash's own.
+   - **Node:** stop every instance of the server.
+   - **Cloudflare:** set `"triggers": { "crons": [] }` in `wrangler.jsonc` and deploy. Leaving `triggers` out [keeps the ones already deployed](https://developers.cloudflare.com/workers/configuration/cron-triggers/#remove-a-cron-trigger). The change can take up to 15 minutes to take effect.
+2. Restore.
+3. In the site's database, restored or not, run this with that database's own tool (for D1, `npx wrangler d1 execute` with `--remote`):
+
+   ```sql
+   UPDATE _emdash_cron_tasks SET enabled = 0 WHERE plugin_id = 'emdash-newsletter' AND task_name = 'send-roundup';
+   ```
+
+   It changes no row where the task has not been created yet.
+4. Start the server, or put the Cron Trigger back and deploy. Deal with unfinished sends as the [restore notes](#either-database) say. Do not approve or resume a send until every restore is done: either switches the task on again.
+5. Switch it on:
+
+   ```sql
+   UPDATE _emdash_cron_tasks SET enabled = 1 WHERE plugin_id = 'emdash-newsletter' AND task_name = 'send-roundup';
+   ```
+
+   Do this even if no send is left: the task also [deletes old delivery records](#after-30-days) and works [queued unsubscribes](#delivery-records).
+
+These steps follow EmDash 1.8.0's code and Cloudflare's documentation, and have not been tried on a real site.
 
 ### Before sending to real subscribers
 
@@ -425,7 +451,7 @@ Unsubscribing also deletes the person's [delivery records](#privacy-behaviour) f
 | Cancelled more than 30 days ago | Deleted once the send task has marked the send as never to be approved again; until then as above |
 | An email that may be on its way | Left, and dealt with by a later run of the send task |
 
-The unsubscribe is recorded first and does not depend on this. The request itself reads every send, looks for a record in each except those whose records [have been deleted by age](#after-30-days), and changes at most 10 records; the rest, and whatever failed, is queued for the send task (`* * * * *`). That task works through the queue only in runs that find no send to work, so **while a send is going out it waits until the send finishes or pauses**, and takes a long history 50 sends at a time. EmDash may run it in the same invocation as the purge, so on a host with a low query limit a run can still fail; what failed is tried again an hour later. Where the task does not run (no Cron Trigger, see [batches and limits](#batches-and-limits)), what is left stays. Records of people who unsubscribed before this was added are not looked for; [erasing](#one-persons-data) removes them. Nor does an unsubscribe look for a record that a restored database backup brought back to a send whose records had been deleted by age. Such a record is not deleted by age again either, so it stays until that address is [erased](#one-persons-data).
+The unsubscribe is recorded first and does not depend on this. The request itself reads every send, looks for a record in each except those whose records [have been deleted by age](#after-30-days), and changes at most 10 records; the rest, and whatever failed, is queued for the send task (`* * * * *`). That task works through the queue only in runs that find no send to work, so **while a send is going out it waits until the send finishes or pauses**, and takes a long history 50 sends at a time. EmDash may run it in the same invocation as the purge, so on a host with a low query limit a run can still fail; what failed is tried again an hour later. Where the task does not run (no Cron Trigger, see [batches and limits](#batches-and-limits)), what is left stays. Records of people who unsubscribed before this was added are not looked for; [erasing](#one-persons-data) removes them. Nor does an unsubscribe look for a record that a restored database backup brought back to a send whose records had been deleted by age; the send task [deletes those again](#after-30-days).
 
 ### After 30 days
 
