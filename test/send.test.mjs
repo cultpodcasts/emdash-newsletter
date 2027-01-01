@@ -1123,13 +1123,15 @@ test("an unsubscribe looks up no record of a send whose records are all deleted;
   await s.sends.put("weekly.earlier", earlier);
   // Due, or being deleted: the counts are saved but the date is still there.
   await s.sends.put("weekly.due", { ...data, recordsDue: s.clock.now + DAY });
-  for (const campaign of ["weekly.earlier", "weekly.due"]) {
+  // The same for a cancelled one, which has its own date.
+  await s.sends.put("weekly.closing", { ...data, status: "closed", cancelledDue: s.clock.now + DAY });
+  for (const campaign of ["weekly.earlier", "weekly.due", "weekly.closing"]) {
     await s.deliveries.put(`${campaign}/${id}`, { campaign, state: "sent", at: new Date(s.clock.now).toISOString() });
   }
   const lookedUp = () => [...new Set(s.fault.lookedUp.map((key) => key.split("/")[0]))].sort();
   s.fault.lookedUp = [];
   await s.unsubscribe(id);
-  assert.deepEqual(lookedUp(), ["weekly.due", "weekly.earlier"]);
+  assert.deepEqual(lookedUp(), ["weekly.closing", "weekly.due", "weekly.earlier"]);
   assert.deepEqual(await deliveryFor(s, id), []);
   assert.deepEqual(await s.queued(), []);
   // As a restored backup would: a record of the send whose records were deleted.
@@ -1138,6 +1140,34 @@ test("an unsubscribe looks up no record of a send whose records are all deleted;
   assert.equal((await s.person("erase", ONE)).toast.message, "Erased.");
   assert.ok(lookedUp().includes(expired));
   assert.deepEqual(await deliveryFor(s, id), []);
+});
+
+test("what an erase leaves queued looks in every send, even after a later unsubscribe", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  const { id: expired } = await s.send();
+  s.clock.now += 30 * DAY;
+  await s.run();
+  // A paused send with an email on its way, so that the erase has something to come back for.
+  const { data } = await s.send();
+  await s.sends.put("weekly.busy", { ...data, status: "paused" });
+  await s.deliveries.put(`weekly.busy/${id}`, { campaign: "weekly.busy", state: "sending", at: new Date(s.clock.now).toISOString() });
+  await s.person("erase", ONE);
+  assert.equal((await s.queued()).length, 1);
+  const restore = () =>
+    s.deliveries.put(`${expired}/${id}`, { campaign: expired, state: "sent", at: new Date(s.clock.now).toISOString() });
+  const restored = () => s.deliveries.get(`${expired}/${id}`);
+  await restore();
+  await s.unsubscribe(id);
+  assert.equal(await restored(), null, "by the unsubscribe, which queues over the erase");
+  assert.equal((await s.queued()).length, 1);
+  await restore();
+  s.clock.now += 3 * 60_000;
+  await s.run();
+  assert.equal(await restored(), null, "by the queued cleanup");
+  assert.deepEqual(await s.queued(), []);
 });
 /** The Sent, Failed and Outcome not known shown for the latest send. */
 const shownCounts = async (s) => {

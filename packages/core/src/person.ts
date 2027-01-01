@@ -43,6 +43,8 @@ export interface Cleanup {
   due: number;
   /** Where the sends still to be looked at start; absent at the oldest. */
   cursor?: string;
+  /** Queued by an erase, so it looks in every send. An unsubscribe that queues over it keeps this. */
+  erase?: true;
 }
 
 /** What is needed of a send, without the email it holds. */
@@ -233,14 +235,14 @@ export async function eraseAll(
 ): Promise<Erased> {
   if (!(await records.settled(now))) {
     // Queued, so that the task erases them once they have all arrived.
-    await forgetDeliveries(ctx, records, subscribers, null, now);
+    await forgetDeliveries(ctx, records, subscribers, null, now, true);
     return { deleted: 0, kept: 0, busy: 0, more: false, moving: true };
   }
   // A position no send holds may name them.
   await records.sweepPositions(now);
   const erased = await eraseDeliveries(ctx, records, subscribers, now, { sends: await allSends(ctx) });
   // What is on its way is also taken up by the scheduled task.
-  if (erased.busy) await forgetDeliveries(ctx, records, subscribers, null, now);
+  if (erased.busy) await forgetDeliveries(ctx, records, subscribers, null, now, true);
   else {
     // Nothing is left that an earlier unsubscribe queued.
     const queued = await queuedFor(records, subscribers);
@@ -250,8 +252,8 @@ export async function eraseAll(
 }
 
 /**
- * The sends an unsubscribe looks up records of. Erasing and showing a person's data look in every send,
- * which also finds what a restored database backup brought back.
+ * The sends an unsubscribe looks up records of. Erasing, with what it queues, and showing a person's
+ * data look in every send, which also finds what a restored database backup brought back.
  */
 const inScope = (sends: SendRef[], newsletter: string | null) =>
   sends.filter((send) => !send.expired && (newsletter === null || send.newsletter === newsletter));
@@ -261,8 +263,8 @@ const failed = (ctx: PluginContext, error: unknown) =>
   ctx.log.error("newsletter delivery record cleanup failed", { error: errorName(error) });
 
 /**
- * For someone who has just unsubscribed from one newsletter, or with null from all. Never throws:
- * the unsubscribe has happened, whatever becomes of this.
+ * For someone who has just unsubscribed from one newsletter, or with null from all, or with `erase`
+ * for what an erase leaves to be done. Never throws: they are off the list, whatever becomes of this.
  */
 export async function forgetDeliveries(
   ctx: PluginContext,
@@ -270,16 +272,20 @@ export async function forgetDeliveries(
   subscribers: string[],
   newsletter: string | null,
   now: number,
+  erase = false,
 ): Promise<void> {
   const allowed = { records: REQUEST_RECORDS };
   let sends: SendRef[] | undefined;
   for (const subscriber of subscribers) {
     const key = `${subscriber}/${newsletter ?? "_all"}`;
     let queued: string | undefined;
+    let erasing = erase;
     try {
       // Before the work, so that whatever stops the request, it is taken up again.
       const current = await records.cleanups.getVersioned(key);
+      erasing ||= !!current?.value.erase;
       const cleanup: Cleanup = { subscriber, newsletter, before: new Date(now).toISOString(), due: now };
+      if (erasing) cleanup.erase = true;
       const written = await records.cleanups.compareAndSet(key, current?.revision ?? null, cleanup);
       if (written.applied) queued = written.revision;
     } catch (error) {
@@ -289,7 +295,8 @@ export async function forgetDeliveries(
       // Left queued while some are still to be moved, or they would be missed.
       if (!(await records.settled(now))) continue;
       sends ??= await allSends(ctx);
-      const scope = { sends: inScope(sends, newsletter), before: now, allowed };
+      // An erase is for all newsletters, so every send is in its scope.
+      const scope = { sends: erasing ? sends : inScope(sends, newsletter), before: now, allowed };
       const { busy, more } = await eraseDeliveries(ctx, records, [subscriber], now, scope);
       if (queued && !busy && !more) await records.cleanups.compareAndDelete(key, queued);
     } catch (error) {
@@ -323,10 +330,10 @@ export async function runCleanups(ctx: PluginContext, records: DeliveryRecords, 
     for (const { id } of items) {
       const current = await cleanups.getVersioned(id);
       if (!current) continue;
-      const { subscriber, newsletter, before, cursor } = current.value;
+      const { subscriber, newsletter, before, cursor, erase } = current.value;
       try {
         const { sends, next } = await readSends(ctx, 1, cursor);
-        const scope = { sends: inScope(sends, newsletter), before: Date.parse(before), allowed };
+        const scope = { sends: erase ? sends : inScope(sends, newsletter), before: Date.parse(before), allowed };
         const { busy, more } = await eraseDeliveries(ctx, records, [subscriber], now, scope);
         if (busy || more) await cleanups.compareAndSet(id, current.revision, { ...current.value, due: now + RETRY_MS });
         else if (next) await cleanups.compareAndSet(id, current.revision, { ...current.value, cursor: next, due: now });
