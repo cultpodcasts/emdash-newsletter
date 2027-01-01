@@ -345,11 +345,18 @@ The examples and notes below apply to Turso and Postgres alike.
 In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest published posts and a newsletter, then **Preview**. **Send test email** sends it, with `[Test]` before the subject, to the **Test address** setting and nowhere else. **Approve and send to subscribers** is described [below](#approval-and-sending).
 
 - The email is HTML with a plain-text version. The title is the subject. It links to the article, has a fluid layout up to 600px and colours for dark mode.
-- Only text is carried over: paragraphs, headings, lists, quotes, links, code and dividers. Images, embeds and other blocks stay on the website, with a note in the email; the preview names them.
+- Carried over: paragraphs, headings, lists, quotes, links, code, dividers and [images](#images-in-the-round-up). Embeds and other blocks stay on the website, with a note in the email; the preview names them.
 - Both versions carry links to unsubscribe from that newsletter and from all, and the [one-click headers](#unsubscribing) on https sites. In a send each subscriber gets their own; in a test the links open the real page, but the buttons change nothing.
 - The preview shows the plain text. To see the HTML, send a test: the admin cannot show it.
 - The page is for users who can manage plugins (admins). EmDash requires its CSRF header on it. **An API token with the `admin` scope can also call it, including to approve a real send**, so give that scope only to what you would let email your subscribers. It shows counts, never subscribers.
 - Only transports that say they can send newsletters are used: [Amazon SES](packages/ses/README.md) and [Postmark](packages/postmark/README.md#transactional-and-broadcast), not [Resend](packages/resend/README.md).
+
+### Images in the round-up
+
+- Image and gallery blocks in the post's text are shown with their alt text (the block's, or else the file's), caption and link. One with a stored width is no wider than the email; one without is given no width, so it is never stretched, but a mail program that ignores `max-width` shows a large one at full size. The plain-text version says `[Image: alt text]` and the caption. A post with images and no text is still refused.
+- **Only the website's own picture files** (JPEG, PNG, GIF, WebP, AVIF, by the file name), over https, without a query string. Images on other sites, SVGs, other paths and blocks that give no file address are left out, with the note. So the site URL must be https, and the files must be readable without signing in (EmDash's media file route is public).
+- **They are linked, not attached.** The mail program loads each from the website, at the same address for every reader. Approval fixes which files the email shows, so editing the post afterwards changes nothing. But **a file deleted or replaced in the media library also changes in emails already sent or still to go**; a deleted one shows its alt text.
+- Images are sent as stored, not resized. Some mail programs do not show WebP or AVIF, and many ask before loading any picture.
 
 ### Approval and sending
 
@@ -387,7 +394,7 @@ An agent can prepare, preview and test-send a round-up through EmDash's MCP serv
 | Tool | Arguments | What it does |
 |------|-----------|--------------|
 | `emdash-newsletter__roundup_prepare` | none | Lists the 20 latest published posts and the newsletters, and whether a test address is set. |
-| `emdash-newsletter__roundup_preview` | `post`, `newsletter` | The subject, sender and plain text, the blocks left out, the number of confirmed subscribers, the status of any send already approved, and why it cannot be sent yet. |
+| `emdash-newsletter__roundup_preview` | `post`, `newsletter` | The subject, sender and plain text, the number of images and of those without alt text, the blocks left out, the number of confirmed subscribers, the status of any send already approved, and why it cannot be sent yet. |
 | `emdash-newsletter__roundup_test_send` | `post`, `newsletter` | Sends a test to the **Test address** setting and nowhere else. At most 10 an hour, counting failed attempts, for all tokens together. |
 
 1. An admin switches them on: **Plugins**, then the newsletter plugin, then **Enable plugin MCP tools**. If an upgrade changes the tools, they stop being offered until you switch them off and on again.

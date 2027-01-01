@@ -22,9 +22,10 @@ const STYLE = [
   ".wrap{max-width:600px;margin:0 auto;padding:24px 16px;overflow-wrap:break-word;word-break:break-word}",
   "h1{font-size:26px;line-height:1.3}h2{font-size:21px;line-height:1.35}h3,h4,h5,h6{font-size:18px}",
   "a{color:#0b57a4}blockquote{margin:16px 0;padding-left:14px;border-left:3px solid #cccccc}",
+  ".image{margin:16px 0}.caption{margin:6px 0 0;font-size:14px;color:#555555}",
   "pre{white-space:pre-wrap;font-size:14px}.foot{margin-top:32px;border-top:1px solid #dddddd;font-size:14px;color:#555555}",
   "@media (prefers-color-scheme:dark){body{background:#121212!important;color:#e8e8e8!important}a{color:#8ab4f8!important}",
-  "blockquote{border-color:#555555!important}.foot{color:#b0b0b0!important;border-color:#333333!important}}",
+  "blockquote{border-color:#555555!important}.caption{color:#b0b0b0!important}.foot{color:#b0b0b0!important;border-color:#333333!important}}",
 ].join("");
 
 const link = (url: string, label: string) => `<a href="${escapeHtml(url)}">${escapeHtml(label)}</a>`;

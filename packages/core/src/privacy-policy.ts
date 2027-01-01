@@ -112,6 +112,7 @@ export function policySections({ options, subscribers, email }: PolicyFacts): Po
         paragraph(
           "Our mailing list holds no names or IP addresses.",
           "The servers that run this website may record your IP address and the links you open in their own logs.",
+          "Pictures in our newsletters are loaded from this website when your email program shows them, so those logs may also record that a picture was fetched, when, and from which IP address. A picture has the same address in every copy of an email.",
           !!email &&
             (trackingOff
               ? "We do not track whether you open our emails or which links you click."

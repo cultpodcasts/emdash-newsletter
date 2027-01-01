@@ -273,6 +273,19 @@ async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<s
   const { articleUrl, postalAddress, contact } = draft;
   const testAddress = await ctx.settings.get<string>("testAddress");
   const warnings: Block[] = [];
+  const { count, withoutAlt } = content.images;
+  if (count) {
+    // The preview below is plain text, so the pictures are said here.
+    warnings.push(
+      banner(
+        "Images",
+        `${count === 1 ? "1 image is" : `${count} images are`} loaded from the website when the email is shown, ` +
+          "so a file deleted or replaced there later changes in the email too." +
+          (withoutAlt ? ` Without alt text: ${withoutAlt}.` : ""),
+        "default",
+      ),
+    );
+  }
   if (content.omitted.length) {
     warnings.push(banner("Left out of the email", `These blocks stay on the website only: ${content.omitted.join(", ")}.`));
   }

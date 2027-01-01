@@ -1,7 +1,8 @@
 /**
- * Portable Text (EmDash's rich text) as email HTML and as plain text. Only text is carried over:
- * images, embeds and other blocks are left on the website, partly because a picture loaded from the
- * site would show who opened the email.
+ * Portable Text (EmDash's rich text) as email HTML and as plain text. Text and pictures are carried
+ * over; embeds and other blocks are left on the website. A picture is linked, not attached: the mail
+ * program loads it from the website when it shows the email. Only the website's own files are linked,
+ * at the same address for every reader.
  */
 import { escapeHtml } from "./messages.js";
 
@@ -12,6 +13,8 @@ export interface RenderedContent {
   hasText: boolean;
   /** The kinds of block left out, each once. */
   omitted: string[];
+  /** How many pictures the email links, and how many of them have no alt text. */
+  images: { count: number; withoutAlt: number };
 }
 
 export interface RenderOptions {
@@ -21,6 +24,11 @@ export interface RenderOptions {
   articleUrl: string;
 }
 
+/** The width of the email's text column, which no picture is wider than. */
+const IMAGE_WIDTH = 568;
+const MEDIA_PATH = "/_emdash/api/media/file/";
+/** The names of the picture files mail programs may show. Not SVG, which many do not. */
+const PICTURE_FILE = /[^/]\.(jpe?g|jfif|png|gif|webp|avif)$/i;
 const OMITTED_NOTE = "Part of this article is only on the website.";
 const HEADINGS = new Set(["h1", "h2", "h3", "h4", "h5", "h6"]);
 const MARK_TAGS: Record<string, string> = { strong: "strong", em: "em", underline: "u", "strike-through": "s", code: "code" };
@@ -35,6 +43,63 @@ function linkTarget(href: unknown, { url }: RenderOptions): string {
   const value = text(href).trim();
   if (/^(https?:\/\/|mailto:)/i.test(value)) return value;
   return /^\/(?!\/)/.test(value) ? url(value) : "";
+}
+
+/**
+ * The public address of an image's file, or "" if an email should not link it: it must be a picture
+ * file of this website, over https, and never a page or other path of it. An address with a query is
+ * refused and a fragment dropped, so nothing about a send or a reader can be in it.
+ */
+function imageSource(asset: Node, { url }: RenderOptions): string {
+  const meta = isNode(asset["meta"]) ? asset["meta"] : {};
+  const ref = text(asset["_ref"]).trim();
+  // A bare media id is not a file name, and the website's file route does not find one.
+  const key = text(meta["storageKey"]).trim() || (/^[\w-]+\.[a-z0-9]{2,5}$/i.test(ref) ? ref : "");
+  // The stored address first, as the website does.
+  const stored = text(asset["url"]).trim() || text(asset["src"]).trim() || (key ? MEDIA_PATH + encodeURIComponent(key) : "");
+  if (!/^(https:\/\/|\/)/i.test(stored)) return "";
+  try {
+    const site = new URL(url("/"));
+    const file = new URL(stored, site);
+    if (file.protocol !== "https:" || file.origin !== site.origin || file.username || file.password) return "";
+    // Decoded, so that an encoded name is judged by what it names.
+    if (file.search || !PICTURE_FILE.test(decodeURIComponent(file.pathname))) return "";
+    // Both also drop a bare "?" or "#".
+    file.search = "";
+    file.hash = "";
+    return file.href;
+  } catch {
+    return "";
+  }
+}
+
+/** An image block as email HTML and plain text, or null if it cannot be shown. */
+function image(block: Node, options: RenderOptions) {
+  const asset = isNode(block["asset"]) ? block["asset"] : {};
+  const src = imageSource(asset, options);
+  if (!src) return null;
+  // As the website does, the block's alt text, or else the file's.
+  const alt = text(block["alt"]).trim() || text(asset["alt"]).trim();
+  const caption = text(block["caption"]).trim();
+  const link = isNode(block["link"]) ? block["link"]["href"] : block["link"];
+  const href = linkTarget(link, options);
+  // Some mail programs ignore max-width and go by the width attribute. Without a stored width there is
+  // none, as one could stretch a small picture.
+  const own = [block["displayWidth"], block["width"], asset["width"]].map(Number).find((width) => width >= 1);
+  const width = own === undefined ? "" : ` width="${Math.round(Math.min(own, IMAGE_WIDTH))}"`;
+  const img =
+    `<img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}"${width} ` +
+    `style="display:block;max-width:100%;height:auto;border:0">`;
+  // A caption that only repeats the alt text is not said twice in the plain text.
+  const label = alt && alt !== caption ? `[Image: ${alt}]` : "[Image]";
+  return {
+    html:
+      `<div class="image">${href ? `<a href="${escapeHtml(href)}">${img}</a>` : img}` +
+      (caption ? `<p class="caption">${escapeHtml(caption)}</p>` : "") +
+      "</div>",
+    text: [href ? `${label} (${href})` : label, caption].filter(Boolean).join("\n"),
+    alt,
+  };
 }
 
 function inline(block: Node, options: RenderOptions): { html: string; text: string } {
@@ -77,6 +142,7 @@ export function renderPortableText(content: unknown, options: RenderOptions): Re
   let listLines: string[] = [];
   let noted = false;
   let hasText = false;
+  const images = { count: 0, withoutAlt: 0 };
   const carried = (value: string) => {
     if (value.trim()) hasText = true;
   };
@@ -87,6 +153,31 @@ export function renderPortableText(content: unknown, options: RenderOptions): Re
       plain.push(listLines.join("\n"));
       listLines = [];
     }
+  };
+
+  const leaveOut = (type: string) => {
+    omitted.add(type);
+    // One note for blocks left out in a row.
+    if (noted) return;
+    const { articleUrl } = options;
+    html.push(
+      articleUrl
+        ? `<p><em><a href="${escapeHtml(articleUrl)}">${OMITTED_NOTE}</a></em></p>`
+        : `<p><em>${OMITTED_NOTE}</em></p>`,
+    );
+    plain.push(articleUrl ? `[${OMITTED_NOTE} ${articleUrl}]` : `[${OMITTED_NOTE}]`);
+    noted = true;
+  };
+  /** False if it cannot be shown. */
+  const picture = (block: Node) => {
+    const shown = image(block, options);
+    if (!shown) return false;
+    html.push(shown.html);
+    plain.push(shown.text);
+    images.count++;
+    if (!shown.alt) images.withoutAlt++;
+    noted = false;
+    return true;
   };
 
   for (const block of nodes(content)) {
@@ -128,22 +219,21 @@ export function renderPortableText(content: unknown, options: RenderOptions): Re
     } else if (type === "break" || type === "divider") {
       html.push("<hr>");
       plain.push("---");
+    } else if (type === "image") {
+      if (!picture(block)) leaveOut(type);
+      continue;
+    } else if (type === "gallery") {
+      const all = nodes(block["images"]);
+      let shown = 0;
+      for (const item of all) if (picture(item)) shown++;
+      if (!all.length || shown < all.length) leaveOut(type);
+      continue;
     } else {
-      omitted.add(type || "unknown");
-      // One note for blocks left out in a row.
-      if (noted) continue;
-      const { articleUrl } = options;
-      html.push(
-        articleUrl
-          ? `<p><em><a href="${escapeHtml(articleUrl)}">${OMITTED_NOTE}</a></em></p>`
-          : `<p><em>${OMITTED_NOTE}</em></p>`,
-      );
-      plain.push(articleUrl ? `[${OMITTED_NOTE} ${articleUrl}]` : `[${OMITTED_NOTE}]`);
-      noted = true;
+      leaveOut(type || "unknown");
       continue;
     }
     noted = false;
   }
   closeLists(0);
-  return { html: html.join(""), text: plain.join("\n\n"), hasText, omitted: [...omitted] };
+  return { html: html.join(""), text: plain.join("\n\n"), hasText, omitted: [...omitted], images };
 }

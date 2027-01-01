@@ -53,6 +53,7 @@ test("the text follows the chosen email service, with its version and last-updat
   assert.equal(first.updatedAt, "2030-01-01T00:00:00.000Z");
   assert.match(text(first), /sent through Amazon SES, .*We send through its eu-west-1 region\./s);
   assert.match(text(first), /We do not track whether you open/);
+  assert.match(text(first), /Pictures in our newsletters are loaded from this website/);
   assert.doesNotMatch(text(first), /AKIDEXAMPLE|Postmark|Resend/);
 
   s.clock.now += DAY;
