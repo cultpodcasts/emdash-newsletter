@@ -32,7 +32,7 @@ export const MCP_TOOLS: NonNullable<PluginDefinition["mcp"]> = {
     },
     roundup_preview: {
       description:
-        "Preview a published post as a newsletter email: subject, sender, plain text, what is left out, and why it cannot be sent yet. Sends nothing.",
+        "Preview a published post as a newsletter email: subject, sender, plain text, how many images (and how many without alt text), what is left out, and why it cannot be sent yet. Sends nothing.",
       route: "mcp-preview",
       input: z.object(choice),
     },
@@ -87,6 +87,7 @@ export function mcpRoutes(config: SignupConfig): Record<string, PluginRoute> {
         from: draft.from,
         text: message.text,
         leftOut: content.omitted,
+        images: content.images,
         // Storage cannot count by newsletter.
         confirmedSubscribersAllNewsletters: recipients,
         sendStatus: status,

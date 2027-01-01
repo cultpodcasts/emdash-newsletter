@@ -259,7 +259,7 @@ test("the post's images are in both versions of the email, with alt text, captio
     ),
     html,
   );
-  assert.ok(html.includes(`<a href="${SITE}/sources"><img src="${SITE}${FILE}/01BBB.png" alt="" width="568"`), html);
+  assert.ok(html.includes(`<a href="${SITE}/sources"><img src="${SITE}${FILE}/01BBB.png" alt="" style=`), html);
   assert.ok(text.includes(`[Image: A "court" <room>]\nOutside & in\n\n[Image] (${SITE}/sources)`), text);
 });
 
@@ -271,6 +271,9 @@ test("an image is linked only as a plain https file of the website", () => {
   // Without a stored address, from the file name, never from a bare media id.
   assert.equal(src({ _type: "image", asset: { _ref: "01ABC", meta: { storageKey: "01KEY.webp" } } }), `${SITE}${FILE}/01KEY.webp`);
   assert.equal(src({ _type: "image", asset: { _ref: "01KEY.webp" } }), `${SITE}${FILE}/01KEY.webp`);
+  assert.equal(src({ _type: "image", asset: { id: "01ABC", src: `${FILE}/a.jpg` } }), `${SITE}${FILE}/a.jpg`);
+  assert.equal(src(picture(`${FILE}/A.JPEG?`)), `${SITE}${FILE}/A.JPEG`);
+  assert.equal(src(picture(`${FILE}/a%2Ejpg`)), `${SITE}${FILE}/a%2Ejpg`);
   for (const url of [
     "javascript:alert(1)",
     "data:image/png;base64,AAAA",
@@ -284,6 +287,15 @@ test("an image is linked only as a plain https file of the website", () => {
     "a.jpg",
     `${FILE}/a.jpg?reader=1`,
     `${FILE}/a.svg`,
+    `${FILE}/a%2Esvg`,
+    `${FILE}/a.%73vg`,
+    `${FILE}/a.svg/`,
+    `${FILE}/a.jpg/`,
+    `${FILE}/a%E0.jpg`,
+    `${FILE}/.jpg`,
+    "/",
+    "/posts/week-1",
+    "/pictures/a.jpg/../../sign-out",
     "",
   ]) {
     const { html, text, omitted, images } = render([picture(url)]);
@@ -295,13 +307,15 @@ test("an image is linked only as a plain https file of the website", () => {
   assert.ok(render([picture(`${FILE}/a.jpg`, { link: { href: "javascript:alert(1)" } })]).html.startsWith('<div class="image"><img '));
 });
 
-test("an image is no wider than the email, and a gallery's images are each included", () => {
+test("an image is no wider than the email or stretched to it, and a gallery's images are each included", () => {
   const width = (extra) => / width="(\d+)"/.exec(render([picture(`${FILE}/a.jpg`, extra)]).html)[1];
-  assert.equal(width({}), "568");
+  // None stored, none said: a small picture is not stretched.
+  const unsized = render([picture(`${FILE}/a.jpg`)]).html;
+  assert.ok(!unsized.includes("width=\"") && unsized.includes("max-width:100%"), unsized);
   assert.equal(width({ width: 2000 }), "568");
   assert.equal(width({ width: 320 }), "320");
   assert.equal(width({ width: 2000, displayWidth: 200 }), "200");
-  assert.equal(width({ width: '1"><script>' }), "568");
+  assert.ok(!render([picture(`${FILE}/a.jpg`, { width: '1"><script>' })]).html.includes("<script>"));
   const gallery = { _type: "gallery", images: [picture(`${FILE}/a.jpg`), picture("https://other.example.net/b.jpg")] };
   const { images, omitted } = render([gallery]);
   assert.deepEqual([images, omitted], [{ count: 1, withoutAlt: 1 }, ["gallery"]]);
@@ -325,4 +339,12 @@ test("approval holds the previewed images: a changed one refuses it, and an appr
   await s.content.update("posts", s.published.id, { data: { title: "Weekly summary", content: [body[0]] } });
   const [{ data }] = (await s.sends.query({})).items;
   assert.ok(data.approved.content.html.includes(`${SITE}${FILE}/01BBB.jpg`));
+});
+
+test("an image's alt text is the block's, or else the file's", () => {
+  const alt = (block) => / alt="([^"]*)"/.exec(render([block]).html)[1];
+  const asset = { _ref: "01ABC", url: `${FILE}/a.jpg`, alt: "From the file" };
+  assert.equal(alt({ _type: "image", asset }), "From the file");
+  assert.equal(alt({ _type: "image", asset, alt: "From the post" }), "From the post");
+  assert.deepEqual(render([{ _type: "image", asset }]).images, { count: 1, withoutAlt: 0 });
 });

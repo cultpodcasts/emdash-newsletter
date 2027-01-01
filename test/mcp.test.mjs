@@ -61,7 +61,7 @@ await registry.createCollection({ slug: "posts", label: "Posts", urlPattern: "/p
 await registry.createField("posts", { slug: "title", label: "Title", type: "string" });
 await registry.createField("posts", { slug: "content", label: "Content", type: "portableText" });
 const content = new ContentRepository(db);
-const body = [{ _type: "block", _key: "a", style: "normal", markDefs: [], children: [{ _type: "span", _key: "b", text: "This week's news", marks: [] }] }];
+const body = [{ _type: "block", _key: "a", style: "normal", markDefs: [], children: [{ _type: "span", _key: "b", text: "This week's news", marks: [] }] }, { _type: "image", _key: "i", asset: { _ref: "01ABC", url: "/_emdash/api/media/file/01AAA.jpg" } }];
 const post = (slug, title, status) =>
   content.create({
     type: "posts",
@@ -186,6 +186,7 @@ test("prepare and preview answer with content and counts, never an address", asy
     const preview = (await tool(raw, "roundup_preview", choice)).data;
     assert.equal(preview.subject, "Weekly summary");
     assert.ok(preview.text.includes("This week's news"));
+    assert.deepEqual([preview.images, preview.leftOut], [{ count: 1, withoutAlt: 1 }, []]);
     assert.equal(preview.confirmedSubscribersAllNewsletters, 1);
     assert.equal(preview.sendStatus, null);
     assert.deepEqual(preview.cannotSendBecause, []);

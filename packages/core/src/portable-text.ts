@@ -27,6 +27,8 @@ export interface RenderOptions {
 /** The width of the email's text column, which no picture is wider than. */
 const IMAGE_WIDTH = 568;
 const MEDIA_PATH = "/_emdash/api/media/file/";
+/** The names of the picture files mail programs may show. Not SVG, which many do not. */
+const PICTURE_FILE = /[^/]\.(jpe?g|jfif|png|gif|webp|avif)$/i;
 const OMITTED_NOTE = "Part of this article is only on the website.";
 const HEADINGS = new Set(["h1", "h2", "h3", "h4", "h5", "h6"]);
 const MARK_TAGS: Record<string, string> = { strong: "strong", em: "em", underline: "u", "strike-through": "s", code: "code" };
@@ -44,9 +46,9 @@ function linkTarget(href: unknown, { url }: RenderOptions): string {
 }
 
 /**
- * The public address of an image's file, or "" if an email should not link it: it must be a file of
- * this website, over https, and not an SVG (which many mail programs do not show). An address with a
- * query is refused and a fragment dropped, so nothing about a send or a reader can be in it.
+ * The public address of an image's file, or "" if an email should not link it: it must be a picture
+ * file of this website, over https, and never a page or other path of it. An address with a query is
+ * refused and a fragment dropped, so nothing about a send or a reader can be in it.
  */
 function imageSource(asset: Node, { url }: RenderOptions): string {
   const meta = isNode(asset["meta"]) ? asset["meta"] : {};
@@ -54,13 +56,16 @@ function imageSource(asset: Node, { url }: RenderOptions): string {
   // A bare media id is not a file name, and the website's file route does not find one.
   const key = text(meta["storageKey"]).trim() || (/^[\w-]+\.[a-z0-9]{2,5}$/i.test(ref) ? ref : "");
   // The stored address first, as the website does.
-  const stored = text(asset["url"]).trim() || (key ? MEDIA_PATH + encodeURIComponent(key) : "");
+  const stored = text(asset["url"]).trim() || text(asset["src"]).trim() || (key ? MEDIA_PATH + encodeURIComponent(key) : "");
   if (!/^(https:\/\/|\/)/i.test(stored)) return "";
   try {
     const site = new URL(url("/"));
     const file = new URL(stored, site);
     if (file.protocol !== "https:" || file.origin !== site.origin || file.username || file.password) return "";
-    if (file.search || /\.svgz?$/i.test(file.pathname)) return "";
+    // Decoded, so that an encoded name is judged by what it names.
+    if (file.search || !PICTURE_FILE.test(decodeURIComponent(file.pathname))) return "";
+    // Both also drop a bare "?" or "#".
+    file.search = "";
     file.hash = "";
     return file.href;
   } catch {
@@ -73,15 +78,17 @@ function image(block: Node, options: RenderOptions) {
   const asset = isNode(block["asset"]) ? block["asset"] : {};
   const src = imageSource(asset, options);
   if (!src) return null;
-  const alt = text(block["alt"]).trim();
+  // As the website does, the block's alt text, or else the file's.
+  const alt = text(block["alt"]).trim() || text(asset["alt"]).trim();
   const caption = text(block["caption"]).trim();
   const link = isNode(block["link"]) ? block["link"]["href"] : block["link"];
   const href = linkTarget(link, options);
-  // Some mail programs ignore max-width and go by the width attribute, so there is always one.
+  // Some mail programs ignore max-width and go by the width attribute. Without a stored width there is
+  // none, as one could stretch a small picture.
   const own = [block["displayWidth"], block["width"], asset["width"]].map(Number).find((width) => width >= 1);
-  const width = Math.round(Math.min(own ?? IMAGE_WIDTH, IMAGE_WIDTH));
+  const width = own === undefined ? "" : ` width="${Math.round(Math.min(own, IMAGE_WIDTH))}"`;
   const img =
-    `<img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" width="${width}" ` +
+    `<img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}"${width} ` +
     `style="display:block;max-width:100%;height:auto;border:0">`;
   // A caption that only repeats the alt text is not said twice in the plain text.
   const label = alt && alt !== caption ? `[Image: ${alt}]` : "[Image]";
