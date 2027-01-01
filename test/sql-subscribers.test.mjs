@@ -126,7 +126,8 @@ test("libSQL: pages do not skip or repeat records, and an unknown condition is r
 });
 
 test("libSQL: a statement that is not answered is given up, and a missing client is refused", async () => {
-  const silent = subscriberStore({ execute: () => new Promise(() => {}) }, { timeoutMs: 20 });
+  const never = () => new Promise(() => {});
+  const silent = subscriberStore({ execute: never, query: never }, { timeoutMs: 20 });
   await assert.rejects(silent.count(), { name: "TimeoutError" });
   assert.throws(() => subscriberStore(undefined));
   assert.throws(() => createNewsletterPlugin({}, { subscriberStore: undefined }));
@@ -286,7 +287,8 @@ test("plugin on libSQL: an email that went but could not be recorded as sent is 
 
 test("plugin on libSQL: an unreachable database fails signup, with nothing kept or sent and no detail logged", async () => {
   const secret = "libsql://secret-host.example?authToken=secret";
-  const down = subscriberStore({ execute: () => Promise.reject(new Error(`cannot reach ${secret}`)) });
+  const unreachable = () => Promise.reject(new Error(`cannot reach ${secret}`));
+  const down = subscriberStore({ execute: unreachable, query: unreachable });
   const s = await site(down);
   const result = await s.signup(EMAIL);
   assert.equal(result.success, false);
@@ -508,7 +510,12 @@ test("libSQL: a database from before delivery records gets their tables, and aft
   const url = fileUrl();
   const client = connect(url);
   const statements = [];
-  const counted = () => subscriberStore({ execute: (statement) => (statements.push(statement.sql), client.execute(statement)) });
+  // libSQL's store calls `execute`, Postgres's `query`.
+  const counted = () =>
+    subscriberStore({
+      execute: (statement) => (statements.push(statement.sql), client.execute(statement)),
+      query: (text, values) => (statements.push(text), client.query(text, values)),
+    });
   await counted().count();
   for (const table of ["newsletter_deliveries", "newsletter_cleanups", "newsletter_send_positions"]) {
     await client.execute(`DROP TABLE ${table}`);
