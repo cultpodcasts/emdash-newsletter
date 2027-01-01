@@ -608,7 +608,7 @@ test("the admin chooses the transport, which gets its own settings with secrets 
     transports: [first, second],
     settings: { ...SENDER, fromName: "News", transport: "second", second_key: "made-up-value" },
   });
-  assert.deepEqual(s.plugin.capabilities, ["content:read", "media:write", "network:request"]);
+  assert.deepEqual(s.plugin.capabilities, ["content:read", "media:write", "network:request", "media:read"]);
   assert.deepEqual(s.plugin.allowedHosts, ["api.example.com", ...THUMBNAIL_HOSTS]);
   assert.equal(s.plugin.admin.settingsSchema.second_key.type, "secret");
   assert.deepEqual(s.plugin.admin.settingsSchema.transport.options.map((o) => o.value), ["fake", "second"]);
