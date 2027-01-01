@@ -2,13 +2,21 @@
 // contact's `emailBlacklisted` flag is its block on campaigns. Nothing here sends email.
 // The plugin logs an error by its `name` alone, so the name says what went wrong. Neither names nor
 // messages copy text from Brevo, or the request's address, which can include email addresses.
-import type { Contact, ContactService, ContactServiceContext } from "@cultpodcasts/emdash-newsletter";
+import type { Consent, Contact, ContactService, ContactServiceContext } from "@cultpodcasts/emdash-newsletter";
 
 export const PACKAGE_NAME = "@cultpodcasts/emdash-newsletter-brevo";
 
 const HOST = "api.brevo.com";
 /** The most Brevo gives in one page of a list. */
 const MAX_PAGE = 500;
+/** The contact attribute, of type text, that proof of consent is kept in. */
+const CONSENT_ATTRIBUTE = "NEWSLETTER_CONSENT";
+/**
+ * What is done to a contact once none of the site's newsletters is left: it is kept, blocked.
+ * PROVISIONAL: whether to keep it blocked or delete it is the owner's open question,
+ * cultpodcasts/freedomtimes#351. Only this and its use in `unsubscribe` depend on the answer.
+ */
+const NONE_LEFT_CHANGES = { emailBlacklisted: true };
 
 /** A change or answer that did not happen, or that Brevo did not confirm. */
 export class BrevoError extends Error {
@@ -19,6 +27,8 @@ export class BrevoError extends Error {
     readonly retryable = false,
     /** The HTTP status, if Brevo answered. */
     readonly status?: number,
+    /** Only Brevo's own form, or the account's owner, can subscribe them again. */
+    readonly resubscribeAtService = false,
   ) {
     super(message);
     this.name = name;
@@ -34,6 +44,13 @@ function apiKeyOf(settings: ContactServiceContext["settings"]): string {
   // Anything else cannot go in a header, and the runtime's error about it could quote the key.
   if (!/^[\x21-\x7e]+$/.test(key)) throw invalid("API key");
   return key;
+}
+
+function attributeOf(settings: ContactServiceContext["settings"]): string {
+  const value = settings["consentAttribute"];
+  const name = (typeof value === "string" ? value.trim() : "") || CONSENT_ATTRIBUTE;
+  if (!/^[A-Z][A-Z0-9_]{0,63}$/.test(name)) throw invalid("consent attribute");
+  return name;
 }
 
 /** "weekly=3, monthly=4": which Brevo list holds each newsletter. */
@@ -60,6 +77,13 @@ function listFor(lists: Map<string, number>, newsletter: string): number {
 
 const unexpected = () => new BrevoError("BrevoUnexpectedAnswer", "Brevo's answer was not what its documentation gives");
 
+/** The cause's name, never its text, which can quote the request. */
+function unreachable(cause: unknown): BrevoError {
+  const name = (cause as { name?: unknown } | null)?.name;
+  const kind = typeof name === "string" && /^[A-Za-z]{1,64}$/.test(name) ? ` (${name})` : "";
+  return new BrevoError(`BrevoUnreachable${kind}`, "no answer from Brevo", true);
+}
+
 /** One request. Gives null for a 404, and the parsed body, if any, for a success. */
 async function call(
   { settings, fetch, signal }: ContactServiceContext,
@@ -81,19 +105,36 @@ async function call(
       signal,
     });
   } catch (cause) {
-    // The cause's name, never its text, which can quote the request.
-    const kind = cause instanceof Error && /^[A-Za-z]{1,64}$/.test(cause.name) ? ` (${cause.name})` : "";
-    throw new BrevoError(`BrevoUnreachable${kind}`, "no answer from Brevo", true);
+    throw unreachable(cause);
   }
   if (response.status === 404) return null;
   if (!response.ok) {
     const { status } = response;
-    const name = status === 401 ? "BrevoUnauthorized" : status === 429 ? "BrevoRateLimited" : `BrevoHttp${status}`;
+    const name =
+      status === 401
+        ? "BrevoUnauthorized"
+        : status === 429
+          ? "BrevoRateLimited"
+          : // Brevo's answer for a contact it will not delete, such as a registered one.
+            status === 405 && method === "DELETE"
+            ? "BrevoDeletionNotAllowed"
+            : `BrevoHttp${status}`;
     // 425 is Brevo's "too early"; 401 is the key, which can be put right.
     const retryable = status === 401 || status === 425 || status === 429 || status >= 500;
     throw new BrevoError(name, `Brevo answered ${status}`, retryable, status);
   }
-  return { body: await response.json().catch(() => null) };
+  let text: string;
+  try {
+    text = await response.text();
+  } catch (cause) {
+    // Cut off part way: what was asked for may or may not have been done.
+    throw unreachable(cause);
+  }
+  try {
+    return { body: text ? (JSON.parse(text) as unknown) : null };
+  } catch {
+    return { body: null };
+  }
 }
 
 interface BrevoContact {
@@ -102,6 +143,7 @@ interface BrevoContact {
   emailBlacklisted: boolean;
   listIds: number[];
   listUnsubscribed?: number[] | null;
+  attributes?: Record<string, unknown> | null;
 }
 
 /** Checked, so that a changed or wrong answer is never read as "nobody" or "not blocked". */
@@ -117,13 +159,49 @@ function asContact(value: unknown): BrevoContact {
 const onList = (contact: BrevoContact, list: number) =>
   contact.listIds.includes(list) && !contact.listUnsubscribed?.includes(list);
 
-const describe = (contact: BrevoContact, lists: Map<string, number>): Contact => ({
-  reference: String(contact.id),
-  newsletters: contact.emailBlacklisted
+/** The proof kept on a contact. What is not readable as proof is left out. */
+function consentOn(contact: BrevoContact, attribute: string): Record<string, Consent> {
+  let kept: unknown;
+  try {
+    kept = JSON.parse(String(contact.attributes?.[attribute] ?? "{}"));
+  } catch {
+    return {};
+  }
+  return Object.fromEntries(
+    Object.entries((kept ?? {}) as Record<string, Consent>).filter(([, one]) => typeof one?.confirmedAt === "string"),
+  );
+}
+
+const only = (consent: Record<string, Consent>, newsletters: string[]) =>
+  Object.fromEntries(Object.entries(consent).filter(([newsletter]) => newsletters.includes(newsletter)));
+
+function describe(contact: BrevoContact, lists: Map<string, number>, attribute: string): Contact {
+  const newsletters = contact.emailBlacklisted
     ? []
-    : [...lists].filter(([, list]) => onList(contact, list)).map(([newsletter]) => newsletter),
-  blocked: contact.emailBlacklisted,
-});
+    : [...lists].filter(([, list]) => onList(contact, list)).map(([newsletter]) => newsletter);
+  return {
+    reference: String(contact.id),
+    newsletters,
+    blocked: contact.emailBlacklisted,
+    consent: only(consentOn(contact, attribute), newsletters),
+  };
+}
+
+/**
+ * Refuses, before anything is written or a block cleared, what must not be done through the API: to
+ * undo an unsubscribe Brevo holds for a list, or to clear a block that also holds back lists that are
+ * not this site's.
+ */
+function refuse(contact: BrevoContact, requested: number[], lists: Map<string, number>) {
+  const no = (name: string, message: string) => new BrevoError(name, message, false, undefined, true);
+  if (requested.some((list) => contact.listUnsubscribed?.includes(list))) {
+    throw no("BrevoStillUnsubscribed", "Brevo holds an earlier unsubscribe from this list");
+  }
+  const ours = [...lists.values()];
+  if (contact.emailBlacklisted && contact.listIds.some((list) => !ours.includes(list) && onList(contact, list))) {
+    throw no("BrevoBlockCoversOtherLists", "Brevo's block on them also covers lists that are not this site's");
+  }
+}
 
 const byAddress = (address: string) => `/contacts/${encodeURIComponent(address)}?identifierType=email_id`;
 
@@ -139,6 +217,11 @@ export function brevoContactService(): ContactService {
     name: "Brevo",
     allowedHosts: [HOST],
     settings: {
+      consentAttribute: {
+        type: "string",
+        label: "Consent attribute",
+        description: `A text contact attribute you have made in Brevo, for proof of consent. Empty means "${CONSENT_ATTRIBUTE}".`,
+      },
       apiKey: { type: "secret", label: "API key", description: "An API key of your Brevo account." },
       lists: {
         type: "string",
@@ -149,38 +232,75 @@ export function brevoContactService(): ContactService {
     checkSettings(settings) {
       apiKeyOf(settings);
       listsOf(settings);
+      attributeOf(settings);
     },
-    privacyFacts: { heldIn: "Our mailing list is held for us by Brevo, a contact management service." },
+    privacyFacts: () => ({ heldIn: "Our mailing list is held for us by Brevo, a contact management service." }),
 
     async find(address, context) {
       const lists = listsOf(context.settings);
+      const attribute = attributeOf(context.settings);
       const contact = await contactAt(context, byAddress(address));
-      return contact && describe(contact, lists);
+      return contact && describe(contact, lists, attribute);
     },
 
-    async activate(address, newsletters, context) {
+    async exportData(address, context) {
+      const found = await call(context, "GET", byAddress(address));
+      return found && (asContact(found.body) as unknown as Record<string, unknown>);
+    },
+
+    async activate(address, consent, context) {
       const lists = listsOf(context.settings);
+      const attribute = attributeOf(context.settings);
+      const newsletters = Object.keys(consent);
       if (!newsletters.length) throw new Error("newsletter: nothing to subscribe to");
       const listIds = newsletters.map((newsletter) => listFor(lists, newsletter));
-      // Creates or updates. They have just confirmed, which ends any block on them.
-      const added = await call(context, "POST", "/contacts", {
-        email: address,
-        listIds,
-        updateEnabled: true,
-        emailBlacklisted: false,
-      });
-      // Read back: an update answers with no body, and "subscribed" must not be claimed unseen.
-      const contact = added && (await contactAt(context, byAddress(address)));
-      if (!contact) throw unexpected();
-      const described = describe(contact, lists);
-      if (newsletters.some((newsletter) => !described.newsletters.includes(newsletter))) {
-        throw new BrevoError("BrevoStillUnsubscribed", "Brevo did not subscribe them: it may hold an earlier unsubscribe");
+      // Brevo ignores an attribute it does not have, which would lose the proof.
+      const defined = await call(context, "GET", "/contacts/attributes");
+      const attributes = (defined?.body as { attributes?: unknown } | null)?.attributes;
+      if (!Array.isArray(attributes)) throw unexpected();
+      if (!attributes.some((one) => one?.name === attribute && one.category === "normal" && one.type === "text")) {
+        throw invalid("consent attribute");
       }
-      return described;
+
+      const before = await contactAt(context, byAddress(address));
+      const blocked = before?.emailBlacklisted ?? false;
+      if (before) refuse(before, listIds, lists);
+      // A block may be all that holds back their other newsletters, which they have not just confirmed.
+      const unlink = blocked ? [...lists.values()].filter((id) => !listIds.includes(id) && before!.listIds.includes(id)) : [];
+      const earlier = before && !blocked ? only(consentOn(before, attribute), describe(before, lists, attribute).newsletters) : {};
+      const proof = JSON.stringify({ ...earlier, ...consent });
+      const changes = { listIds, attributes: { [attribute]: proof } };
+      // First everything but the block, so that a failure here leaves a blocked contact blocked.
+      const written = before
+        ? await call(context, "PUT", `/contacts/${before.id}`, {
+            ...changes,
+            ...(unlink.length ? { unlinkListIds: unlink } : {}),
+          })
+        : await call(context, "POST", "/contacts", { email: address, ...changes, updateEnabled: true });
+      // Read back: a write answers with no body, and "subscribed" must not be claimed unseen.
+      let contact = written && (await contactAt(context, byAddress(address)));
+      if (!contact) throw unexpected();
+      refuse(contact, listIds, lists);
+      const stored = contact;
+      if (listIds.some((id) => !stored.listIds.includes(id)) || unlink.some((id) => stored.listIds.includes(id))) {
+        throw unexpected();
+      }
+      if (stored.attributes?.[attribute] !== proof) {
+        throw new BrevoError("BrevoConsentNotKept", "Brevo did not keep the proof of consent");
+      }
+      if (blocked) {
+        // They have just confirmed. The last write, once all that it makes mailable is known.
+        await call(context, "PUT", `/contacts/${contact.id}`, { emailBlacklisted: false });
+        contact = await contactAt(context, byAddress(address));
+        if (!contact) throw unexpected();
+      }
+      if (contact.emailBlacklisted) throw new BrevoError("BrevoStillBlocked", "Brevo still blocks them", true);
+      return describe(contact, lists, attribute);
     },
 
     async unsubscribe(reference, newsletter, context) {
       const lists = listsOf(context.settings);
+      const attribute = attributeOf(context.settings);
       const list = newsletter === null ? null : listFor(lists, newsletter);
       const done = newsletter === null ? "unsubscribed-all" : "unsubscribed";
       // It goes into the URL, so only what `find` and `recipients` give.
@@ -190,16 +310,19 @@ export function brevoContactService(): ContactService {
       if (!contact) return done;
       const ours = [...lists.values()].filter((id) => contact.listIds.includes(id));
       const unlink = list === null ? ours : ours.filter((id) => id === list);
-      // From everything also blocks the address, so that no campaign made in Brevo reaches it.
-      const changes = {
-        ...(unlink.length ? { unlinkListIds: unlink } : {}),
-        ...(list === null ? { emailBlacklisted: true } : {}),
-      };
-      // A 404 here means they have been deleted meanwhile, which ends it just as well.
-      if (Object.keys(changes).length) await call(context, "PUT", path, changes);
-      if (list === null) return "unsubscribed-all";
-      const left = describe(contact, lists).newsletters.filter((id) => id !== newsletter);
-      return left.length ? "unsubscribed" : "unsubscribed-all";
+      const left = [...lists].filter(([, id]) => ours.includes(id) && !unlink.includes(id) && onList(contact, id));
+      // Ending the last one, one at a time, is the same as ending all of them.
+      const noneLeft = !left.length && (list === null || unlink.length > 0);
+      if (unlink.length || noneLeft) {
+        const kept = only(consentOn(contact, attribute), left.map(([id]) => id));
+        // A 404 here means they have been deleted meanwhile, which ends it just as well.
+        await call(context, "PUT", path, {
+          ...(unlink.length ? { unlinkListIds: unlink } : {}),
+          attributes: { [attribute]: JSON.stringify(kept) },
+          ...(noneLeft ? NONE_LEFT_CHANGES : {}),
+        });
+      }
+      return list !== null && left.length ? "unsubscribed" : "unsubscribed-all";
     },
 
     async suppress(address, context) {
@@ -213,6 +336,7 @@ export function brevoContactService(): ContactService {
 
     async recipients(newsletter, { limit, cursor }, context) {
       const list = listFor(listsOf(context.settings), newsletter);
+      const attribute = attributeOf(context.settings);
       const offset = cursor === undefined ? 0 : Number(cursor);
       if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("newsletter: not a cursor");
       const size = Math.max(1, Math.min(MAX_PAGE, Math.trunc(limit) || 1));
@@ -225,7 +349,11 @@ export function brevoContactService(): ContactService {
       const items = contacts
         .map(asContact)
         .filter((contact) => !contact.emailBlacklisted && !contact.listUnsubscribed?.includes(list) && contact.email)
-        .map((contact) => ({ reference: String(contact.id), address: contact.email! }));
+        .map((contact) => ({
+          reference: String(contact.id),
+          address: contact.email!,
+          consent: consentOn(contact, attribute)[newsletter] ?? null,
+        }));
       return { items, cursor: contacts.length < size ? null : String(offset + contacts.length) };
     },
 

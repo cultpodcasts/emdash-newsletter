@@ -9,25 +9,39 @@
 | | |
 |-|-|
 | A newsletter | One Brevo list |
-| Subscribing | Creates or updates the contact, adds it to the list, and clears its email campaign block |
-| Unsubscribing from one newsletter | Removes the contact from that list |
-| Unsubscribing from all, or a bounce or complaint | Blocks the contact for email campaigns |
-| Erasing | Deletes the contact |
+| Proof of consent | JSON in a text contact attribute, `NEWSLETTER_CONSENT` unless set otherwise |
+| Subscribing | Creates or updates the contact, adds it to the list and saves the proof. Only then is a campaign block cleared |
+| Unsubscribing from one newsletter | Removes the contact from that list, and its proof |
+| Unsubscribing from all, or from the last newsletter left | Also blocks the contact for email campaigns (provisional, [freedomtimes#351](https://github.com/cultpodcasts/freedomtimes/issues/351)) |
+| A bounce or complaint | Blocks the contact |
+| Erasing | Deletes the contact, which Brevo refuses for some (a registered contact): `BrevoDeletionNotAllowed` |
 
 The block is on the contact, so it stops every campaign of the Brevo account to that address, not only this site's.
 
+Signing up again clears a block only for what was just confirmed: the site's other lists are removed from the contact first. It is not cleared, and signing up fails, when
+
+- the block also holds back a list that is not one of this site's (`BrevoBlockCoversOtherLists`);
+- Brevo records an unsubscribe from a list asked for (`BrevoStillUnsubscribed`).
+
+Such a person needs Brevo's own signup form, or the account's owner. Segments and campaigns made in Brevo are not looked at: an unblocked contact may be in one.
+
 ## Settings
+
+Before using it, make a contact attribute of type **text** in Brevo for proof of consent.
 
 | Setting | |
 |---------|-|
 | API key | A `secret` setting, stored encrypted by EmDash |
 | List IDs | The list for each newsletter, such as `weekly=3` |
+| Consent attribute | The text attribute's name. Empty means `NEWSLETTER_CONSENT` |
 
 ## What is untested
 
 Written from [Brevo's API reference](https://developers.brevo.com/reference/get-contact-info) (read 1 January 2027) and tested against a fake built from the same pages, so the tests show nothing about Brevo itself. To check with a real account:
 
-- whether adding a contact back to a list, and `emailBlacklisted: false`, undo an unsubscribe made through Brevo (`listUnsubscribed`). If not, subscribing fails with `BrevoStillUnsubscribed`;
+- whether adding a contact back to a list, or `emailBlacklisted: false`, changes an unsubscribe Brevo holds for a list (`listUnsubscribed`);
+- whether an update that does not mention `emailBlacklisted` leaves a block in place, as subscribing assumes until its last step;
+- how long a text attribute can be, and whether Brevo gives it back unchanged;
 - what an update through `POST /contacts` answers, and `GET` and `PUT` with a numeric contact id and no `identifierType`;
 - what `uniqueSubscribers` and `totalBlacklisted` of a list count;
 - whether the order of a list's pages is stable. Pages are counted by offset, so a change to the list between them can repeat or skip people;

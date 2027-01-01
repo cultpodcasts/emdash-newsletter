@@ -6,6 +6,21 @@ import { test } from "node:test";
 const ADA = "ada+news@example.com";
 const BOB = "bob@example.com";
 
+/** Proof of consent for each of these newsletters, as the plugin would give it. */
+export const proof = (...newsletters) =>
+  Object.fromEntries(
+    newsletters.map((newsletter) => [
+      newsletter,
+      {
+        requestedAt: "2027-01-01T10:00:00.000Z",
+        confirmedAt: "2027-01-01T10:05:00.000Z",
+        textVersion: "1",
+        source: "form",
+        policyVersion: newsletter,
+      },
+    ]),
+  );
+
 export function contactServiceContract(name, setUp) {
   const contract = (title, run) => test(`${name}: ${title}`, () => run(setUp()));
   const addresses = async (service, context, newsletter = "weekly") =>
@@ -13,7 +28,7 @@ export function contactServiceContract(name, setUp) {
 
   contract("holds nothing until someone is activated, and then lists them", async ({ service, context }) => {
     assert.equal(await service.find(ADA, context), null);
-    const contact = await service.activate(ADA, ["weekly"], context);
+    const contact = await service.activate(ADA, proof("weekly"), context);
     assert.match(contact.reference, /^[A-Za-z0-9_-]{1,128}$/);
     assert.deepEqual(contact.newsletters, ["weekly"]);
     assert.equal(contact.blocked, false);
@@ -23,14 +38,14 @@ export function contactServiceContract(name, setUp) {
   });
 
   contract("activating again keeps the reference and what they had", async ({ service, context }) => {
-    const first = await service.activate(ADA, ["weekly"], context);
-    const second = await service.activate(ADA, ["monthly"], context);
+    const first = await service.activate(ADA, proof("weekly"), context);
+    const second = await service.activate(ADA, proof("monthly"), context);
     assert.equal(second.reference, first.reference);
     assert.deepEqual([...second.newsletters].sort(), ["monthly", "weekly"]);
   });
 
   contract("ends one newsletter, then the last, safely repeated", async ({ service, context }) => {
-    const { reference } = await service.activate(ADA, ["weekly", "monthly"], context);
+    const { reference } = await service.activate(ADA, proof("weekly", "monthly"), context);
     assert.equal(await service.unsubscribe(reference, "weekly", context), "unsubscribed");
     assert.equal(await service.unsubscribe(reference, "weekly", context), "unsubscribed");
     assert.deepEqual((await service.find(ADA, context)).newsletters, ["monthly"]);
@@ -39,13 +54,44 @@ export function contactServiceContract(name, setUp) {
   });
 
   contract("unsubscribing from everything blocks them until they confirm again", async ({ service, context }) => {
-    const { reference } = await service.activate(ADA, ["weekly", "monthly"], context);
+    const { reference } = await service.activate(ADA, proof("weekly", "monthly"), context);
     assert.equal(await service.unsubscribe(reference, null, context), "unsubscribed-all");
     assert.equal(await service.unsubscribe(reference, null, context), "unsubscribed-all");
-    assert.deepEqual(await service.find(ADA, context), { reference, newsletters: [], blocked: true });
+    assert.deepEqual(await service.find(ADA, context), { reference, newsletters: [], blocked: true, consent: {} });
     assert.deepEqual(await addresses(service, context), []);
-    assert.deepEqual((await service.activate(ADA, ["weekly"], context)).newsletters, ["weekly"]);
+    assert.deepEqual((await service.activate(ADA, proof("weekly"), context)).newsletters, ["weekly"]);
     assert.deepEqual(await addresses(service, context), [ADA]);
+  });
+
+  // Keeping them blocked is provisional (cultpodcasts/freedomtimes#351).
+  contract("ending the newsletters one at a time blocks them just the same", async ({ service, context }) => {
+    const { reference } = await service.activate(ADA, proof("weekly", "monthly"), context);
+    await service.unsubscribe(reference, "weekly", context);
+    assert.equal((await service.find(ADA, context)).blocked, false);
+    await service.unsubscribe(reference, "monthly", context);
+    assert.deepEqual(await service.find(ADA, context), { reference, newsletters: [], blocked: true, consent: {} });
+  });
+
+  contract("confirming after a report brings back only what was confirmed", async ({ service, context }) => {
+    await service.activate(ADA, proof("weekly", "monthly"), context);
+    await service.suppress(ADA, context);
+    const contact = await service.activate(ADA, proof("weekly"), context);
+    assert.deepEqual(contact.newsletters, ["weekly"]);
+    assert.deepEqual(contact.consent, proof("weekly"));
+    assert.deepEqual(await addresses(service, context, "monthly"), []);
+  });
+
+  contract("keeps each newsletter's proof of consent while it lasts", async ({ service, context }) => {
+    await service.activate(ADA, proof("weekly"), context);
+    const { reference } = await service.activate(ADA, proof("monthly"), context);
+    assert.deepEqual((await service.find(ADA, context)).consent, proof("weekly", "monthly"));
+    const { items } = await service.recipients("monthly", { limit: 10 }, context);
+    assert.deepEqual(items[0].consent, proof("monthly").monthly);
+    assert.ok(JSON.stringify(await service.exportData(ADA, context)).includes("2027-01-01T10:05:00.000Z"));
+    await service.unsubscribe(reference, "weekly", context);
+    assert.deepEqual((await service.find(ADA, context)).consent, proof("monthly"));
+    assert.ok(!JSON.stringify(await service.exportData(ADA, context)).includes('policyVersion\\":\\"weekly'));
+    assert.equal(await service.exportData(BOB, context), null);
   });
 
   contract("answers an unsubscribe of someone it does not hold", async ({ service, context }) => {
@@ -56,7 +102,7 @@ export function contactServiceContract(name, setUp) {
   contract("blocks a reported address, and adds none it did not hold", async ({ service, context }) => {
     await service.suppress(BOB, context);
     assert.equal(await service.find(BOB, context), null);
-    await service.activate(ADA, ["weekly"], context);
+    await service.activate(ADA, proof("weekly"), context);
     await service.suppress(ADA, context);
     await service.suppress(ADA, context);
     assert.equal((await service.find(ADA, context)).blocked, true);
@@ -65,7 +111,7 @@ export function contactServiceContract(name, setUp) {
   });
 
   contract("erases, safely repeated", async ({ service, context }) => {
-    await service.activate(ADA, ["weekly"], context);
+    await service.activate(ADA, proof("weekly"), context);
     await service.erase(ADA, context);
     await service.erase(ADA, context);
     assert.equal(await service.find(ADA, context), null);
@@ -74,7 +120,7 @@ export function contactServiceContract(name, setUp) {
 
   contract("pages through the recipients", async ({ service, context }) => {
     const all = ["a@example.com", "b@example.com", "c@example.com", "d@example.com", "e@example.com"];
-    for (const address of all) await service.activate(address, ["weekly"], context);
+    for (const address of all) await service.activate(address, proof("weekly"), context);
     const seen = [];
     let cursor;
     for (let pages = 0; cursor !== null; pages++) {

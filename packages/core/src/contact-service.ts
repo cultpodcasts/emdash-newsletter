@@ -8,21 +8,37 @@
  * What the caller (the plugin) has to do, because a service cannot:
  * - keep signups that are not yet confirmed: nothing is given to the service before confirmation;
  * - keep its own record of bounces, complaints and unsubscribes, and look there before `activate`,
- *   which clears a block the service holds;
+ *   which can clear a block the service holds;
  * - expect `recipients` to repeat or miss people if the list changes between pages, so not send
  *   twice to one reference, and pass over the list again until a pass finds nobody new.
  *
- * Every method may be repeated safely, and throws if the service did not do it or did not answer,
- * with `retryable: true` on the error if trying again later may work. Errors copy no text from the
- * service, which can include addresses. Newsletters are named by the plugin's ids.
+ * A service keeps each confirmed newsletter's proof of consent (a `Consent`) with the person, and
+ * drops it when that newsletter ends. It never makes mailable anything the person did not just
+ * confirm, or that is not this site's, and a failed `activate` leaves no one unblocked except
+ * perhaps for exactly what they confirmed.
+ *
+ * Every method may be repeated safely, and throws a `ContactServiceError` if the service did not do
+ * it or did not answer. Errors copy no text from the service, which can include addresses.
+ * Newsletters are named by the plugin's ids.
  *
  * Rules are checked by test/contact-service-contract.mjs.
  */
 import type { SettingField } from "emdash";
+import type { Consent } from "./subscribers.js";
 import type { TransportContext } from "./transport.js";
 
 /** The service's settings, HTTP limited to `allowedHosts`, and the signal that gives up on it. */
 export type ContactServiceContext = TransportContext;
+
+export interface ContactServiceError extends Error {
+  /** Trying again later may work. */
+  retryable?: boolean;
+  /**
+   * The service cannot, or must not, subscribe them again through its API: they have to use the
+   * service's own signup form, or be handled by the site's owner.
+   */
+  resubscribeAtService?: boolean;
+}
 
 /** What the service holds about one address. */
 export interface Contact {
@@ -35,11 +51,15 @@ export interface Contact {
   newsletters: string[];
   /** The service will not email them any newsletter. */
   blocked: boolean;
+  /** Proof of consent by newsletter id, for those in `newsletters`, as far as the service has it. */
+  consent: Record<string, Consent>;
 }
 
 export interface ContactRecipient {
   reference: string;
   address: string;
+  /** For the newsletter asked about. null if the service has none, such as for someone added there. */
+  consent: Consent | null;
 }
 
 export interface ContactService {
@@ -54,11 +74,16 @@ export interface ContactService {
   /** Throws if a setting is missing or malformed, without calling the service. */
   checkSettings(settings: ContactServiceContext["settings"]): void;
   /** What the privacy text says of who holds the list. A whole sentence, in the site's voice. */
-  privacyFacts: { heldIn: string };
+  privacyFacts(settings: ContactServiceContext["settings"]): { heldIn: string };
   /** null if the service holds nothing for the address. */
   find(address: string, context: ContactServiceContext): Promise<Contact | null>;
-  /** Adds a person who has just confirmed to these newsletters, keeping any they already have. */
-  activate(address: string, newsletters: string[], context: ContactServiceContext): Promise<Contact>;
+  /** Everything the service holds for the address, for one person's data export. */
+  exportData(address: string, context: ContactServiceContext): Promise<Record<string, unknown> | null>;
+  /**
+   * Adds a person who has just confirmed to the newsletters `consent` names, and keeps that proof.
+   * Newsletters they can already be sent are kept; ones a block was holding back are not brought back.
+   */
+  activate(address: string, consent: Record<string, Consent>, context: ContactServiceContext): Promise<Contact>;
   /** Ends one newsletter, or with null all of them. "unsubscribed-all" when none is left. */
   unsubscribe(
     reference: string,
