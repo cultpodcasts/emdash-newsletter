@@ -94,3 +94,29 @@ test("libSQL reads: a record without the field a query is ordered by is left out
     ["id5", "id4", "id3", "id2", "id1", "id0"],
   );
 });
+
+test("one person's delivery records are read along the index of their reference", async (t) => {
+  const client = createClient({ url: ":memory:" });
+  t.after(() => client.close());
+  let sent;
+  const store = libsqlSubscriberStore({
+    execute: (statement) => {
+      sent = statement;
+      return client.execute(statement);
+    },
+  });
+  const { deliveries } = store.records;
+  for (let n = 0; n < 6; n++) {
+    const subscriber = `s${n % 2}`;
+    await deliveries.compareAndSet(`weekly.${n}/${subscriber}`, null, { campaign: `weekly.${n}`, subscriber, state: "sent" });
+  }
+  const asked = { where: { subscriber: "s1" }, orderBy: { subscriber: "asc" }, limit: 2 };
+  const first = await deliveries.query(asked);
+  const second = await deliveries.query({ ...asked, cursor: first.cursor });
+  assert.deepEqual([...first.items, ...second.items].map(({ id }) => id), ["weekly.1/s1", "weekly.3/s1", "weekly.5/s1"]);
+  const { rows } = await client.execute({ sql: `EXPLAIN QUERY PLAN ${sent.sql}`, args: sent.args });
+  const plan = rows.map(({ detail }) => detail).join("; ");
+  assert.match(plan, /USING INDEX newsletter_deliveries_subscriber/);
+  assert.doesNotMatch(plan, /TEMP B-TREE/);
+});
+

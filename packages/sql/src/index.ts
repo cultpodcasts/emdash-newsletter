@@ -103,8 +103,13 @@ const SUBSCRIBERS: Table = {
 
 const DELIVERIES: Table = {
   name: "newsletter_deliveries",
-  columns: { campaign: ["campaign", "TEXT"], state: ["state", "TEXT"], cut: ["cut", "INTEGER"] },
-  indexes: { state: "campaign, state", cut: "campaign, cut" },
+  columns: {
+    campaign: ["campaign", "TEXT"],
+    subscriber: ["subscriber", "TEXT"],
+    state: ["state", "TEXT"],
+    cut: ["cut", "INTEGER"],
+  },
+  indexes: { state: "campaign, state", cut: "campaign, cut", subscriber: "subscriber, id" },
 };
 
 const CLEANUPS: Table = {

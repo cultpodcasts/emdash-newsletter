@@ -62,7 +62,7 @@ const SWEEP = "sweeping-records";
 const TIMED_PER_RUN = 5;
 
 export const SEND_INDEXES = ["status", "approvedAt", "recordsDue", "cancelledDue"];
-export const DELIVERY_INDEXES = ["campaign", "state", ["campaign", "state"], ["campaign", "cut"]];
+export const DELIVERY_INDEXES = ["campaign", "state", "subscriber", ["campaign", "state"], ["campaign", "cut"]];
 
 /** Everything an email is made from, apart from the recipient's own unsubscribe links. */
 export interface Draft {
@@ -136,6 +136,8 @@ export interface Counts {
 /** "sending" left behind means the outcome is not known. */
 export interface Delivery {
   campaign: string;
+  /** The subscriber's reference, as in the record's id: what their records are found by (person.ts). */
+  subscriber: string;
   state: "sending" | "sent" | "failed";
   /** Absent once the person unsubscribes (person.ts); so is `error`. */
   at?: string;
@@ -350,7 +352,7 @@ async function sendPage(
   for (const subscriber of ids) {
     // After at least one, so that every run makes progress.
     if (outcome.sent + outcome.failed > 0 && Date.now() >= deadline) return outcome;
-    const delivery: Delivery = { campaign: id, state: "sending", at: new Date(config.now()).toISOString() };
+    const delivery: Delivery = { campaign: id, subscriber, state: "sending", at: new Date(config.now()).toISOString() };
     const key = `${id}/${subscriber}`;
     const claim = await deliveries.compareAndSet(key, null, delivery);
     if (!claim.applied) {
