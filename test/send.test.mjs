@@ -70,9 +70,10 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
   /**
    * `deliveries`: while true, delivery records cannot be read. `beforeCut`: run as one is about to be
    * cut down. `sendReads` counts the pages of sends read. `beforeSendWrite`: run as a send is about to
-   * be written, with what is to be written.
+   * be written, with what is to be written. `lookedUp`: when a list, gets the id of every delivery record
+   * looked for by id.
    */
-  const fault = { deliveries: false, beforeCut: null, sendReads: 0, expiry: null, beforeSendWrite: null };
+  const fault = { deliveries: false, beforeCut: null, sendReads: 0, expiry: null, beforeSendWrite: null, lookedUp: null };
   const wrap = (collection, override) =>
     new Proxy(collection, {
       get: (target, key) => override(target, key) ?? (typeof target[key] === "function" ? target[key].bind(target) : target[key]),
@@ -83,6 +84,7 @@ async function site({ settings = SETTINGS, transport, options, siteUrl = SITE, s
       ...ctx.storage,
       deliveries: wrap(ctx.storage.deliveries, (target, key) => {
         if (fault.deliveries && key === "getMany") return async () => { throw new Error("storage is down"); };
+        if (fault.lookedUp && key === "getMany") return async (ids) => (fault.lookedUp.push(...ids), target.getMany(ids));
         if (fault.expiry && key === "count") {
           return async (where) => {
             if (where.campaign === fault.expiry) throw new Error("storage is down");
@@ -1105,6 +1107,38 @@ test("the download shows a queued cleanup, and erasing removes it", async () => 
 
 const DAY = 24 * 60 * 60_000;
 const records = async (s, campaign) => s.deliveries.count({ campaign });
+
+test("an unsubscribe looks up no record of a send whose records are all deleted; erasing still does", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  const { id: expired } = await s.send();
+  s.clock.now += 30 * DAY;
+  await s.run();
+  assert.equal(await records(s, expired), 0);
+  const { data } = await s.send();
+  // Finished by an earlier build: no counts and no date, and its records are kept.
+  const { counts, ...earlier } = data;
+  await s.sends.put("weekly.earlier", earlier);
+  // Due, or being deleted: the counts are saved but the date is still there.
+  await s.sends.put("weekly.due", { ...data, recordsDue: s.clock.now + DAY });
+  for (const campaign of ["weekly.earlier", "weekly.due"]) {
+    await s.deliveries.put(`${campaign}/${id}`, { campaign, state: "sent", at: new Date(s.clock.now).toISOString() });
+  }
+  const lookedUp = () => [...new Set(s.fault.lookedUp.map((key) => key.split("/")[0]))].sort();
+  s.fault.lookedUp = [];
+  await s.unsubscribe(id);
+  assert.deepEqual(lookedUp(), ["weekly.due", "weekly.earlier"]);
+  assert.deepEqual(await deliveryFor(s, id), []);
+  assert.deepEqual(await s.queued(), []);
+  // As a restored backup would: a record of the send whose records were deleted.
+  await s.deliveries.put(`${expired}/${id}`, { campaign: expired, state: "sent", at: new Date(s.clock.now).toISOString() });
+  s.fault.lookedUp = [];
+  assert.equal((await s.person("erase", ONE)).toast.message, "Erased.");
+  assert.ok(lookedUp().includes(expired));
+  assert.deepEqual(await deliveryFor(s, id), []);
+});
 /** The Sent, Failed and Outcome not known shown for the latest send. */
 const shownCounts = async (s) => {
   const { blocks } = await s.admin({ type: "page_load", page: "/roundup" });

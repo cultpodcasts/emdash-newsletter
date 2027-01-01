@@ -10,7 +10,8 @@
  *
  * Unsubscribing does this for them, without being able to fail: a little is done with the request,
  * and what is left, including an email that may be on its way, is queued for the scheduled task.
- * The request reads every send, so that sent records go at once even where the task never runs.
+ * The request reads every send, so that sent records go at once even where the task never runs. It
+ * looks up no record of a send whose records have already been deleted by age (send.ts).
  */
 import type { PluginContext, StorageCollection } from "emdash";
 import type { DeliveryRecords } from "./delivery-records.js";
@@ -53,6 +54,8 @@ interface SendRef {
   newsletter: string;
   post: string;
   title: string;
+  /** Its delivery records have all been deleted by age, so an unsubscribe need not look for one. */
+  expired: boolean;
 }
 
 /** Sends, oldest approval first: so many pages from a cursor, and where the rest start. */
@@ -63,9 +66,13 @@ async function readSends(ctx: PluginContext, pages = Infinity, from?: string): P
   do {
     const page = await sends.query({ orderBy: { approvedAt: "asc" }, limit: PAGE_SIZE, ...(cursor ? { cursor } : {}) });
     for (const { id, data } of page.items) {
-      const { status, leaseUntil, approvedAt, approved } = data;
+      const { status, leaseUntil, approvedAt, approved, counts, recordsDue, cancelledDue } = data;
       const { newsletter, post, title } = approved;
-      found.push({ id, status, leaseUntil, approvedAt, newsletter, post, title });
+      // The counts are saved before the first record is deleted, and the due date dropped after the last.
+      // A send finished by an earlier build has neither, and keeps its records.
+      const expired =
+        neverRunsAgain(status) && counts !== undefined && recordsDue === undefined && cancelledDue === undefined;
+      found.push({ id, status, leaseUntil, approvedAt, newsletter, post, title, expired });
     }
     cursor = page.hasMore ? page.cursor : undefined;
   } while (cursor && --pages > 0);
@@ -242,8 +249,12 @@ export async function eraseAll(
   return erased;
 }
 
+/**
+ * The sends an unsubscribe looks up records of. Erasing and showing a person's data look in every send,
+ * which also finds what a restored database backup brought back.
+ */
 const inScope = (sends: SendRef[], newsletter: string | null) =>
-  newsletter === null ? sends : sends.filter((send) => send.newsletter === newsletter);
+  sends.filter((send) => !send.expired && (newsletter === null || send.newsletter === newsletter));
 
 /** Never the subscriber's reference. */
 const failed = (ctx: PluginContext, error: unknown) =>
