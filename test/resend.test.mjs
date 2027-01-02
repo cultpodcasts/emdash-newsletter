@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createNewsletterPlugin } from "@cultpodcasts/emdash-newsletter";
 import { ResendError, resendTransport } from "@cultpodcasts/emdash-newsletter-resend";
+import { THUMBNAIL_HOSTS } from "../packages/core/dist/embeds.js";
 
 const FROM = "news@example.com";
 const TO = "reader@example.org";
@@ -127,10 +128,17 @@ test("no answer is reported by the cause's kind only, and not retried", async ()
 
 test("the plugin accepts the transport and allows its host", () => {
   const plugin = createNewsletterPlugin({}, { transports: [resendTransport()] });
-  assert.deepEqual(plugin.allowedHosts, ["api.resend.com"]);
+  assert.deepEqual(plugin.allowedHosts, ["api.resend.com", ...THUMBNAIL_HOSTS]);
   assert.equal(plugin.admin.settingsSchema["resend_apiKey"].type, "secret");
 });
 
 test("does not offer to send newsletters", () => {
   assert.ok(!resendTransport().newsletters);
 });
+
+test("attaches pictures inline, under their content ids", async () => {
+  const picture = { contentId: "abc@newsletter", filename: "picture-abc.jpg", contentType: "image/jpeg", content: "/9j/" };
+  const { body } = await send({ message: { attachments: [picture] } });
+  assert.deepEqual(body.attachments, [{ filename: "picture-abc.jpg", content: "/9j/", content_id: "abc@newsletter" }]);
+});
+

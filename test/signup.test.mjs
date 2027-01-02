@@ -19,6 +19,7 @@ import { Kysely } from "kysely";
 import { builtinSubscribers } from "../packages/core/dist/builtin-subscribers.js";
 import { resolveOptions } from "../packages/core/dist/options.js";
 import { openVaults } from "../packages/core/dist/vault.js";
+import { THUMBNAIL_HOSTS } from "../packages/core/dist/embeds.js";
 
 const SITE = "https://news.example.com";
 const MINUTE = 60_000;
@@ -553,11 +554,13 @@ test("an expired request for an extra newsletter is dropped from a subscriber", 
   );
 });
 
-test("the scheduled purge works through every batch", async () => {
+test("a scheduled purge changes at most ten records, and later runs get through the rest", async () => {
   const s = await site({ options: { signupsPerHour: 1000 } });
   for (let n = 0; n < 230; n++) await s.signup({ email: `reader${n}@example.org` });
   s.clock.now += 7 * DAY;
   await s.purge();
+  assert.equal((await s.subscribers.count()), 220);
+  for (let run = 0; run < 22; run++) await s.purge();
   assert.equal(await s.count(), 0);
 });
 
@@ -607,8 +610,8 @@ test("the admin chooses the transport, which gets its own settings with secrets 
     transports: [first, second],
     settings: { ...SENDER, fromName: "News", transport: "second", second_key: "made-up-value" },
   });
-  assert.deepEqual(s.plugin.capabilities, ["content:read", "network:request"]);
-  assert.deepEqual(s.plugin.allowedHosts, ["api.example.com"]);
+  assert.deepEqual(s.plugin.capabilities, ["content:read", "media:write", "media:bytes:read", "network:request", "media:read"]);
+  assert.deepEqual(s.plugin.allowedHosts, ["api.example.com", ...THUMBNAIL_HOSTS]);
   assert.equal(s.plugin.admin.settingsSchema.second_key.type, "secret");
   assert.deepEqual(s.plugin.admin.settingsSchema.transport.options.map((o) => o.value), ["fake", "second"]);
   await s.signup({ email: EMAIL });
@@ -782,7 +785,7 @@ test("sends through Amazon SES with the settings saved in the admin, the key enc
       },
     },
   });
-  assert.deepEqual(s.plugin.allowedHosts, sesTransport().allowedHosts);
+  assert.deepEqual(s.plugin.allowedHosts, [...sesTransport().allowedHosts, ...THUMBNAIL_HOSTS]);
   const stored = await s.db.selectFrom("options").selectAll().execute();
   assert.ok(JSON.stringify(stored).includes("AKIAEXAMPLE"), "the settings are in this table");
   assert.ok(!JSON.stringify(stored).includes("not-a-real-secret-key"));

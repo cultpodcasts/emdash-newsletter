@@ -73,6 +73,16 @@ function requestBody(message: OutgoingEmail, stream: string): string {
     TextBody: message.text,
     HtmlBody: message.html,
     ...(headers.length ? { Headers: headers } : {}),
+    ...(message.attachments?.length
+      ? {
+          Attachments: message.attachments.map(({ contentId, filename, contentType, content }) => ({
+            Name: filename,
+            Content: content,
+            ContentType: contentType,
+            ContentID: `cid:${contentId}`,
+          })),
+        }
+      : {}),
     // Set on every message so the server's own defaults cannot turn tracking on: a rewritten
     // confirmation link would pass its token through a tracking server.
     TrackOpens: false,
@@ -123,6 +133,7 @@ export function postmarkTransport(): EmailTransport {
     name: "Postmark",
     allowedHosts: [HOST],
     newsletters: true,
+    attachments: true,
     settings: {
       serverToken: {
         type: "secret",

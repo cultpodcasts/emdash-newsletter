@@ -1,8 +1,8 @@
 /**
  * The real send of an approved round-up, in batches.
  *
- * - A send holds a copy of exactly what was approved. Editing the post or the settings afterwards
- *   does not change what goes out.
+ * - A send holds a copy of exactly what was approved, its pictures included (pictures.ts). Editing
+ *   the post, its files or the settings afterwards does not change what goes out.
  * - A send is one document per post and newsletter, so approving twice cannot make two.
  * - Before each email a delivery document is created for that subscriber, only if absent. Whoever
  *   creates it sends; nobody else ever does, whether a batch is repeated, resumed or run twice at
@@ -26,6 +26,8 @@
  */
 import type { PluginContext, StorageCollection } from "emdash";
 import { sha256 } from "./crypto.js";
+import { dropPictures, keepPictures, keptAttachments, unusedBy, type AttachedPicture, type LoadedPicture } from "./pictures.js";
+import type { EmailAttachment } from "./transport.js";
 import type { DeliveryRecords } from "./delivery-records.js";
 import { applyTo } from "./restore-record.js";
 import { roundupMessage } from "./roundup-message.js";
@@ -83,10 +85,19 @@ export interface Draft {
   /** Id of the email transport, or "". */
   transport: string;
   content: { html: string; text: string };
+  /** What the HTML's `cid:` addresses name. Absent on one approved by an earlier build, which links them. */
+  pictures?: AttachedPicture[];
 }
 
 /** What approval is bound to: any change to the draft changes it. */
-export const digestOf = (draft: Draft) => sha256(JSON.stringify(draft));
+export const digestOf = (draft: Draft) =>
+  sha256(
+    JSON.stringify({
+      ...draft,
+      // A smaller copy is bound by what it was made from, which its content id says (pictures.ts).
+      ...(draft.pictures ? { pictures: draft.pictures.map((p) => (p.resized ? { ...p, size: 0 } : p)) } : {}),
+    }),
+  );
 
 export interface Send {
   /** "closed" is a cancelled send whose 30 days are over: it can never be approved again. */
@@ -240,6 +251,7 @@ export async function approve(
   ctx: PluginContext,
   records: DeliveryRecords,
   draft: Draft,
+  pictures: LoadedPicture[],
   approvedBy: string | null,
   now: number,
 ): Promise<string | null> {
@@ -247,7 +259,16 @@ export async function approve(
   const current = await sendsOf(ctx).getVersioned(id);
   const refusal = refusalOf(current?.value ?? null, now);
   if (refusal) return refusal;
-  const written = await sendsOf(ctx).compareAndSet(id, current?.revision ?? null, {
+  /** Deletes what was kept for this approval and no send names. Never throws. */
+  const discard = async () => {
+    try {
+      const held = (await sendsOf(ctx).get(id))?.approved.pictures;
+      await dropPictures(ctx, id, unusedBy(pictures, held));
+    } catch (error) {
+      ctx.log.error("newsletter pictures of a failed approval could not be deleted", { error: errorName(error) });
+    }
+  };
+  const record: Send = {
     status: "sending",
     approved: draft,
     digest: await digestOf(draft),
@@ -260,11 +281,27 @@ export async function approve(
     problem: null,
     // What the cancelled one claimed is still where it was.
     ...(current?.value.recordsApart ? { recordsApart: true as const } : {}),
-  });
+  };
+  let written;
+  try {
+    // Before the send, so that none is worked without them.
+    await keepPictures(ctx, id, pictures);
+    written = await sendsOf(ctx).compareAndSet(id, current?.revision ?? null, record);
+  } catch (error) {
+    await discard();
+    throw error;
+  }
   // Changed meanwhile: approved by someone else, or closed by the send task.
-  if (!written.applied) return refusalOf(await sendsOf(ctx).get(id), now) ?? "The send changed meanwhile. Try again.";
+  if (!written.applied) {
+    await discard();
+    return refusalOf(await sendsOf(ctx).get(id), now) ?? "The send changed meanwhile. Try again.";
+  }
   // Nothing holds the cancelled send's place in the list any more, and it names a subscriber.
-  if (current) await records.dropPosition(current.value.cursor);
+  if (current) {
+    await records.dropPosition(current.value.cursor);
+    // The cancelled one's pictures that this one does not have.
+    await dropPictures(ctx, id, unusedBy(current.value.approved.pictures ?? [], pictures));
+  }
   return null;
 }
 
@@ -334,6 +371,7 @@ async function sendPage(
   mailer: Extract<Awaited<ReturnType<typeof loadMailer>>, { ok: true }>,
   ids: string[],
   records: DeliveryRecords,
+  attachments: EmailAttachment[],
 ): Promise<Outcome> {
   const subscribers = config.store(ctx);
   const { deliveries } = records;
@@ -411,7 +449,8 @@ async function sendPage(
       return { ...outcome, pause: true, problem: `the email could not be built (${name})` };
     }
     try {
-      await mailer.send(email, { ...prepared.message, headers: prepared.headers, newsletter: true });
+      const attached = attachments.length ? { attachments } : {};
+      await mailer.send(email, { ...prepared.message, ...attached, headers: prepared.headers, newsletter: true });
     } catch (error) {
       const name = errorName(error);
       ctx.log.error("newsletter send failed", { error: name });
@@ -595,6 +634,8 @@ export async function expireDeliveries(ctx: PluginContext, records: DeliveryReco
         const counts = send.counts ?? (await countDeliveries(records, id));
         const closed = send.status === "cancelled" ? { status: "closed" as const, cursor: null } : {};
         if (!(await save({ ...send, ...closed, counts }))) return;
+        // It can never be approved again.
+        if (send.status === "closed") await dropPictures(ctx, id, send.approved.pictures);
       }
       for (let page = 0; page < EXPIRY_PAGES; page++) {
         const { items } = await deliveries.query({ where: { campaign: id }, limit: 100 });
@@ -706,6 +747,25 @@ export async function runSend(
     return { sent: 0, failed: 0 };
   }
 
+  const pictures = approved.pictures ?? [];
+  if (pictures.length && !mailer.transport.attachments) {
+    await finish({ status: "paused", problem: "the email transport cannot attach the pictures of this email" });
+    return { sent: 0, failed: 0 };
+  }
+  let attachments: EmailAttachment[] | null;
+  try {
+    attachments = await keptAttachments(ctx, id, pictures);
+  } catch (error) {
+    const name = errorName(error);
+    ctx.log.error("newsletter pictures could not be read", { error: name });
+    await finish(stalled(`the pictures could not be read (${name})`));
+    return { sent: 0, failed: 0 };
+  }
+  if (!attachments) {
+    await finish({ status: "paused", problem: "a picture of this email is missing. Cancel it and approve it again" });
+    return { sent: 0, failed: 0 };
+  }
+
   let page;
   try {
     const from = await records.position(send.cursor);
@@ -732,7 +792,7 @@ export async function runSend(
     await finish(stalled(`the record of unsubscribes could not be applied (${name})`));
     return { sent: 0, failed: 0 };
   }
-  const outcome = await sendPage(ctx, config, id, send, mailer, ids, records);
+  const outcome = await sendPage(ctx, config, id, send, mailer, ids, records, attachments);
   const progress = outcome.sent + outcome.failed > 0;
   const unread = !!send.unread || outcome.unread;
   const listEnd = outcome.complete && !page.hasMore;
@@ -769,6 +829,9 @@ export async function runSend(
   // Whichever of the two the send does not hold.
   const held = finished.applied ? (listEnd && unread ? null : next) : send.cursor;
   for (const saved of new Set([send.cursor, next])) if (saved !== held) await records.dropPosition(saved);
-  if (listEnd && !unread && finished.applied) await deleteCutRecords(ctx, records, id);
+  if (listEnd && !unread && finished.applied) {
+    await deleteCutRecords(ctx, records, id);
+    await dropPictures(ctx, id, approved.pictures);
+  }
   return { sent: outcome.sent, failed: outcome.failed };
 }
