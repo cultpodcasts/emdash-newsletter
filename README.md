@@ -402,17 +402,32 @@ In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest p
 
 - Image and gallery blocks in the post's text are shown with their alt text (the block's, or else the file's), caption and link. One with a stored width is no wider than the email; one without is given no width, so it is never stretched, but a mail program that ignores `max-width` shows a large one at full size. The plain-text version says `[Image: alt text]` and the caption. A post with images and no text is still refused.
 - **Only the website's own picture files** (JPEG, PNG, GIF, WebP, AVIF, by the file name), over https, without a query string. Images on other sites, SVGs, other paths and blocks that give no file address are left out, with the note. So the site URL must be https, and the files must be readable without signing in (EmDash's media file route is public).
-- **They are attached to each email**, not linked, so a sent email keeps each picture as approved, and showing it fetches nothing from your website. Approval is bound to the files' contents: replace one after the preview and you are asked to preview again. **A picture cannot be taken out of an email once it is sent**, which matters for photos of people.
+- **They are attached to each email**, not linked (save those [too large together](#large-pictures)), so a sent email keeps each picture as approved, and showing it fetches nothing from your website. Approval is bound to the files' contents: replace one after the preview and you are asked to preview again. **A picture cannot be taken out of an email once it is sent**, which matters for photos of people.
 - **Metadata is removed** from the attached copy: where and when a photo was taken, the camera, names and comments. Colour profiles, and which way up a JPEG is, are kept. Alt text and captions are part of the email's text.
-- **What can be attached:** JPEG, PNG, GIF and WebP from your media library, up to 2 MB a file and 5 MB an email. An image block that names no media library item (only a file address), a larger file, an AVIF file and the like cannot be: the preview says so, the email cannot be approved, and a test shows the note in its place. Images are sent as stored, not resized. Some mail programs do not show WebP.
+- **What can be attached:** JPEG, PNG, GIF and WebP from your media library, up to 2 MB a file and 5 MB an email ([what happens past that](#large-pictures)). An image block that names no media library item (only a file address), an AVIF file and the like cannot be: the preview says so, the email cannot be approved, and a test shows the note in its place. So does a file over 2 MB that cannot be made smaller. Some mail programs do not show WebP.
 - **Messages are much larger** than with linked pictures, which can affect what your email service charges and how fast it sends.
 - A send keeps a copy of its pictures in the plugin's storage until it finishes, or can no longer be approved again.
+
+#### Large pictures
+
+Where the pictures are more than an email holds, **smaller copies** are attached, if your site gives the plugin a way to make them: `resizePicture`, beside your transports. On Cloudflare, with an [Images binding](https://developers.cloudflare.com/images/transform-images/bindings/) (`"images": { "binding": "IMAGES" }` in your Wrangler configuration; transformations may be billed):
+
+```ts
+import { env } from "cloudflare:workers";
+import { cloudflareImagesResizer, createNewsletterPlugin } from "@cultpodcasts/emdash-newsletter";
+
+createNewsletterPlugin(options, { transports, resizePicture: cloudflareImagesResizer(env.IMAGES) });
+```
+
+**Not tried against Cloudflare**, only a stand-in in the tests. Elsewhere, give a function of the same shape (`PictureResizer`). Copies no wider than 1136 pixels are tried first, then 568 at lower quality; a GIF is left as it is. Originals up to 10 MB are read. Only the attached copy is changed, not your library. A preview makes the copies afresh, up to three for each picture, and one request does all of it, so mind your host's limits on a post with very many.
+
+**With no resizer**, or where smaller copies are still too much, the pictures that fit are attached and the rest are **loaded from your website** when the email is opened, as the preview says. Those tell your web server of the opening, and change or go if the file does.
 
 ### Videos and social posts in the round-up
 
 - A video (YouTube, Vimeo or your own) or a social post (X, Bluesky, Mastodon) shows as a picture that links to the article, with its name under it, such as `Video on YouTube: A title`. Link previews, gists, audio and other embeds stay on the website, with the note.
-- **The picture is the website's own**, attached as other pictures are. A block's holding picture (`poster`) is used if it is one of the site's files and names its media library item (a file address alone is not enough). Otherwise the thumbnail of a YouTube or Vimeo video, or the first picture of a Bluesky post, is copied into your media library when the email is previewed, tested or approved, so that opening the email tells that host nothing. It is copied once and used again, and again if you delete it. Bluesky posts that their author or a label hides from signed-out readers are not copied.
-- **Where there is no picture to copy** (X, Mastodon, a video of your own without a `poster`, or a copy that failed), the email has only the name, as a link to the article.
+- **The picture is the website's own**, attached as other pictures are. A block's holding picture (`poster`) is used if it is one of the site's files and names its media library item (a file address alone is not enough). Otherwise the thumbnail of a YouTube or Vimeo video, or the first picture of a Bluesky post, is copied into your media library when the email is previewed, tested or approved, so that opening the email tells that host nothing. It is copied once and used again, and again if you delete it. Bluesky posts that their author or a label hides from signed-out readers are not copied, and Bluesky is asked again at each preview, test and approval: a picture since hidden or deleted is removed from your library (an email already approved keeps it). At most 20 pictures are copied for one post, and one that could not be had is not asked for again for an hour.
+- **Where there is no picture to copy** (X, Mastodon, a video of your own without a `poster`, a copy that failed, or a picture too large or not readable), the email has only the name, as a link to the article.
 - For this the plugin declares `media:write`, `media:bytes:read` (to attach pictures) and may reach `i.ytimg.com`, `vimeo.com`, `i.vimeocdn.com`, `public.api.bsky.app`, `cdn.bsky.app` and `video.bsky.app` from your server. Only the address of the embed is sent to them. Your site needs media storage, and you are responsible for having the right to show the pictures.
 
 ### Approval and sending

@@ -3,7 +3,8 @@
  * the article, or, where there is no picture to copy, as a link naming what is there. A picture held
  * on another host is first copied into the website's media library, so that opening the email tells
  * that host nothing about who opened it. The copy is made when the email is previewed or approved, and
- * used again after that.
+ * used again after that, though Bluesky is asked each time whether its picture may still be shown.
+ * One that could not be had is not asked for again for an hour.
  */
 import type { PluginContext, StorageCollection } from "emdash";
 import { sha256 } from "./crypto.js";
@@ -36,6 +37,9 @@ export const THUMBNAIL_HOSTS = [
 export const THUMBNAIL_STORAGE = "thumbnails";
 const MAX_BYTES = 1_000_000;
 const TIMEOUT_MS = 5_000;
+/** Embeds of one post that get a copied picture; the rest are links, so that one request stays bounded. */
+const MAX_COPIES = 20;
+const RETRY_MS = 60 * 60_000;
 
 const parsed = (value: string): URL | null => (/^https?:\/\//i.test(value) && URL.canParse(value) ? new URL(value) : null);
 const host = (url: URL) => url.hostname.replace(/^(www|m)\./, "");
@@ -175,41 +179,80 @@ function pictureType(bytes: Uint8Array): [mimeType: string, extension: string] |
   return null;
 }
 
+/** What is remembered of one source: its copy, if any, and when it last could not be had. */
+type Held = Partial<Thumbnail> & { failedAt?: number };
+
+const recordsOf = (ctx: PluginContext) => ctx.storage[THUMBNAIL_STORAGE] as StorageCollection<Held>;
+
+/** The copy, if the library still has it. */
+async function stillHeld(ctx: PluginContext, held: Held | undefined): Promise<Thumbnail | null> {
+  return held?.mediaId && (await ctx.media?.get(held.mediaId)) ? (held as Thumbnail) : null;
+}
+
 /** The website's copy of one source's picture, made now if there is none. Null if there is no picture. */
-async function copy(ctx: PluginContext, source: Source): Promise<Thumbnail | null> {
-  const records = ctx.storage[THUMBNAIL_STORAGE] as StorageCollection<Thumbnail>;
+async function copy(ctx: PluginContext, source: Source, now: number): Promise<Thumbnail | null> {
+  const records = recordsOf(ctx);
   const id = await sha256(thumbnailKey(source));
   const held = await records.getVersioned(id);
-  // Deleted from the media library since: copied again.
-  if (held && (await ctx.media?.get(held.value.mediaId))) return held.value;
+  if (held?.value.failedAt !== undefined && now - held.value.failedAt < RETRY_MS) return null;
+  /** No picture for now. A copy already made is kept for when there is again. */
+  const failed = async (kept: Held = held?.value ?? {}) => {
+    await records.compareAndSet(id, held?.revision ?? null, { ...kept, failedAt: now });
+    return null;
+  };
+  const existing = await stillHeld(ctx, held?.value);
+  // A Bluesky post may since have been deleted, or hidden from signed-out readers.
+  if (existing && source.kind !== "bluesky") return existing;
   if (!ctx.http || !ctx.media?.upload) return null;
-  const address = await pictureAddress(ctx, source);
-  if (!address.startsWith("https://")) return null;
-  const bytes = new Uint8Array(await (await fetched(ctx, address)).arrayBuffer());
-  const type = pictureType(bytes);
-  if (!type || bytes.length > MAX_BYTES) return null;
-  const uploaded = await ctx.media.upload(`newsletter-thumbnail-${id.slice(0, 16)}.${type[1]}`, type[0], bytes.slice().buffer);
-  const width = (await ctx.media.get(uploaded.mediaId))?.width;
-  const thumbnail: Thumbnail = { mediaId: uploaded.mediaId, url: uploaded.url, ...(width ? { width } : {}) };
-  if ((await records.compareAndSet(id, held?.revision ?? null, thumbnail)).applied) return thumbnail;
-  // Copied by another request meanwhile, whose copy every preview is to show.
-  await ctx.media.delete?.(uploaded.mediaId);
-  return (await records.getVersioned(id))?.value ?? null;
+  try {
+    const address = await pictureAddress(ctx, source);
+    if (!address.startsWith("https://")) {
+      // The provider says there is none to show, so a copy made earlier goes too.
+      if (existing) await ctx.media.delete?.(existing.mediaId);
+      return await failed({});
+    }
+    if (existing) return existing;
+    const answer = await fetched(ctx, address);
+    // Before it is read, where the host says how large it is.
+    if (Number(answer.headers.get("content-length")) > MAX_BYTES) return await failed();
+    const bytes = new Uint8Array(await answer.arrayBuffer());
+    const type = pictureType(bytes);
+    if (!type || bytes.length > MAX_BYTES) return await failed();
+    const uploaded = await ctx.media.upload(`newsletter-thumbnail-${id.slice(0, 16)}.${type[1]}`, type[0], bytes.slice().buffer);
+    const width = (await ctx.media.get(uploaded.mediaId))?.width;
+    const thumbnail: Thumbnail = { mediaId: uploaded.mediaId, url: uploaded.url, ...(width ? { width } : {}) };
+    if ((await records.compareAndSet(id, held?.revision ?? null, thumbnail)).applied) return thumbnail;
+    // Copied by another request meanwhile, whose copy every preview is to show.
+    await ctx.media.delete?.(uploaded.mediaId);
+    return await stillHeld(ctx, (await records.getVersioned(id))?.value);
+  } catch (error) {
+    // Bluesky answers 400 for a post that is not there.
+    if (source.kind === "bluesky" && existing && error instanceof Error && error.name === "Status400") {
+      await ctx.media.delete?.(existing.mediaId);
+      return await failed({});
+    }
+    await failed();
+    throw error;
+  }
 }
 
 /**
  * The website's copies of the pictures of a post's videos and social posts, by {@link thumbnailKey}.
  * One that cannot be copied is left out, and shows as a link. Never throws.
  */
-export async function copyThumbnails(ctx: PluginContext, content: unknown, hasPoster: (embed: Embed) => boolean) {
+export async function copyThumbnails(ctx: PluginContext, content: unknown, hasPoster: (embed: Embed) => boolean, now: number) {
   const found = new Map<string, Thumbnail>();
+  const tried = new Set<string>();
   for (const block of Array.isArray(content) ? content.filter(isNode) : []) {
     const embed = embedOf(block);
     if (!embed?.source || hasPoster(embed)) continue;
     const key = thumbnailKey(embed.source);
-    if (found.has(key)) continue;
+    if (tried.has(key)) continue;
+    // The same ones at every preview, or approval would be refused.
+    if (tried.size === MAX_COPIES) break;
+    tried.add(key);
     try {
-      const thumbnail = await copy(ctx, embed.source);
+      const thumbnail = await copy(ctx, embed.source, now);
       if (thumbnail) found.set(key, thumbnail);
     } catch (error) {
       ctx.log.warn("newsletter thumbnail could not be copied", { error: errorName(error) });

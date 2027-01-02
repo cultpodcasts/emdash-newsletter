@@ -30,13 +30,17 @@ export interface RenderOptions {
   articleUrl: string;
   /** The website's copies of embeds' pictures, by {@link thumbnailKey}. */
   thumbnails?: ReadonlyMap<string, Thumbnail>;
-  /** The content ids of the attached pictures, by address. A picture that is not in it is not shown. */
-  attached?: ReadonlyMap<string, string>;
+  /**
+   * The content ids of the attached pictures, by address, or null for one to be linked at that address.
+   * A picture that is not in it is not shown.
+   */
+  attached?: ReadonlyMap<string, string | null>;
 }
 /** What the HTML names a picture by, or "" if it is not to be shown. */
 const shownAt = (src: string, { attached }: RenderOptions) => {
   if (!attached) return src;
   const contentId = attached.get(src);
+  if (contentId === null) return src;
   return contentId ? `cid:${contentId}` : "";
 };
 
@@ -293,7 +297,7 @@ export function renderPortableText(content: unknown, options: RenderOptions): Re
       if (shown.source) {
         embeds.pictured++;
         images.count++;
-        pictures.push(shown.source);
+        pictures.push({ ...shown.source, embed: true });
       } else embeds.linked++;
     }
     noted = false;

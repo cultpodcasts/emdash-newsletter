@@ -33,7 +33,7 @@ const BODY = [
 
 const SETTINGS = { fromAddress: "news@example.com", testAddress: TESTER, postalAddress: "1 Example Street", contactDetails: "hello@example.com" };
 
-async function site({ settings = SETTINGS, transport, siteUrl = SITE, body = BODY, web, library } = {}) {
+async function site({ settings = SETTINGS, transport, siteUrl = SITE, body = BODY, web, library, resizePicture, now, sendWrite } = {}) {
   const fake = transport ?? createFakeTransport();
   const logs = [];
   const db = new Kysely({ dialect: createDialect({ url: ":memory:" }) });
@@ -54,7 +54,7 @@ async function site({ settings = SETTINGS, transport, siteUrl = SITE, body = BOD
   const published = await post("week-1", "Weekly summary", "published");
   const draft = await post("week-2", "Not out yet", "draft");
 
-  const plugin = createNewsletterPlugin({}, { transports: [fake] });
+  const plugin = createNewsletterPlugin({}, { transports: [fake], ...(resizePicture ? { resizePicture } : {}), ...(now ? { now } : {}) });
   const record = (level) => (message, data) => logs.push(`${level} ${message} ${JSON.stringify(data)}`);
   const handler = plugin.routes.admin.handler;
   // PluginManager has no site URL or name, so content has no public URL; the EmDash runtime has both.
@@ -67,6 +67,8 @@ async function site({ settings = SETTINGS, transport, siteUrl = SITE, body = BOD
       // In place of EmDash's, which would go to the internet and need a storage backend.
       ...(web ? { http: { fetch: web } } : {}),
       media: library ?? usual(),
+      // Runs in place of the write of a send, and gives what it answered.
+      ...(sendWrite ? { storage: { ...ctx.storage, sends: withWrite(ctx.storage.sends, sendWrite) } } : {}),
       log: { debug: record("debug"), info: record("info"), warn: record("warn"), error: record("error") },
     });
   const manager = new PluginManager({ db });
@@ -104,6 +106,11 @@ async function site({ settings = SETTINGS, transport, siteUrl = SITE, body = BOD
     sendTest: (value = choice) => admin({ type: "block_action", action_id: "send_test", value }),
   };
 }
+
+const withWrite = (collection, compareAndSet) =>
+  new Proxy(collection, {
+    get: (target, key) => (key === "compareAndSet" ? compareAndSet : target[key]?.bind(target)),
+  });
 
 /** A library holding the file that {@link picture} names. */
 function usual() {
@@ -437,7 +444,7 @@ test("a video shows as the website's own copy of its thumbnail, linking to the a
   const away = outside();
   const s = await site({ body: [words, youtube], ...away });
   const banners = (await s.preview()).blocks.filter(({ type }) => type === "banner");
-  assert.match(JSON.stringify(banners), /picture linking to the article: 1\. As a link only, having no picture to copy: 0\./);
+  assert.match(JSON.stringify(banners), /picture linking to the article: 1\. As a link only, having no picture that can be attached: 0\./);
   await s.sendTest();
   const { html, text } = s.fake.sent[0].message;
   const [attached] = s.fake.sent[0].message.attachments;
@@ -465,7 +472,9 @@ test("a Vimeo video and a Bluesky post with a picture are copied too", async () 
   const { html } = s.fake.sent[0].message;
   assert.equal(html.match(/<img /g).length, 2);
   assert.ok(html.includes("Video on Vimeo: Talk") && html.includes("Post on Bluesky"));
-  assert.equal(away.asked.length, 4);
+  // Bluesky is asked again when the page previews after the test: its picture may since have been hidden.
+  assert.equal(away.asked.length, 5);
+  assert.equal(away.asked.filter((address) => address.includes("getPostThread")).length, 2);
   for (const address of away.asked) assert.ok(THUMBNAIL_HOSTS.includes(new URL(address).hostname), address);
 });
 
@@ -582,6 +591,146 @@ test("what is sent keeps the picture as approved, and the copy is deleted when t
   assert.ok(held(s.fake.sent[0].message.attachments[0]).includes("as approved"));
   assert.equal((await s.sends.get(`weekly.${s.published.id}`)).status, "sent");
   assert.deepEqual((await s.pictures.query({ limit: 10 })).items, []);
+});
+
+/** A real week: 41 pictures of 7,361,113 bytes of picture between them, the largest 717 kB. */
+function week() {
+  const away = outside();
+  const blocks = [words];
+  for (let i = 0; i < 41; i++) {
+    const length = i === 0 ? 717_000 : i === 40 ? 7_361_113 - 717_000 - 39 * 166_000 : 166_000;
+    away.put(`p${i}`, jpeg(`${i}.`.padEnd(length, "x")));
+    blocks.push({ _type: "image", _key: `k${i}`, asset: { _ref: `p${i}`, url: `${FILE}/p${i}.jpg` }, alt: `Photo ${i}` });
+  }
+  return { ...away, body: blocks };
+}
+const sizeOf = (attachment) => Buffer.from(attachment.content, "base64").length;
+const total = (attachments) => attachments.reduce((sum, a) => sum + sizeOf(a), 0);
+const banners = (response) => JSON.stringify(response.blocks.filter(({ type }) => type === "banner"));
+
+/** Keeps the share of each picture that the width asked for is of 1600, as a stand-in. Not the same bytes twice. */
+function resizer() {
+  const asked = [];
+  let call = 0;
+  return {
+    asked,
+    resizePicture: async ({ bytes }, to) => {
+      asked.push(to);
+      const label = Buffer.from(bytes).toString("latin1").match(/\d+\./)[0];
+      const length = Math.floor((bytes.length * to.width * to.quality) / (1600 * 100)) + (call++ % 3);
+      return jpeg(label.padEnd(length, "y"));
+    },
+  };
+}
+
+const approveAndSend = async (s) => {
+  const provider = builtinSubscribers(s.subscribers, resolveOptions(), { now: Date.now, vaults: await openVaults() });
+  await provider.confirm((await provider.signup({ email: "reader@example.org", newsletters: ["weekly"], source: "form" })).token);
+  const button = s.buttons(await s.preview()).find((b) => b.action_id === "approve");
+  assert.ok(button, "can be approved");
+  await s.admin({ type: "block_action", action_id: "approve", value: button.value });
+  await s.admin({ type: "block_action", action_id: "send_batch", value: { id: `weekly.${s.published.id}` } });
+};
+
+test("pictures too large together are attached as smaller copies, all of them", async () => {
+  const smaller = resizer();
+  const s = await site({ ...week(), ...smaller });
+  const response = await s.preview();
+  assert.match(banners(response), /41 images are attached.*smaller copies are attached for: 41\./);
+  await approveAndSend(s);
+  assert.equal(s.fake.sent.length, 1);
+  const { html, attachments } = s.fake.sent[0].message;
+  assert.equal(attachments.length, 41);
+  assert.equal(html.match(/<img src="cid:/g).length, 41);
+  assert.ok(!html.includes("/_emdash/api/media/"));
+  assert.ok(total(attachments) <= 5_000_000, String(total(attachments)));
+  // What a transport is handed stays within what EmDash lets a plugin send.
+  assert.ok(JSON.stringify(s.fake.sent[0].message).length < 8 * 1024 * 1024);
+  assert.deepEqual([...new Set(smaller.asked.map(({ width }) => width))], [1136]);
+});
+
+test("without a resizer, the pictures past the limit are loaded from the website", async () => {
+  const s = await site(week());
+  assert.match(banners(await s.preview()), /Loaded from your website when the email is opened: \d+\./);
+  await approveAndSend(s);
+  const { html, attachments } = s.fake.sent[0].message;
+  assert.ok(total(attachments) <= 5_000_000);
+  assert.equal(html.match(/<img /g).length, 41);
+  assert.equal(html.match(/<img src="cid:/g).length, attachments.length);
+  assert.equal(html.match(new RegExp(`<img src="${SITE}/_emdash/api/media/file/`, "g")).length, 41 - attachments.length);
+});
+
+test("a resizer that fails leaves the pictures as they were, and the rest linked", async () => {
+  const s = await site({ ...week(), resizePicture: async () => Promise.reject(new Error("no")) });
+  assert.match(banners(await s.preview()), /Loaded from your website/);
+  assert.ok(s.logs.some((line) => line.includes("could not be resized")));
+});
+
+test("a video whose picture cannot be attached is a plain link, and does not stop approval", async () => {
+  for (const bytes of [new Uint8Array(2_000_001), new TextEncoder().encode("<svg/>")]) {
+    const away = outside();
+    away.put("still", bytes);
+    const body = [words, { ...youtube, poster: { _ref: "still", url: `${FILE}/still.jpg` } }];
+    const s = await site({ body, ...away });
+    const response = await s.preview();
+    assert.ok(s.buttons(response).some((b) => b.action_id === "approve"));
+    await s.sendTest();
+    const { html, attachments } = s.fake.sent[0].message;
+    assert.ok(!html.includes("<img") && !attachments && !html.includes("only on the website"), html);
+  }
+});
+
+test("a thumbnail that could not be had is not asked for again for an hour", async () => {
+  const away = outside({ down: true });
+  let time = Date.parse("2030-01-01T00:00:00Z");
+  const s = await site({ body: [words, youtube], ...away, now: () => time });
+  await s.preview();
+  await s.sendTest();
+  assert.equal(away.asked.length, 1);
+  time += 60 * 60_000;
+  await s.preview();
+  assert.equal(away.asked.length, 2);
+});
+
+test("no more than twenty thumbnails are copied for one post", async () => {
+  const away = outside();
+  const videos = Array.from({ length: 25 }, (_, i) => ({ ...youtube, _key: `v${i}`, id: `https://youtu.be/video0000${10 + i}` }));
+  const s = await site({ body: [words, ...videos], ...away });
+  assert.match(banners(await s.preview()), /linking to the article: 20\. As a link only, having no picture that can be attached: 5\./);
+  await s.preview();
+  assert.equal(away.asked.length, 20);
+});
+
+test("a Bluesky picture that has since been hidden or deleted is not sent", async () => {
+  for (const later of [{ author: { labels: [{ val: "!no-unauthenticated" }] } }, null]) {
+    const bluesky = { embed: { images: [{ thumb: "https://cdn.bsky.app/img/1@jpeg" }] } };
+    const away = outside({ bluesky });
+    const body = [words, { _type: "bluesky", id: "https://bsky.app/profile/a.example.org/post/3k" }];
+    const s = await site({
+      body,
+      ...away,
+      web: async (address) => (later === null && gone && address.includes("getPostThread") ? new Response("", { status: 400 }) : away.web(address)),
+    });
+    var gone = false;
+    await s.sendTest();
+    assert.ok(s.fake.sent[0].message.html.includes("<img"));
+    gone = true;
+    if (later) Object.assign(bluesky, later);
+    await s.sendTest();
+    assert.ok(!s.fake.sent[1].message.html.includes("<img"));
+    assert.equal(away.files.size, 0);
+  }
+});
+
+test("the pictures kept for an approval that fails are deleted", async () => {
+  for (const sendWrite of [async () => ({ applied: false }), async () => Promise.reject(new Error("storage is down"))]) {
+    const away = outside();
+    away.put("photo");
+    const s = await site({ body: [words, photo], sendWrite, ...away });
+    const { value } = s.buttons(await s.preview()).find((b) => b.action_id === "approve");
+    await s.admin({ type: "block_action", action_id: "approve", value }).catch(() => {});
+    assert.deepEqual((await s.pictures.query({ limit: 10 })).items, []);
+  }
 });
 
 test("other embeds are still left on the website", () => {

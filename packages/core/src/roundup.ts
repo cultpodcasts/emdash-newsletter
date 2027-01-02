@@ -207,9 +207,11 @@ async function compose(ctx: RouteContext, config: SignupConfig, choice: Record<s
   if (!renderPortableText(body, rendering).hasText) {
     throw new Refused(`The post has no text in its "${options.roundupField}" field.`);
   }
-  const thumbnails = await copyThumbnails(ctx, body, (embed) => hasPoster(embed, rendering));
-  const { bySource, pictures, problems } = await readPictures(ctx, renderPortableText(body, { ...rendering, thumbnails }).pictures);
-  const attached = new Map([...bySource].map(([src, { contentId }]) => [src, contentId]));
+  const thumbnails = await copyThumbnails(ctx, body, (embed) => hasPoster(embed, rendering), config.now());
+  const shown = renderPortableText(body, { ...rendering, thumbnails }).pictures;
+  const { bySource, pictures, linked, problems } = await readPictures(ctx, shown, config.resizePicture);
+  const attached = new Map<string, string | null>([...bySource].map(([src, { contentId }]) => [src, contentId]));
+  for (const src of linked) attached.set(src, null);
   const content = renderPortableText(body, { ...rendering, thumbnails, attached });
 
   const { casl, addressForRoundups, sender } = await loadSender(ctx);
@@ -234,7 +236,7 @@ async function compose(ctx: RouteContext, config: SignupConfig, choice: Record<s
     content: { html: content.html, text: content.text },
     pictures: pictures.map(({ content: _, ...picture }) => picture),
   };
-  return { casl, addressForRoundups, draft, content, pictures, problems, ...(await render(draft, vault, TEST_SUBSCRIBER)) };
+  return { casl, addressForRoundups, draft, content, pictures, overflow: linked.size, problems, ...(await render(draft, vault, TEST_SUBSCRIBER)) };
 }
 
 const cannotAttach = (transport: string) => `${transport} cannot attach pictures, which this email has.`;
@@ -290,7 +292,7 @@ export async function previewRoundup(ctx: RouteContext, config: SignupConfig, ch
 }
 
 async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Response> {
-  const { casl, addressForRoundups, draft, message, headers, content, pictures, problems, approvable, closed, blockers: reasons, recipients } =
+  const { casl, addressForRoundups, draft, message, headers, content, pictures, overflow, problems, approvable, closed, blockers: reasons, recipients } =
     await previewRoundup(ctx, config, choice);
   const { articleUrl, postalAddress, contact } = draft;
   const testAddress = await ctx.settings.get<string>("testAddress");
@@ -298,16 +300,29 @@ async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<s
   const { count, withoutAlt } = content.images;
   // Where approving is not on offer, what is wrong with a picture is said here.
   if (!approvable) for (const problem of problems) warnings.push(banner("Pictures", problem));
-  if (count) {
+  if (count > overflow) {
     // The preview below is plain text, so the pictures are said here.
     warnings.push(
       banner(
         "Images",
-        `${count === 1 ? "1 image is" : `${count} images are`} attached to each email ` +
+        `${count - overflow === 1 ? "1 image is" : `${count - overflow} images are`} attached to each email ` +
           `(${Math.ceil(pictures.reduce((total, { size }) => total + size, 0) / 1000)} kB), as they are now: ` +
           "a file deleted or replaced later does not change what is sent." +
           (withoutAlt ? ` Without alt text: ${withoutAlt}.` : ""),
         "default",
+      ),
+    );
+  }
+  const resized = pictures.filter((picture) => picture.resized).length;
+  if (resized) {
+    warnings.push(banner("Smaller copies", `So that they fit in the email, smaller copies are attached for: ${resized}.`, "default"));
+  }
+  if (overflow) {
+    warnings.push(
+      banner(
+        "Pictures from the website",
+        `Too large together to all be attached. Loaded from your website when the email is opened: ${overflow}. ` +
+          "Those change or go if the file does.",
       ),
     );
   }
@@ -316,7 +331,7 @@ async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<s
     warnings.push(
       banner(
         "Videos and social posts",
-        `Shown as a picture linking to the article: ${pictured}. As a link only, having no picture to copy: ${linked}.`,
+        `Shown as a picture linking to the article: ${pictured}. As a link only, having no picture that can be attached: ${linked}.`,
         "default",
       ),
     );

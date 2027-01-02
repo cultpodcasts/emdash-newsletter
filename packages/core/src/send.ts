@@ -26,7 +26,7 @@
  */
 import type { PluginContext, StorageCollection } from "emdash";
 import { sha256 } from "./crypto.js";
-import { dropPictures, keepPictures, keptAttachments, type AttachedPicture, type LoadedPicture } from "./pictures.js";
+import { dropPictures, keepPictures, keptAttachments, unusedBy, type AttachedPicture, type LoadedPicture } from "./pictures.js";
 import type { EmailAttachment } from "./transport.js";
 import type { DeliveryRecords } from "./delivery-records.js";
 import { applyTo } from "./restore-record.js";
@@ -90,7 +90,14 @@ export interface Draft {
 }
 
 /** What approval is bound to: any change to the draft changes it. */
-export const digestOf = (draft: Draft) => sha256(JSON.stringify(draft));
+export const digestOf = (draft: Draft) =>
+  sha256(
+    JSON.stringify({
+      ...draft,
+      // A smaller copy is bound by what it was made from, which its content id says (pictures.ts).
+      ...(draft.pictures ? { pictures: draft.pictures.map((p) => (p.resized ? { ...p, size: 0 } : p)) } : {}),
+    }),
+  );
 
 export interface Send {
   /** "closed" is a cancelled send whose 30 days are over: it can never be approved again. */
@@ -250,9 +257,16 @@ export async function approve(
   const current = await sendsOf(ctx).getVersioned(id);
   const refusal = refusalOf(current?.value ?? null, now);
   if (refusal) return refusal;
-  // Before the send, so that none is worked without them.
-  await keepPictures(ctx, id, pictures);
-  const written = await sendsOf(ctx).compareAndSet(id, current?.revision ?? null, {
+  /** Deletes what was kept for this approval and no send names. Never throws. */
+  const discard = async () => {
+    try {
+      const held = (await sendsOf(ctx).get(id))?.approved.pictures;
+      await dropPictures(ctx, id, unusedBy(pictures, held));
+    } catch (error) {
+      ctx.log.error("newsletter pictures of a failed approval could not be deleted", { error: errorName(error) });
+    }
+  };
+  const record: Send = {
     status: "sending",
     approved: draft,
     digest: await digestOf(draft),
@@ -265,15 +279,26 @@ export async function approve(
     problem: null,
     // What the cancelled one claimed is still where it was.
     ...(current?.value.recordsApart ? { recordsApart: true as const } : {}),
-  });
+  };
+  let written;
+  try {
+    // Before the send, so that none is worked without them.
+    await keepPictures(ctx, id, pictures);
+    written = await sendsOf(ctx).compareAndSet(id, current?.revision ?? null, record);
+  } catch (error) {
+    await discard();
+    throw error;
+  }
   // Changed meanwhile: approved by someone else, or closed by the send task.
-  if (!written.applied) return refusalOf(await sendsOf(ctx).get(id), now) ?? "The send changed meanwhile. Try again.";
+  if (!written.applied) {
+    await discard();
+    return refusalOf(await sendsOf(ctx).get(id), now) ?? "The send changed meanwhile. Try again.";
+  }
   // Nothing holds the cancelled send's place in the list any more, and it names a subscriber.
   if (current) {
     await records.dropPosition(current.value.cursor);
     // The cancelled one's pictures that this one does not have.
-    const held = new Set(pictures.map(({ contentId }) => contentId));
-    await dropPictures(ctx, id, current.value.approved.pictures?.filter(({ contentId }) => !held.has(contentId)));
+    await dropPictures(ctx, id, unusedBy(current.value.approved.pictures ?? [], pictures));
   }
   return null;
 }

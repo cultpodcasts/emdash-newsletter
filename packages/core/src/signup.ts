@@ -2,6 +2,7 @@ import { PluginRouteError, type PluginContext, type RouteContext } from "emdash"
 import { alreadySubscribedMessage, confirmationMessage, type MessageBody, type MessageContext } from "./messages.js";
 import type { ResolvedOptions } from "./options.js";
 import type { DeliveryRecords } from "./delivery-records.js";
+import type { PictureResizer } from "./pictures.js";
 import { forgetDeliveries } from "./person.js";
 import { currentPolicy } from "./privacy-policy.js";
 import { recordUnsubscribe, type RestoreRecord } from "./restore-record.js";
@@ -28,6 +29,8 @@ export interface SignupConfig {
   records: (ctx: PluginContext) => DeliveryRecords;
   /** Where unsubscribes and erasures are also recorded, for restores (restore-record.ts). */
   restoreRecord?: RestoreRecord;
+  /** Makes the smaller copies of pictures too large together for one email (pictures.ts). */
+  resizePicture?: PictureResizer;
   /** What the privacy text says of who holds the list. */
   subscriberFacts: (ctx: PluginContext) => Promise<SubscriberFacts>;
   /** Who holds the list. `request` replaces the clock and gives the keys that signup needs. */

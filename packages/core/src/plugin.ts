@@ -12,7 +12,7 @@ import { resolveOptions, type NewsletterOptions } from "./options.js";
 import type { EmailTransport } from "./transport.js";
 import { EMAIL_EVENTS_MAX_BYTES, emailEvents } from "./email-events.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
-import { PICTURE_STORAGE } from "./pictures.js";
+import { PICTURE_STORAGE, type PictureResizer } from "./pictures.js";
 import { THUMBNAIL_HOSTS, THUMBNAIL_STORAGE } from "./embeds.js";
 import { roundupAdmin, ROUNDUP_PAGE } from "./roundup.js";
 import { MCP_TOOLS, mcpRoutes } from "./mcp.js";
@@ -81,6 +81,12 @@ export interface PluginDependencies {
    * since its restore point.
    */
   restoreRecord?: RestoreRecord;
+  /**
+   * Makes smaller copies of a round-up's pictures where they are too large together to be attached,
+   * such as {@link cloudflareImagesResizer} with your Images binding. Left out, those past the limit
+   * are linked from your website instead.
+   */
+  resizePicture?: PictureResizer;
   /** For tests. */
   now?: () => number;
   /** How long to wait for a transport. Defaults to 10 seconds. */
@@ -158,7 +164,7 @@ export function createNewsletterPlugin(
   dependencies: PluginDependencies = {},
 ): ResolvedPlugin {
   const { transports = [], now = Date.now, sendTimeoutMs = 10_000, purgeBudgetMs = 20_000, sendBudgetMs = 20_000 } = dependencies;
-  const { subscriberStore, restoreRecord } = dependencies;
+  const { subscriberStore, restoreRecord, resizePicture } = dependencies;
   if ("restoreRecord" in dependencies && !restoreRecord) {
     throw new Error("newsletter: restoreRecord was given but is empty");
   }
@@ -180,6 +186,7 @@ export function createNewsletterPlugin(
     options: resolved,
     transports,
     ...(restoreRecord ? { restoreRecord } : {}),
+    ...(resizePicture ? { resizePicture } : {}),
     store: (ctx) => external(ctx)?.sending ?? storeFor(ctx),
     records: (ctx) => external(ctx)?.deliveryRecords() ?? siteRecords(ctx),
     subscribers: (ctx, request) => {
