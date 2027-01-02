@@ -39,7 +39,7 @@ Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not 
 | [Resend](packages/resend/README.md) (`packages/resend`) | Written; not yet tried against Resend |
 | Your own | Works: [write one](#writing-an-email-transport) |
 
-Contact services: [Brevo](packages/brevo/README.md) (`packages/brevo`) and [Kit](packages/kit/README.md) (`packages/kit`) are written against an interface the plugin does not use yet, so neither can be chosen. They have not been tried against those services and are not published.
+Contact services: [Brevo](packages/brevo/README.md) (`packages/brevo`), [Kit](packages/kit/README.md) (`packages/kit`) and [Mailchimp](packages/mailchimp/README.md) (`packages/mailchimp`) are written against an interface the plugin does not use yet, so none can be chosen. They have not been tried against those services and are not published.
 
 ## Install
 
