@@ -242,6 +242,21 @@ test("brevo: keeps proof of consent or subscribes no one", async () => {
     name: "BrevoConsentNotKept",
   });
   assert.equal(held.emailBlacklisted, true);
+  assert.deepEqual(held.listIds, [], "off the list it was being added to");
+
+  // Nor is a new contact, or one who is not blocked, left on a list without proof.
+  for (const before of [[], ["weekly"]]) {
+    const set = setUp();
+    for (const newsletter of before) await set.service.activate("bob@example.com", proof(newsletter), set.context);
+    const dropped = async (url, init) => {
+      const body = init.body ? JSON.parse(init.body) : undefined;
+      if (body) delete body.attributes;
+      return set.context.fetch(url, { ...init, ...(body ? { body: JSON.stringify(body) } : {}) });
+    };
+    const added = set.service.activate("bob@example.com", proof("monthly"), { ...set.context, fetch: dropped });
+    await assert.rejects(added, { name: "BrevoConsentNotKept" });
+    assert.deepEqual(set.fake.contacts.get("bob@example.com").listIds, before.length ? [3] : []);
+  }
 });
 
 test("brevo: an answer cut off part way may be tried again", async () => {

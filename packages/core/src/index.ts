@@ -19,7 +19,13 @@ export type {
   WebhookContext,
   WebhookRequest,
 } from "./transport.js";
-export type { Contact, ContactRecipient, ContactService, ContactServiceContext } from "./contact-service.js";
+export type {
+  Contact,
+  ContactRecipient,
+  ContactService,
+  ContactServiceContext,
+  ContactServiceError,
+} from "./contact-service.js";
 export type { Consent, ConsentRequest, SignupSource, Subscriber } from "./subscribers.js";
 export type { Sender } from "./sender.js";
 export type { Sealed } from "./vault.js";
