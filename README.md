@@ -440,13 +440,13 @@ In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest p
 
 #### Large pictures
 
-Where the pictures are more than an email holds, **smaller copies** are attached, if your site gives the plugin a way to make them: `resizePicture`, beside your transports. On Cloudflare, with an [Images binding](https://developers.cloudflare.com/images/transform-images/bindings/) (`"images": { "binding": "IMAGES" }` in your Wrangler configuration; transformations may be billed):
+Where the pictures are more than an email holds, **smaller copies** are attached, if your site gives the plugin a way to make them: `resizePicture`, beside your transports. On Cloudflare, with an [Images binding](https://developers.cloudflare.com/images/transform-images/bindings/) (`"images": { "binding": "NEWSLETTER_IMAGES" }` in your Wrangler configuration; transformations may be billed). Give it a name of its own, not `IMAGES`: that is the name Astro's Cloudflare adapter and EmDash use for `/_image`, so a binding called `IMAGES` can also turn on resizing of public pictures for any visitor, which may be billed.
 
 ```ts
 import { env } from "cloudflare:workers";
 import { cloudflareImagesResizer, createNewsletterPlugin } from "@cultpodcasts/emdash-newsletter";
 
-createNewsletterPlugin(options, { transports, resizePicture: cloudflareImagesResizer(env.IMAGES) });
+createNewsletterPlugin(options, { transports, resizePicture: cloudflareImagesResizer(env.NEWSLETTER_IMAGES) });
 ```
 
 **Not tried against Cloudflare**, only a stand-in in the tests. Elsewhere, give a function of the same shape (`PictureResizer`). Copies no wider than 1136 pixels are tried first, then 568 at lower quality; a GIF is left as it is. Originals up to 10 MB are read, one at a time, and about 10 MB of them are kept in memory, so a post with many large photos reads some of them again for each size tried. Only the attached copy is changed, not your library. A preview makes the copies afresh, up to three for each picture, and one request does all of it, so mind your host's limits on a post with very many.

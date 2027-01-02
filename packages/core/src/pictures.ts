@@ -59,7 +59,7 @@ export interface ImagesBinding {
   };
 }
 
-/** A resizer that uses a Cloudflare Images binding, such as `env.IMAGES`. */
+/** A resizer that uses a Cloudflare Images binding, such as `env.NEWSLETTER_IMAGES`. Not one called `IMAGES`, which `/_image` uses. */
 export const cloudflareImagesResizer =
   (images: ImagesBinding): PictureResizer =>
   async ({ bytes, contentType }, { width, quality }) => {
