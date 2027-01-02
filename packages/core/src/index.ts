@@ -4,6 +4,7 @@ export {
   DEFAULT_CONSENT,
   WEEKLY_ROUND_UP,
   type ConsentWording,
+  type ContactServicePrivacy,
   type EmailServicePrivacy,
   type NewsletterOptions,
   type NewsletterType,

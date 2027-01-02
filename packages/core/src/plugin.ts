@@ -12,6 +12,8 @@ import { resolveOptions, type NewsletterOptions } from "./options.js";
 import type { EmailTransport } from "./transport.js";
 import { EMAIL_EVENTS_MAX_BYTES, emailEvents } from "./email-events.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
+import { atService, contactList, SIGNUP_INDEXES } from "./contact-list.js";
+import type { ContactService } from "./contact-service.js";
 import { PICTURE_STORAGE, type PictureResizer } from "./pictures.js";
 import { THUMBNAIL_HOSTS, THUMBNAIL_STORAGE } from "./embeds.js";
 import { roundupAdmin, ROUNDUP_PAGE } from "./roundup.js";
@@ -31,12 +33,13 @@ import {
   type SignupConfig,
   isPurgeMinute,
 } from "./signup.js";
-import { unavailable } from "./subscriber-provider.js";
+import { unavailable, type SubscriberProvider } from "./subscriber-provider.js";
 import { builtinSubscribers } from "./builtin-subscribers.js";
 import { loadSender, senderLine, WITHDRAWAL } from "./sender.js";
 import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
 import { externalList, type ExternalSubscriberStore } from "./external-store.js";
 import { siteRecords } from "./delivery-records.js";
+import { openVaults } from "./vault.js";
 import { applyTo, applyToAddress, sweepRecord, type RestoreRecord } from "./restore-record.js";
 import { currentPolicy, POLICY_INDEXES, policyVersion } from "./privacy-policy.js";
 
@@ -79,6 +82,12 @@ export interface PluginDependencies {
    */
   subscriberStore?: ExternalSubscriberStore;
   /**
+   * An outside service that holds the list, such as from `@cultpodcasts/emdash-newsletter-brevo`.
+   * Your email transport still sends every email. Not with `subscriberStore`, and not in use while
+   * this site's storage holds subscribers, as moving them is not built.
+   */
+  contactService?: ContactService;
+  /**
    * A database of its own for the record of unsubscribes and erasures that a restore of the
    * subscriber database needs, such as from `@cultpodcasts/emdash-newsletter-sql`. Never the
    * database that holds the list. Left out, nothing is recorded, and a restore loses what happened
@@ -111,7 +120,31 @@ function formValues(input: unknown, name: string): string[] {
   return entries.filter((e) => e.name === name && typeof e.value === "string").map((e) => e.value as string);
 }
 
-function settingsSchema(transports: EmailTransport[]): Record<string, SettingField> {
+/** A provider decided on at its first use. */
+function deferred(choose: () => Promise<SubscriberProvider>): SubscriberProvider {
+  let found: Promise<SubscriberProvider> | undefined;
+  const list = () => (found ??= choose());
+  return {
+    privacyFacts: { heldIn: "" },
+    signup: async (input) => (await list()).signup(input),
+    confirm: async (token) => (await list()).confirm(token),
+    isUsedToken: async (token) => (await list()).isUsedToken(token),
+    unsubscribe: async (subscriber, newsletter) => (await list()).unsubscribe(subscriber, newsletter),
+    suppress: async (address, reason) => (await list()).suppress(address, reason),
+    suppression: async (address) => (await list()).suppression(address),
+    lift: async (address) => (await list()).lift(address),
+    list: async (page) => (await list()).list(page),
+    counts: async () => (await list()).counts(),
+    held: async (address) => (await list()).held(address),
+    stored: async (address) => (await list()).stored(address),
+    holderOf: async (token) => (await list()).holderOf(token),
+    keyIdOf: async (subscriber) => (await list()).keyIdOf(subscriber),
+    reapply: async (entry) => (await list()).reapply(entry),
+    purge: async (limits) => (await list()).purge(limits),
+  };
+}
+
+function settingsSchema(transports: EmailTransport[], service?: ContactService): Record<string, SettingField> {
   const schema: Record<string, SettingField> = {};
   if (transports.length) {
     schema["transport"] = {
@@ -155,9 +188,9 @@ function settingsSchema(transports: EmailTransport[]): Record<string, SettingFie
     label: "Contact email or web address",
     description: "Where people can reach the sender. Used and needed only with CASL on.",
   };
-  for (const transport of transports) {
-    for (const [key, field] of Object.entries(transport.settings ?? {})) {
-      schema[`${transport.id}_${key}`] = { ...field, label: `${transport.name}: ${field.label}` };
+  for (const { id, name, settings = {} } of [...transports, ...(service ? [service] : [])]) {
+    for (const [key, field] of Object.entries(settings)) {
+      schema[`${id}_${key}`] = { ...field, label: `${name}: ${field.label}` };
     }
   }
   return schema;
@@ -184,7 +217,19 @@ export function createNewsletterPlugin(
   if (ids.some((id) => !/^[a-z0-9-]+$/.test(id)) || new Set(ids).size !== ids.length) {
     throw new Error("newsletter: transport ids must be unique, lower-case letters, digits and hyphens");
   }
+  const { contactService } = dependencies;
+  if ("contactService" in dependencies && !contactService) {
+    throw new Error("newsletter: contactService was given but is empty");
+  }
+  if (contactService) {
+    if (subscriberStore) throw new Error("newsletter: give a contactService or a subscriberStore, not both");
+    if (!/^[a-z0-9-]+$/.test(contactService.id) || ids.includes(contactService.id)) {
+      throw new Error("newsletter: the contact service's id must be lower-case letters, digits and hyphens, and no transport's");
+    }
+  }
   const resolved = resolveOptions(options);
+  /** Subscribers still in this site's storage mean that the list has not moved to the service. */
+  const notMoved = async (ctx: PluginContext) => !!(await storeFor(ctx).count({ status: "active" }));
   const external = (ctx: PluginContext) => (subscriberStore ? externalList(ctx, subscriberStore) : null);
   const config: SignupConfig = {
     options: resolved,
@@ -193,7 +238,34 @@ export function createNewsletterPlugin(
     ...(resizePicture ? { resizePicture } : {}),
     store: (ctx) => external(ctx)?.sending ?? storeFor(ctx),
     records: (ctx) => external(ctx)?.deliveryRecords() ?? siteRecords(ctx),
+    ...(contactService
+      ? {
+          notMoved,
+          atService: async (ctx: PluginContext) =>
+            (await notMoved(ctx)) ? null : atService(ctx, contactService, resolved, sendTimeoutMs, now),
+        }
+      : {}),
     subscribers: (ctx, request) => {
+      if (contactService) {
+        return deferred(async () => {
+          // Without a usable key, what needs one answers that it is unavailable.
+          const vaults = request?.vaults ?? (await openVaults().catch(() => []));
+          if (await notMoved(ctx)) {
+            // The list is still the one here. It can be left, but not joined.
+            const here = builtinSubscribers(storeFor(ctx), resolved, { now, ...request, vaults });
+            const closed = async (): Promise<never> => {
+              throw unavailable();
+            };
+            return { ...here, signup: closed, confirm: closed };
+          }
+          return contactList(ctx, contactService, resolved, sendTimeoutMs, {
+            now,
+            ...request,
+            vaults,
+            restore: (address) => applyToAddress(ctx, config, vaults, address),
+          });
+        });
+      }
       const outside = external(ctx);
       const list = builtinSubscribers(outside?.records ?? storeFor(ctx), resolved, { now, ...request });
       if (!outside && !restoreRecord) return list;
@@ -216,6 +288,17 @@ export function createNewsletterPlugin(
     },
     async subscriberFacts(ctx) {
       const { privacyFacts } = builtinSubscribers(storeFor(ctx), resolved, { now });
+      if (contactService && !(await notMoved(ctx))) {
+        const settings: Record<string, unknown> = {};
+        for (const [key, field] of Object.entries(contactService.settings)) {
+          // Secrets have no place in a public text.
+          if (field.type !== "secret") settings[key] = await ctx.settings.get(`${contactService.id}_${key}`);
+        }
+        return {
+          ...contactService.privacyFacts(settings),
+          service: { name: contactService.name, ...resolved.privacy.contactService },
+        };
+      }
       return (await external(ctx)?.privacyFacts(privacyFacts)) ?? privacyFacts;
     },
     now,
@@ -223,7 +306,13 @@ export function createNewsletterPlugin(
     purgeBudgetMs,
     sendBudgetMs,
   };
-  const allowedHosts = [...new Set([...transports.flatMap((transport) => transport.allowedHosts ?? []), ...THUMBNAIL_HOSTS])];
+  const allowedHosts = [
+    ...new Set([
+      ...transports.flatMap((transport) => transport.allowedHosts ?? []),
+      ...(contactService?.allowedHosts ?? []),
+      ...THUMBNAIL_HOSTS,
+    ]),
+  ];
 
   /** Plain HTML forms get sent back to the site's page, since plugin routes cannot return HTML. */
   const redirect = (result: string) =>
@@ -277,6 +366,8 @@ export function createNewsletterPlugin(
     allowedHosts,
     storage: {
       subscribers: { indexes: SUBSCRIBER_INDEXES },
+      // Signups waiting to be confirmed with a contact service (contact-list.ts).
+      signups: { indexes: SIGNUP_INDEXES },
       counters: { indexes: COUNTER_INDEXES },
       sends: { indexes: SEND_INDEXES },
       deliveries: { indexes: DELIVERY_INDEXES },
@@ -286,7 +377,7 @@ export function createNewsletterPlugin(
       policies: { indexes: POLICY_INDEXES },
     },
     mcp: MCP_TOOLS,
-    admin: { settingsSchema: settingsSchema(transports), pages: [ROUNDUP_PAGE, SUBSCRIBERS_PAGE, SUPPRESSIONS_PAGE] },
+    admin: { settingsSchema: settingsSchema(transports, contactService), pages: [ROUNDUP_PAGE, SUBSCRIBERS_PAGE, SUPPRESSIONS_PAGE] },
     hooks: {
       cron: {
         // EmDash's default is 5 seconds. A run stops itself well before this.
@@ -372,7 +463,8 @@ export function createNewsletterPlugin(
       confirm: {
         public: true,
         methods: ["POST"],
-        request: { body: "form-data", maxBytes: 1024 },
+        // A link can carry the signup itself.
+        request: { body: "form-data", maxBytes: 8192 },
         response: "raw",
         handler: (ctx: RouteContext) =>
           redirecting(ctx, () => confirm(ctx, config, formValues(ctx.input, "token")[0])),
@@ -405,7 +497,8 @@ export function createNewsletterPlugin(
           const target = await unsubscribeTarget(ctx, input["token"]);
           const asked = target?.newsletter ?? input["newsletter"];
           const name = resolved.newsletters.find(({ id }) => id === asked)?.name;
-          return { valid: target !== null, newsletter: name ?? null };
+          const keptBy = (await config.atService?.(ctx))?.name;
+          return { valid: target !== null, newsletter: name ?? null, ...(keptBy ? { keptBy } : {}) };
         },
       },
       // The newsletter's part of the site's privacy policy, or with ?version= an earlier one.
@@ -436,7 +529,7 @@ export function createNewsletterPlugin(
       "token-status": {
         public: true,
         methods: ["POST"],
-        request: { body: "json", maxBytes: 1024 },
+        request: { body: "json", maxBytes: 8192 },
         handler: async (ctx: RouteContext) => ({
           used: await isUsedToken(ctx, config, ((ctx.input ?? {}) as Record<string, unknown>)["token"]),
         }),

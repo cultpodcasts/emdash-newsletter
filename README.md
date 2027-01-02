@@ -29,7 +29,7 @@ Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not 
 
 ## Two providers
 
-- **Subscriber provider**: who holds the list. Built in: EmDash's plugin storage, in whatever database your site uses, or an [external Turso/libSQL or Postgres database](#external-subscriber-database). The code reaches the list through a `SubscriberProvider` interface (signup, confirm, used-link check, unsubscribe, suppressions, the admin's list, purge; rules in [`test/subscriber-provider-contract.mjs`](test/subscriber-provider-contract.mjs)), but it is internal: a site cannot plug in a provider of its own, and contact services are only planned. The interface will change as other providers are built.
+- **Subscriber provider**: who holds the list. Built in: EmDash's plugin storage, in whatever database your site uses, or an [external Turso/libSQL or Postgres database](#external-subscriber-database). The code reaches the list through a `SubscriberProvider` interface (signup, confirm, used-link check, unsubscribe, suppressions, the admin's list, purge; rules in [`test/subscriber-provider-contract.mjs`](test/subscriber-provider-contract.mjs)), but it is internal: a site cannot plug in a provider of its own. The other kind is a [contact service](#contact-service), which holds the list for you.
 - **Email transport**: who sends the email. You pass one or more into the plugin and choose in the admin.
 
 | Email transport | State |
@@ -39,7 +39,7 @@ Tried with EmDash 1.8.0 and Astro 7.5.3 on Node, with SQLite. See [what has not 
 | [Resend](packages/resend/README.md) (`packages/resend`) | Written; not yet tried against Resend |
 | Your own | Works: [write one](#writing-an-email-transport) |
 
-Contact services: [Brevo](packages/brevo/README.md) (`packages/brevo`) is written against an interface the plugin does not use yet, so it cannot be chosen. It has not been tried against Brevo and is not published.
+Contact services: [Brevo](packages/brevo/README.md) (`packages/brevo`). It has not been tried against Brevo.
 
 ## Install
 
@@ -342,6 +342,26 @@ The examples and notes below apply to Turso and Postgres alike.
 - **A write that lands after the timeout** (or whose answer is lost) leaves a signup recorded although no email was sent. The visitor sees an error. The record is not marked as sent, so trying again a minute or more later sends the same link. Within that minute it cannot be told from a simultaneous request whose email is on its way, so it is answered "check your email". The attempt counts towards the daily limit.
 - **Backups, export and uninstall** of the external database are yours: EmDash's do not cover it.
 - **Privacy text:** it says the list is in a database connected to for that purpose. The `privacy` option's `dataLocation` and `backupRetention` are about your site's database; say what you have checked about this one with `libsqlSubscriberStore(client, { dataLocation, backupRetention })`, or the same options to `postgresSubscriberStore`. It does not name the company hosting it, which your own policy should.
+
+## Contact service
+
+A contact service can hold the list in place of your database. Your email transport still sends every email.
+
+```ts
+import { brevoContactService } from "@cultpodcasts/emdash-newsletter-brevo";
+
+createNewsletterPlugin(options, { transports, contactService: brevoContactService() });
+```
+
+Fill in its settings in the admin. It cannot be combined with `subscriberStore`.
+
+- **Nothing is given to the service before someone confirms.** What they signed up for travels encrypted in the link. Your database keeps a code calculated from the address and when it was emailed, no address.
+- **Your database still keeps** bounces, complaints and unsubscribes, as codes, and delivery records against the service's id for each person.
+- **Someone already subscribed** who signs up again is asked to confirm, as anyone is: the service is not asked about an unconfirmed address.
+- **A send** goes to those the service lists with proof of consent from before you approved it, each checked again just before their email, and through its list until nobody new is found. Someone added at the service is not sent to.
+- **Erasing** asks the service to delete its contact. Where it will not, or cannot show that it did, the address is blocked there and you are told to delete it in its own screens.
+- **The privacy text** names the service. Add what you have checked with `privacy.contactService` (`location`, `agreement`).
+- **Moving a list is not built,** either way. While your database holds confirmed subscribers, the service is not used: nobody can sign up or confirm, and nothing is sent. Unsubscribing still works. Taking `contactService` out again leaves the list at the service.
 
 ## Record for restores
 

@@ -2,7 +2,7 @@
 
 [Brevo](https://www.brevo.com/) as the holder of the mailing list, for the [EmDash newsletter plugin](https://github.com/cultpodcasts/emdash-newsletter#readme). It manages the list only: an email transport still sends.
 
-**In development. The plugin cannot use it yet, so there is nothing to set up, and it is not published. It has never been run against Brevo.** It implements the plugin's `ContactService` interface ([`contact-service.ts`](../core/src/contact-service.ts)).
+**It has never been run against Brevo.** Pass `brevoContactService()` to the plugin as `contactService` ([how that works](https://github.com/cultpodcasts/emdash-newsletter#contact-service)). Every newsletter needs a list.
 
 ## What it does in Brevo
 

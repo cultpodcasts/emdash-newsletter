@@ -1,8 +1,7 @@
 {
   "name": "@cultpodcasts/emdash-newsletter-brevo",
   "version": "0.0.1",
-  "private": true,
-  "description": "Brevo contact list service for the EmDash newsletter plugin (in development; the plugin cannot use it yet)",
+  "description": "Brevo contact list service for the EmDash newsletter plugin",
   "license": "MIT",
   "type": "module",
   "exports": {

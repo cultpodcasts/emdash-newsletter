@@ -229,9 +229,10 @@ export function brevoContactService(): ContactService {
         description: 'The Brevo list for each newsletter, such as "weekly=3".',
       },
     },
-    checkSettings(settings) {
+    checkSettings(settings, newsletters = []) {
       apiKeyOf(settings);
-      listsOf(settings);
+      const lists = listsOf(settings);
+      for (const newsletter of newsletters) listFor(lists, newsletter);
       attributeOf(settings);
     },
     privacyFacts: () => ({ heldIn: "Our mailing list is held for us by Brevo, a contact management service." }),

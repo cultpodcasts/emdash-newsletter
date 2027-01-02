@@ -1,4 +1,5 @@
 import { getPublicPluginApiRouteHandler, type PublicPluginRuntimeLocals } from "emdash/plugin-utils";
+import { LINK_PATTERN } from "./contact-list.js";
 import { TOKEN_PATTERN } from "./crypto.js";
 import { escapeHtml } from "./messages.js";
 import { PLUGIN_ID } from "./plugin.js";
@@ -9,6 +10,8 @@ const MESSAGES: Record<string, [title: string, text: string]> = {
   confirmed: ["Subscription confirmed", "You are subscribed."],
   "already-confirmed": ["Already confirmed", "You have already confirmed this subscription. There is nothing more to do."],
   "invalid-link": ["Link not valid", "This link has expired or is no longer valid. If you have already pressed Confirm, you were subscribed then. Otherwise sign up again."],
+  "resubscribe-at-service": ["Not subscribed", "Our mailing list service will not add this address again from this website. Please contact us to be subscribed again."],
+  "confirm-failed": ["Not subscribed yet", "Something went wrong. Please open the link from your email again later."],
   "invalid-signup": ["Signup not accepted", "Check the email address and the newsletters chosen, then try again."],
   "rate-limited": ["Too many signups", "Please try again later."],
   unavailable: ["Signup unavailable", "Please try again later."],
@@ -47,6 +50,9 @@ async function ask(
   return undefined;
 }
 
+/** Either kind of confirmation link: to a signup kept here, or one carried in the link. */
+const isConfirmLink = (token: string) => TOKEN_PATTERN.test(token) || LINK_PATTERN.test(token);
+
 /** The button for a signed unsubscribe link, or null if the link is not this site's. */
 async function unsubscribeForm(url: URL, token: string, locals: PublicPluginRuntimeLocals | undefined) {
   // The shape only; the plugin checks the signature. It also keeps the token safe to write into HTML.
@@ -56,9 +62,13 @@ async function unsubscribeForm(url: URL, token: string, locals: PublicPluginRunt
   if (info && info["valid"] !== true) return null;
   // Only what the link they chose names: an email that offers one newsletter has its own link for all.
   const label = match[1] === "_all" ? "all newsletters" : newsletterName(info, "this newsletter");
+  const keptBy = info?.["keptBy"];
+  const after =
+    typeof keptBy === "string"
+      ? `${escapeHtml(keptBy)}, which holds our mailing list, keeps your address, marked as not to be emailed.`
+      : "we delete your details and keep only a coded record so that we do not send you anything unless you sign up again.";
   return (
-    `<p>Press the button to stop these emails. If this leaves you with no newsletters, we delete your details ` +
-    `and keep only a coded record so that we do not send you anything unless you sign up again.</p>` +
+    `<p>Press the button to stop these emails. If this leaves you with no newsletters, ${after}</p>` +
     `<form method="post" action="/_emdash/api/plugins/${PLUGIN_ID}/unsubscribe?token=${token}&amp;from=page">` +
     `<button type="submit">Unsubscribe from ${label}</button></form>`
   );
@@ -75,7 +85,7 @@ export async function GET({ url, locals }: { url: URL; locals?: PublicPluginRunt
   let token = url.searchParams.get("token");
   let result = url.searchParams.get("result") ?? "";
   const unsubscribeToken = url.searchParams.get("unsubscribe");
-  if (token && TOKEN_PATTERN.test(token)) {
+  if (token && isConfirmLink(token)) {
     if ((await ask(url, "token-status", "used-link", { token }, locals))?.["used"] === true) {
       token = null;
       result = "already-confirmed";
@@ -93,7 +103,7 @@ export async function GET({ url, locals }: { url: URL; locals?: PublicPluginRunt
     const [heading, text] = MESSAGES["invalid-unsubscribe"]!;
     title = heading;
     content = `<p>${text}</p>`;
-  } else if (token && TOKEN_PATTERN.test(token)) {
+  } else if (token && isConfirmLink(token)) {
     title = "Confirm your subscription";
     content =
       `<form method="post" action="/_emdash/api/plugins/${PLUGIN_ID}/confirm">` +

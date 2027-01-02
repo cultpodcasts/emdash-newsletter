@@ -2,8 +2,7 @@
  * An outside contact service, such as Brevo, that holds the list. It manages the list only: an email
  * transport (transport.ts) still sends every email, the confirmation included.
  *
- * The plugin does not use this yet: it is what the service packages implement, ahead of the plugin
- * support for them (cultpodcasts/freedomtimes#352). It may change with that.
+ * A site passes one to the plugin as `contactService` (contact-list.ts).
  *
  * What the caller (the plugin) has to do, because a service cannot:
  * - keep signups that are not yet confirmed: nothing is given to the service before confirmation;
@@ -71,8 +70,11 @@ export interface ContactService {
   allowedHosts: string[];
   /** Admin settings fields. Type "secret" for keys. */
   settings: Record<string, SettingField>;
-  /** Throws if a setting is missing or malformed, without calling the service. */
-  checkSettings(settings: ContactServiceContext["settings"]): void;
+  /**
+   * Throws if a setting is missing or malformed, without calling the service. With `newsletters`,
+   * the plugin's newsletter ids, also if any of them is not set up.
+   */
+  checkSettings(settings: ContactServiceContext["settings"], newsletters?: string[]): void;
   /** What the privacy text says of who holds the list. A whole sentence, in the site's voice. */
   privacyFacts(settings: ContactServiceContext["settings"]): { heldIn: string };
   /** null if the service holds nothing for the address. */
@@ -92,7 +94,11 @@ export interface ContactService {
   ): Promise<"unsubscribed" | "unsubscribed-all">;
   /** Blocks an address after a bounce or complaint. An address the service does not hold is not added. */
   suppress(address: string, context: ContactServiceContext): Promise<void>;
-  /** Deletes what the service holds for the address, as far as it allows. */
+  /**
+   * Deletes what the service holds for the address, as far as it allows. Where it cannot, or cannot
+   * tell that it did, the error's name includes "DeletionNotAllowed": the plugin then has the address
+   * blocked and tells the admin.
+   */
   erase(address: string, context: ContactServiceContext): Promise<void>;
   /** One page of those to send a newsletter to. `cursor` is what the page before gave; null at the end. */
   recipients(

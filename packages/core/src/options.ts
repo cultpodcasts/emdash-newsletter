@@ -26,6 +26,15 @@ export interface PrivacyOptions {
   transferSafeguards?: string;
   /** What has been checked about each email service, by transport id. */
   emailServices?: Record<string, EmailServicePrivacy>;
+  /** What has been checked about the contact service that holds the list, if one does. */
+  contactService?: ContactServicePrivacy;
+}
+
+export interface ContactServicePrivacy {
+  /** Completing "… holds this information in …". */
+  location?: string;
+  /** A whole sentence about the agreement the site has with it. */
+  agreement?: string;
 }
 
 export interface EmailServicePrivacy {
@@ -112,8 +121,8 @@ export function resolveOptions(options: NewsletterOptions = {}): ResolvedOptions
   if (!resolved.roundupCollection || !resolved.roundupField) {
     throw new Error("newsletter: roundupCollection and roundupField cannot be empty");
   }
-  const { emailServices = {}, ...own } = resolved.privacy;
-  const facts = [own, ...Object.values(emailServices).map(({ trackingOff, ...words }) => words)];
+  const { emailServices = {}, contactService = {}, ...own } = resolved.privacy;
+  const facts = [own, contactService, ...Object.values(emailServices).map(({ trackingOff, ...words }) => words)];
   if (facts.flatMap((part) => Object.values(part)).some((v) => v !== undefined && (typeof v !== "string" || !v.trim()))) {
     throw new Error("newsletter: privacy facts must be text, or left out");
   }

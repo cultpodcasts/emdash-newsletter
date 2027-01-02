@@ -255,6 +255,14 @@ async function blockers(
   { casl, addressForRoundups, problems }: { casl: boolean; addressForRoundups: boolean; problems: string[] },
 ): Promise<string[]> {
   const reasons = [...problems];
+  if (await config.notMoved?.(ctx)) {
+    reasons.push("This site's storage still holds subscribers, so the contact service is not in use. See the plugin's README.");
+  }
+  try {
+    await (await config.atService?.(ctx))?.ready();
+  } catch {
+    reasons.push("The contact service is not set up. Check its settings.");
+  }
   const mailer = await loadMailer(ctx, config);
   if (!mailer.ok) reasons.push(`Sending is not set up, ${mailer.problem}.`);
   else if (!mailer.transport.newsletters) {
@@ -287,12 +295,28 @@ export async function previewRoundup(ctx: RouteContext, config: SignupConfig, ch
     closed: past ? refusal : null,
     // One already sending or sent needs no reason; one closed by age does.
     blockers: approvable ? await blockers(ctx, config, draft, composed) : past ? [refusal] : [],
-    recipients: await config.store(ctx).count({ status: "active" }),
+    ...(await recipientsOf(ctx, config, draft.newsletter)),
   };
 }
 
+/**
+ * How many a send would go to: every confirmed subscriber, as this site's storage cannot count by
+ * newsletter, or with a contact service those of this newsletter it does not block. Null if it does
+ * not say just now.
+ */
+async function recipientsOf(ctx: RouteContext, config: SignupConfig, newsletter: string) {
+  const service = await config.atService?.(ctx);
+  if (!service) return { recipients: await config.store(ctx).count({ status: "active" }), listedAt: null };
+  try {
+    const { listed, blocked } = await service.counts(newsletter);
+    return { recipients: listed - blocked, listedAt: service.name };
+  } catch {
+    return { recipients: null, listedAt: service.name };
+  }
+}
+
 async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<string, unknown>): Promise<Response> {
-  const { casl, addressForRoundups, draft, message, headers, content, pictures, overflow, problems, approvable, closed, blockers: reasons, recipients } =
+  const { casl, addressForRoundups, draft, message, headers, content, pictures, overflow, problems, approvable, closed, blockers: reasons, recipients, listedAt } =
     await previewRoundup(ctx, config, choice);
   const { articleUrl, postalAddress, contact } = draft;
   const testAddress = await ctx.settings.get<string>("testAddress");
@@ -362,8 +386,12 @@ async function preview(ctx: RouteContext, config: SignupConfig, choice: Record<s
           { label: "From", value: draft.from.name ? `${draft.from.name} <${draft.from.email}>` : draft.from.email || "Not set" },
           // Storage cannot count by newsletter.
           {
-            label: config.options.newsletters.length > 1 ? "Confirmed subscribers, all newsletters" : "Confirmed subscribers",
-            value: String(recipients),
+            label: listedAt
+              ? `Listed at ${listedAt} for this newsletter`
+              : config.options.newsletters.length > 1
+                ? "Confirmed subscribers, all newsletters"
+                : "Confirmed subscribers",
+            value: recipients === null ? "Cannot be counted just now" : String(recipients),
           },
           { label: "Test goes to", value: testAddress || "Not set: add it in the plugin's settings" },
         ],

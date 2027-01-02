@@ -80,7 +80,7 @@ export function mcpRoutes(config: SignupConfig): Record<string, PluginRoute> {
       testAddressSet: await testAddressSet(ctx),
     })),
     "mcp-preview": route(async (ctx, input) => {
-      const { draft, message, content, recipients, status, blockers } = await previewRoundup(ctx, config, input);
+      const { draft, message, content, recipients, listedAt, status, blockers } = await previewRoundup(ctx, config, input);
       return {
         subject: message.subject,
         newsletter: draft.newsletterName,
@@ -90,7 +90,9 @@ export function mcpRoutes(config: SignupConfig): Record<string, PluginRoute> {
         images: content.images,
         videosAndSocialPosts: content.embeds,
         // Storage cannot count by newsletter.
-        confirmedSubscribersAllNewsletters: recipients,
+        ...(listedAt
+          ? { listedAtContactServiceForThisNewsletter: recipients }
+          : { confirmedSubscribersAllNewsletters: recipients }),
         sendStatus: status,
         cannotSendBecause: blockers,
         testAddressSet: await testAddressSet(ctx),

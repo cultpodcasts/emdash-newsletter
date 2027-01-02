@@ -15,9 +15,10 @@
  */
 import type { PluginContext, StorageCollection } from "emdash";
 import { builtinSubscribers } from "./builtin-subscribers.js";
-import type { ContactService, ContactServiceContext } from "./contact-service.js";
+import type { ContactRecipient, ContactService, ContactServiceContext } from "./contact-service.js";
 import { createToken } from "./crypto.js";
 import type { ResolvedOptions } from "./options.js";
+import type { Audience } from "./send.js";
 import { errorName } from "./signup.js";
 import { unavailable, type Held, type SignupDecision, type Stored, type SubscriberProvider } from "./subscriber-provider.js";
 import {
@@ -115,6 +116,8 @@ export interface ContactListContext {
   now: () => number;
   vaults?: Vault[];
   policyVersion?: () => Promise<string | undefined>;
+  /** Applies what the record for restores holds of an address, before anything is done with it. */
+  restore?: (address: string) => Promise<void>;
 }
 
 /** The service's settings, HTTP limited to `allowedHosts`, and a signal that gives up on it. */
@@ -163,7 +166,7 @@ export function contactList(
   service: ContactService,
   options: ResolvedOptions,
   timeoutMs: number,
-  { now, vaults = [], policyVersion }: ContactListContext,
+  { now, vaults = [], policyVersion, restore }: ContactListContext,
 ): SubscriberProvider {
   const { ready, call } = serviceCalls(ctx, service, options, timeoutMs);
   /** Bounces, complaints and unsubscribes known here, and what a restore does to them. */
@@ -250,6 +253,7 @@ export function contactList(
     async signup({ email, newsletters: requested, source }) {
       if (!vaults.length) throw unavailable();
       await ready();
+      await restore?.(email);
       const asOf = now();
       for (let attempt = 0; attempt < 3; attempt++) {
         // A bounce or complaint is for an admin to lift. The service is not asked about anyone who
@@ -327,6 +331,7 @@ export function contactList(
       const { link, id, current } = found;
       if (current?.value.used === link.n) return "already-confirmed";
       if (current?.value.nonce !== link.n) return "invalid-link";
+      await restore?.(link.e);
       // A bounce or complaint since the link was made ends it.
       if ((await local.suppression(link.e)).reported) return "invalid-link";
 
@@ -338,34 +343,31 @@ export function contactList(
           !(link.t <= Math.max(ended?.[newsletter] ?? -1, ended?.[ALL] ?? -1)),
       );
       if (!left.length) return "invalid-link";
-      // What they already have keeps the proof it has, and so its date.
-      const wanted = left.filter(([newsletter]) => !(contact?.newsletters.includes(newsletter) && contact.consent[newsletter]));
-
-      if (wanted.length) {
-        const version = await policyVersion?.();
-        const confirmedAt = new Date(now()).toISOString();
-        const consent: Record<string, Consent> = Object.fromEntries(
-          wanted.map(([newsletter, source]) => [
-            newsletter,
-            {
-              requestedAt: new Date(link.t).toISOString(),
-              confirmedAt,
-              textVersion: link.v,
-              source,
-              ...(version ? { policyVersion: version } : {}),
-            },
-          ]),
-        );
-        const context = await ready();
-        try {
-          await service.activate(link.e, consent, context);
-        } catch (error) {
-          ctx.log.error("newsletter contact service did not subscribe them", { error: errorName(error) });
-          // Only the person holding the emailed link is told, so the signup form says nothing.
-          return (error as { resubscribeAtService?: unknown } | null)?.resubscribeAtService === true
-            ? "resubscribe-at-service"
-            : "confirm-failed";
-        }
+      const version = await policyVersion?.();
+      const confirmedAt = new Date(now()).toISOString();
+      const consent: Record<string, Consent> = Object.fromEntries(
+        left.map(([newsletter, source]) => [
+          newsletter,
+          // What they already have keeps the proof it has, and so its date. It is still asked for, as
+          // an earlier attempt may have stopped part way.
+          (contact?.newsletters.includes(newsletter) && contact.consent[newsletter]) || {
+            requestedAt: new Date(link.t).toISOString(),
+            confirmedAt,
+            textVersion: link.v,
+            source,
+            ...(version ? { policyVersion: version } : {}),
+          },
+        ]),
+      );
+      const context = await ready();
+      try {
+        await service.activate(link.e, consent, context);
+      } catch (error) {
+        ctx.log.error("newsletter contact service did not subscribe them", { error: errorName(error) });
+        // Only the person holding the emailed link is told, so the signup form says nothing.
+        return (error as { resubscribeAtService?: unknown } | null)?.resubscribeAtService === true
+          ? "resubscribe-at-service"
+          : "confirm-failed";
       }
       await clearUnsubscribe(link.e);
       const { unsent, ...record } = current.value;
@@ -477,8 +479,81 @@ export function contactList(
   };
 }
 
-/** Deletes the signup records of an address, for an erasure. Suppressions are kept. */
-export async function eraseSignups(ctx: PluginContext, vaults: Vault[], address: string): Promise<void> {
-  const ids = await Promise.all(vaults.map((vault) => vault.idFor(address)));
-  await signupsOf(ctx).deleteMany(ids);
+/** What the send, the admin's pages and an erasure need of the service beyond the list itself. */
+export interface AtService {
+  name: string;
+  /** Throws {@link unavailable} if its settings are not all there. */
+  ready(): Promise<void>;
+  /** How many it has for a newsletter, and how many of those it blocks. */
+  counts(newsletter: string): Promise<{ listed: number; blocked: number }>;
+  /**
+   * For an erasure: deletes what this site and the service hold, bar suppressions. "blocked" where the
+   * service cannot show that it deleted the contact, which is then blocked if it can be found.
+   */
+  erase(address: string, vaults: Vault[]): Promise<"deleted" | "blocked">;
+  /** For one run of a send. */
+  audience(vaults: Vault[], restore: (address: string) => Promise<void>): Audience;
+}
+
+export function atService(
+  ctx: PluginContext,
+  service: ContactService,
+  options: ResolvedOptions,
+  timeoutMs: number,
+  now: () => number,
+): AtService {
+  const { ready, call } = serviceCalls(ctx, service, options, timeoutMs);
+  return {
+    name: service.name,
+    async ready() {
+      await ready();
+    },
+    counts: (newsletter) => call((context) => service.counts(newsletter, context)),
+    async erase(address, vaults) {
+      const ids = await Promise.all(vaults.map((vault) => vault.idFor(address)));
+      await signupsOf(ctx).deleteMany(ids);
+      return call(async (context) => {
+        try {
+          await service.erase(address, context);
+          return "deleted";
+        } catch (error) {
+          if (!errorName(error).includes("DeletionNotAllowed")) throw error;
+          await service.suppress(address, context);
+          return "blocked";
+        }
+      });
+    },
+    audience(vaults, restore) {
+      const local = builtinSubscribers(storeFor(ctx), options, { now, vaults });
+      /** Those of the page just read, by reference. */
+      let listed = new Map<string, ContactRecipient>();
+      return {
+        async page(after, limit, { approved, approvedAt }) {
+          const page = await call((context) =>
+            service.recipients(approved.newsletter, { limit, ...(after ? { cursor: after } : {}) }, context),
+          );
+          // Only who had confirmed when it was approved. One with no proof of consent is not sent to.
+          const due = page.items.filter(({ consent }) => consent && consent.confirmedAt <= approvedAt);
+          listed = new Map(due.map((one) => [one.reference, one]));
+          return { ids: [...listed.keys()], next: page.cursor };
+        },
+        async recipient(reference, { approved, approvedAt }) {
+          const { address } = listed.get(reference)!;
+          await restore(address);
+          const standing = await local.suppression(address);
+          if (standing.reported || standing.unsubscribed) return null;
+          // Asked now, as their lists can be behind what they hold about one person.
+          const contact = await call((context) => service.find(address, context));
+          const consent = contact?.consent[approved.newsletter];
+          const due =
+            contact?.reference === reference &&
+            !contact.blocked &&
+            contact.newsletters.includes(approved.newsletter) &&
+            consent !== undefined &&
+            consent.confirmedAt <= approvedAt;
+          return due ? address : null;
+        },
+      };
+    },
+  };
 }

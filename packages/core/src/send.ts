@@ -29,7 +29,7 @@ import { sha256 } from "./crypto.js";
 import { dropPictures, keepPictures, keptAttachments, unusedBy, type AttachedPicture, type LoadedPicture } from "./pictures.js";
 import type { EmailAttachment } from "./transport.js";
 import type { DeliveryRecords } from "./delivery-records.js";
-import { applyTo } from "./restore-record.js";
+import { applyTo, applyToAddress } from "./restore-record.js";
 import { roundupMessage } from "./roundup-message.js";
 import { errorName, loadMailer, type SignupConfig } from "./signup.js";
 import type { Subscriber, SubscriberDocument } from "./subscribers.js";
@@ -112,6 +112,8 @@ export interface Send {
    * reference to the position kept there, as the position itself names a subscriber.
    */
   cursor: string | null;
+  /** With a contact service: this pass of its list has sent something, so another is needed. */
+  fresh?: boolean;
   /** Set when delivery records of this send are in a separate subscriber database. */
   recordsApart?: true;
   leaseUntil: number;
@@ -347,6 +349,14 @@ function isDue(record: SubscriberDocument | null, { approved, approvedAt }: Send
   return !!consent && consent.confirmedAt <= approvedAt;
 }
 
+/** Who a send goes to, where a contact service holds the list (contact-list.ts). */
+export interface Audience {
+  /** One page of those owed it. `next` is where the following one starts; null at the end. */
+  page(after: string | null, limit: number, send: Send): Promise<{ ids: string[]; next: string | null }>;
+  /** The address of one of the page just read, or null if they are no longer owed it. */
+  recipient(id: string, send: Send): Promise<string | null>;
+}
+
 export interface Batch {
   sent: number;
   failed: number;
@@ -372,6 +382,7 @@ async function sendPage(
   ids: string[],
   records: DeliveryRecords,
   attachments: EmailAttachment[],
+  audience: Audience | null,
 ): Promise<Outcome> {
   const subscribers = config.store(ctx);
   const { deliveries } = records;
@@ -403,41 +414,52 @@ async function sendPage(
     const release = () => deliveries.compareAndDelete(key, claim.revision);
 
     // Read now, not when the page was listed, so that a cancel or an unsubscribe counts at once.
-    let record: SubscriberDocument | null;
+    let record: SubscriberDocument | null = null;
+    let listed: string | null = null;
     let cancelled: boolean;
     try {
       const latest = await sendsOf(ctx).get(id);
       // Cancelled, even if approved again since: this run's copy is no longer the one to send.
       cancelled = latest?.status !== "sending" || latest.approvedAt !== send.approvedAt;
-      record = (await subscribers.getVersioned(subscriber))?.value ?? null;
+      if (!audience) record = (await subscribers.getVersioned(subscriber))?.value ?? null;
+      else if (!cancelled) listed = await audience.recipient(subscriber, send);
     } catch (error) {
       // Nothing has been sent, so this recipient must not be left claimed.
       await release();
-      throw error;
+      if (!audience) throw error;
+      return { ...outcome, problem: `the contact service could not be asked (${errorName(error)})` };
     }
     if (cancelled) {
       await release();
       return outcome;
     }
-    if (!isDue(record, send)) {
-      await release();
-      continue;
-    }
-    const vault = mailer.vaults.find(({ keyId }) => keyId === record.keyId);
-    if (!vault) {
-      await release();
-      return { ...outcome, pause: true, problem: "an encryption key that subscribers were stored under is missing" };
-    }
     // Apart from the send: after an error here nothing has left, so nobody is recorded as failed.
     let email: string;
-    try {
-      email = await vault.open(record.email, subscriber);
-    } catch (error) {
-      ctx.log.error("newsletter subscriber record could not be read", { error: errorName(error) });
-      await release();
-      // Only this record may be bad, so the others still go.
-      outcome.unread = true;
-      continue;
+    if (audience) {
+      if (listed === null) {
+        await release();
+        continue;
+      }
+      email = listed;
+    } else {
+      if (!isDue(record, send)) {
+        await release();
+        continue;
+      }
+      const vault = mailer.vaults.find(({ keyId }) => keyId === record.keyId);
+      if (!vault) {
+        await release();
+        return { ...outcome, pause: true, problem: "an encryption key that subscribers were stored under is missing" };
+      }
+      try {
+        email = await vault.open(record.email, subscriber);
+      } catch (error) {
+        ctx.log.error("newsletter subscriber record could not be read", { error: errorName(error) });
+        await release();
+        // Only this record may be bad, so the others still go.
+        outcome.unread = true;
+        continue;
+      }
     }
     let prepared: Awaited<ReturnType<typeof render>>;
     try {
@@ -715,6 +737,8 @@ export async function runSend(
       status: "paused",
       leaseUntil: 0,
       problem,
+      // What that run sent is not known, so the list is gone through again.
+      ...(config.atService ? { fresh: true } : {}),
     });
     return paused.applied ? { sent: 0, failed: 0 } : null;
   }
@@ -766,40 +790,57 @@ export async function runSend(
     return { sent: 0, failed: 0 };
   }
 
-  let page;
+  if (await config.notMoved?.(ctx)) {
+    await finish(stalled("the list is still in this site's storage, so the contact service is not in use"));
+    return { sent: 0, failed: 0 };
+  }
+  const service = await config.atService?.(ctx);
+  const audience =
+    service?.audience(mailer.vaults, (address) => applyToAddress(ctx, config, mailer.vaults, address)) ?? null;
+  let ids: string[];
+  /** Where the page after this one starts; null at the end of the list. */
+  let after: string | null;
   try {
     const from = await records.position(send.cursor);
-    page = await config.store(ctx).query({
-      where: { status: "active" },
-      limit: config.options.sendBatchSize,
-      ...(from ? { cursor: from } : {}),
-    });
+    if (audience) {
+      ({ ids, next: after } = await audience.page(from ?? null, config.options.sendBatchSize, send));
+    } else {
+      const page = await config.store(ctx).query({
+        where: { status: "active" },
+        limit: config.options.sendBatchSize,
+        ...(from ? { cursor: from } : {}),
+      });
+      // The page only says whom to look at; a subscriber is not due unless they were then too.
+      ids = page.items.filter(({ data }) => isDue(data, send)).map((item) => item.id);
+      after = page.hasMore ? page.cursor! : null;
+    }
   } catch (error) {
     const name = errorName(error);
     ctx.log.error("newsletter subscriber list could not be read", { error: name });
     await finish(stalled(`the subscriber list could not be read (${name})`));
     return { sent: 0, failed: 0 };
   }
-  // The page only says whom to look at; a subscriber is not due unless they were then too.
-  const ids = page.items.filter(({ data }) => isDue(data, send)).map((item) => item.id);
   // Whoever the record of unsubscribes and erasures names is taken off first, as the list may have
-  // been restored from before.
+  // been restored from before. A contact service's are looked at one at a time, by address.
   try {
-    await applyTo(ctx, config, ids);
+    if (!audience) await applyTo(ctx, config, ids);
   } catch (error) {
     const name = errorName(error);
     ctx.log.error("newsletter restore record could not be applied", { error: name });
     await finish(stalled(`the record of unsubscribes could not be applied (${name})`));
     return { sent: 0, failed: 0 };
   }
-  const outcome = await sendPage(ctx, config, id, send, mailer, ids, records, attachments);
+  const outcome = await sendPage(ctx, config, id, send, mailer, ids, records, attachments, audience);
   const progress = outcome.sent + outcome.failed > 0;
   const unread = !!send.unread || outcome.unread;
-  const listEnd = outcome.complete && !page.hasMore;
+  const listEnd = outcome.complete && after === null;
+  // A contact service's list can change between pages, so it is gone through until nobody is new.
+  const again = !!audience && listEnd && (!!send.fresh || progress);
+  const done = listEnd && !unread && !again;
   let next = send.cursor;
   if (outcome.complete) {
     try {
-      next = await records.savePosition(page.cursor ?? null);
+      next = await records.savePosition(after);
     } catch (error) {
       // The page is looked at again, where the claims on it stop a second copy.
       outcome.problem = `the place in the list could not be saved (${errorName(error)})`;
@@ -813,7 +854,8 @@ export async function runSend(
     ...(!progress && outcome.problem ? stalled(outcome.problem) : {}),
     ...(outcome.pause ? { status: "paused" } : {}),
     cursor: next,
-    ...(listEnd && !unread ? finishedNow(config.now()) : {}),
+    ...(audience ? { fresh: again ? false : !!send.fresh || progress } : {}),
+    ...(done ? finishedNow(config.now()) : {}),
     // Not "sent": whoever could not be read has no claim, so another pass of the list tries them.
     ...(listEnd && unread
       ? {
@@ -829,7 +871,7 @@ export async function runSend(
   // Whichever of the two the send does not hold.
   const held = finished.applied ? (listEnd && unread ? null : next) : send.cursor;
   for (const saved of new Set([send.cursor, next])) if (saved !== held) await records.dropPosition(saved);
-  if (listEnd && !unread && finished.applied) {
+  if (done && finished.applied) {
     await deleteCutRecords(ctx, records, id);
     await dropPictures(ctx, id, approved.pictures);
   }

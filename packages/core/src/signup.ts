@@ -3,6 +3,7 @@ import { alreadySubscribedMessage, confirmationMessage, type MessageBody, type M
 import type { ResolvedOptions } from "./options.js";
 import type { DeliveryRecords } from "./delivery-records.js";
 import type { PictureResizer } from "./pictures.js";
+import type { AtService } from "./contact-list.js";
 import { forgetDeliveries } from "./person.js";
 import { currentPolicy } from "./privacy-policy.js";
 import { recordUnsubscribe, type RestoreRecord } from "./restore-record.js";
@@ -31,6 +32,10 @@ export interface SignupConfig {
   restoreRecord?: RestoreRecord;
   /** Makes the smaller copies of pictures too large together for one email (pictures.ts). */
   resizePicture?: PictureResizer;
+  /** Set while a contact service holds the list; null otherwise. */
+  atService?: (ctx: PluginContext) => Promise<AtService | null>;
+  /** True while a contact service is given and this site's storage still holds the list. */
+  notMoved?: (ctx: PluginContext) => Promise<boolean>;
   /** What the privacy text says of who holds the list. */
   subscriberFacts: (ctx: PluginContext) => Promise<SubscriberFacts>;
   /** Who holds the list. `request` replaces the clock and gives the keys that signup needs. */
@@ -163,6 +168,13 @@ async function createMailer(ctx: RouteContext, config: SignupConfig) {
     ctx.log.error(`signup unavailable, ${mailer.problem}`, mailer.error ? { error: mailer.error } : undefined);
     throw unavailable();
   }
+  if (await config.notMoved?.(ctx)) {
+    ctx.log.error(
+      "signup unavailable, this site's storage still holds subscribers, so the contact service is not in use. See the plugin's README",
+    );
+    throw unavailable();
+  }
+  await (await config.atService?.(ctx))?.ready();
   // No consent is asked for without saying who is asking.
   const { casl, sender, missing } = await loadSender(ctx);
   if (missing.length) {

@@ -104,6 +104,7 @@ test("every package is released", () => {
       "@cultpodcasts/emdash-newsletter-postmark",
       "@cultpodcasts/emdash-newsletter-resend",
       "@cultpodcasts/emdash-newsletter-sql",
+      "@cultpodcasts/emdash-newsletter-brevo",
     ],
   );
 });
