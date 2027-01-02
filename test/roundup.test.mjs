@@ -668,6 +668,28 @@ test("originals past what is held at once are read again to be made smaller", as
   assert.deepEqual(reads.slice(0, 8), ["p0", "p1", "p2", "p3", "p4", "p5", "p5", "p5"]);
 });
 
+test("where a smaller size cannot be had part way, the copy already made stands", async () => {
+  const away = outside();
+  const blocks = [words];
+  for (let i = 0; i < 6; i++) {
+    away.put(`p${i}`, jpeg(`${i}.`.padEnd(2_500_000, "x")));
+    blocks.push({ _type: "image", _key: `k${i}`, asset: { _ref: `p${i}`, url: `${FILE}/p${i}.jpg` }, alt: `Photo ${i}` });
+  }
+  const { resizePicture } = resizer();
+  // The last picture has its first copy made, which does not fit, and then no smaller one.
+  const failing = async (picture, to) => {
+    if (to.width === 568 && Buffer.from(picture.bytes).includes("5.x")) throw new Error("no");
+    return resizePicture(picture, to);
+  };
+  const s = await site({ ...away, body: blocks, resizePicture: async (p, to) => failing(p, to) });
+  const response = await s.preview();
+  assert.ok(s.buttons(response).some((b) => b.action_id === "approve"), banners(response));
+  await s.sendTest();
+  const { attachments } = s.fake.sent[0].message;
+  assert.equal(attachments.length, 6);
+  assert.ok(sizeOf(attachments[5]) > 1_000_000 && sizeOf(attachments[5]) <= 2_000_000, String(sizeOf(attachments[5])));
+});
+
 test("without a resizer, the pictures past the limit are loaded from the website", async () => {
   const s = await site(week());
   assert.match(banners(await s.preview()), /Loaded from your website when the email is opened: \d+\./);

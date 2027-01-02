@@ -169,17 +169,26 @@ async function smaller(
 
 /**
  * Which pictures an email takes: each, in turn, that is not too large and still fits with those taken
- * before. Only those keep their contents, so that no more than one email's worth is held.
+ * before. Only those keep their contents, and smaller copies not taken up to `MAX_HELD_BYTES`, one of
+ * which stands if the next size cannot be had. One whose contents were let go is not taken, or counted.
  */
 function taking() {
   let total = 0;
+  let spare = 0;
   let all = true;
   return {
     take(picture: LoadedPicture): LoadedPicture & { taken: boolean } {
-      const taken = picture.size <= MAX_PICTURE_BYTES && total + picture.size <= MAX_PICTURES_BYTES;
+      const taken = !!picture.content && picture.size <= MAX_PICTURE_BYTES && total + picture.size <= MAX_PICTURES_BYTES;
+      let keep = taken;
       if (taken) total += picture.size;
-      else all = false;
-      return { ...picture, content: taken ? picture.content : "", taken };
+      else {
+        all = false;
+        if (picture.resized && picture.size <= MAX_PICTURE_BYTES && spare + picture.size <= MAX_HELD_BYTES) {
+          spare += picture.size;
+          keep = true;
+        }
+      }
+      return { ...picture, content: keep ? picture.content : "", taken };
     },
     /** Whether every one so far was taken. */
     all: () => all,
@@ -241,8 +250,8 @@ export async function readPictures(ctx: PluginContext, sources: PictureSource[],
         // Gone or replaced since it was first read: what was made of it then stands.
         const same = typeof original !== "string" && original.hash === hash;
         const made = same ? await smaller(ctx, resize, original, size) : null;
-        // Where no smaller copy can be had: the one before, or the file if its contents were let go.
-        next.push(choice.take(made ?? (before.content || !same ? before : attachment(original))));
+        // Where no smaller copy can be had: the copy made before, or else the file, read again.
+        next.push(choice.take(made ?? (before.resized || before.content || !same ? before : attachment(original))));
         // Let go as soon as it is replaced.
         chosen[i] = { ...before, content: "" };
       }
