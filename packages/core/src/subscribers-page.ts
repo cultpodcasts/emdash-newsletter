@@ -140,7 +140,7 @@ function whereItIs({ at, both, move }: MoveStatus): Block[] {
   }
   return [
     said(
-      `The list is in ${PLACES[at]}; every record was copied and checked. The old copy, ${move.copies} records, is still in ${PLACES[to]} and is not used.`,
+      `The list is in ${PLACES[at]}; every record was copied and checked. The old copy, ${move.copies} records, is still in ${PLACES[to]}: keep it reachable, and do not restore it, until it is deleted.`,
     ),
     button(
       "delete-old-copy",

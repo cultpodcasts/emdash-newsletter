@@ -3,6 +3,7 @@ import { alreadySubscribedMessage, confirmationMessage, type MessageBody, type M
 import type { ResolvedOptions } from "./options.js";
 import type { DeliveryRecords } from "./delivery-records.js";
 import type { externalList } from "./external-store.js";
+import type { PictureResizer } from "./pictures.js";
 import { forgetDeliveries } from "./person.js";
 import { currentPolicy } from "./privacy-policy.js";
 import { recordUnsubscribe, type RestoreRecord } from "./restore-record.js";
@@ -31,6 +32,8 @@ export interface SignupConfig {
   records: (ctx: PluginContext) => DeliveryRecords;
   /** Where unsubscribes and erasures are also recorded, for restores (restore-record.ts). */
   restoreRecord?: RestoreRecord;
+  /** Makes the smaller copies of pictures too large together for one email (pictures.ts). */
+  resizePicture?: PictureResizer;
   /** What the privacy text says of who holds the list. */
   subscriberFacts: (ctx: PluginContext) => Promise<SubscriberFacts>;
   /** Who holds the list. `request` replaces the clock and gives the keys that signup needs. */
@@ -55,7 +58,10 @@ export interface SignupRequest {
 
 export const PURGE_TASK = "purge-unconfirmed";
 /** Every quarter of an hour; see PURGE_EVERY_MS. */
-const PURGE_SCHEDULE = "*/15 * * * *";
+const PURGE_MINUTES = 15;
+const PURGE_SCHEDULE = `*/${PURGE_MINUTES} * * * *`;
+/** Whether the purge is due in this minute, so that other work can keep out of its way. */
+export const isPurgeMinute = (now: number) => new Date(now).getUTCMinutes() % PURGE_MINUTES === 0;
 /** The most a signup request spends on the backstop purge. */
 const REQUEST_PURGE_BUDGET_MS = 2_000;
 

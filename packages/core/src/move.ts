@@ -202,7 +202,11 @@ export function across(from: SubscriberStore, to: SubscriberStore, moving: boole
     async query(options: Query = {}) {
       const { cursor, ...rest } = options;
       if (!moving) {
-        const page = await from.query(options);
+        // A place saved while a move was on may outlast it, such as by a send part done. One after "t:"
+        // is a place in what is now the list; one after "f:" was in the database since deleted, so the
+        // list is read again from the start, where delivery records keep anyone from a second email.
+        const place = cursor?.startsWith("t:") ? cursor.slice(2) : cursor?.startsWith("f:") ? "" : cursor;
+        const page = await from.query({ ...rest, ...(place ? { cursor: place } : {}) });
         return { ...page, items: records(page) };
       }
       if (!cursor?.startsWith("t:")) {
@@ -262,7 +266,17 @@ export async function moveBatch(
   const checked = page.hasMore ? page.cursor : undefined;
   const { checked: _, ...rest } = move;
   await writeListState(ctx, current.revision, { ...current.value, move: { ...rest, ...(checked ? { checked } : {}) } });
-  return checked ? "working" : "done";
+  if (checked) return "working";
+  // Totals too. Every record marked as gone has a document there, if only of its removal since. The
+  // old database is counted first, as the new one only gains documents while the move is on.
+  const gone = await from.count(whereStatus("moved"));
+  const there = await to.count(whereStatus({ in: [...LIVE, "removed"] }));
+  if (there >= gone) return "done";
+  ctx.log.error("newsletter: the new database holds fewer records than were copied, so the move is not finished", {
+    copied: gone,
+    held: there,
+  });
+  return "working";
 }
 
 /** Deletes up to `limit` documents of these statuses, which are all markers. True if none is left. */

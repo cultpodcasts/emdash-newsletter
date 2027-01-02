@@ -130,6 +130,8 @@ export interface PurgeLimits {
   budgetMs: number;
   /** Bounds the work further when it is done as part of a request. */
   maxBatches?: number;
+  /** How many records one run changes at most. */
+  maxRecords?: number;
 }
 
 /** What the privacy text says about who holds the list (privacy-policy.ts). */

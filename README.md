@@ -347,7 +347,7 @@ The examples and notes below apply to Turso and Postgres alike.
 - **Move the list to …** starts it. The send task then copies `sendBatchSize` records a run (5 by default, so about 300 an hour), checks each copy, and takes it as moved no sooner than two minutes after the start. **Move some now** does a batch at once. The move sends no email.
 - **Meanwhile** signups, confirmations, unsubscribes and bounce and complaint reports work: a record not yet copied is changed where it is, a copied or new one in the new database. **No newsletter is sent** until the list and its delivery records have moved; an unfinished send then starts the list again, and nobody is sent it twice. The admin's list is in two parts, and **Erase their data** and **Show their data** say to try later.
 - **What arrives:** every record as it was, addresses still encrypted under the same keys, with its proof of consent, and who unsubscribed, bounced or complained. Delivery records follow once the list has moved.
-- **The old copy is kept until you press Delete the old copy.** It is not used. Someone who unsubscribes from everything or is erased meanwhile is cut down there too; anything else in it stays as it was. Delete it once you are satisfied, and remember that database backups still hold it.
+- **The old copy is kept until you press Delete the old copy.** Nothing is written to it for new signups, but it is still read first on every lookup and count: keep its database reachable, or signups, confirmations and unsubscribes fail, and do not restore it from a backup while it is kept, as its records would then count again. Someone who unsubscribes from everything or is erased meanwhile is cut down there too; anything else in it stays as it was. Delete it once you are satisfied, and remember that database backups still hold it.
 - A move cannot be cancelled. To go back, delete the old copy and move the list again.
 - **Do not restore either database, or take `subscriberStore` away, during a move.** If the database being moved to cannot be reached, signups and the unsubscribes of copied records fail until it can.
 
@@ -400,7 +400,7 @@ Signups and confirmations made after the restore point are lost. A contact servi
 In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest published posts and a newsletter, then **Preview**. **Send test email** sends it, with `[Test]` before the subject, to the **Test address** setting and nowhere else. **Approve and send to subscribers** is described [below](#approval-and-sending).
 
 - The email is HTML with a plain-text version. The title is the subject. It links to the article, has a fluid layout up to 600px and colours for dark mode.
-- Carried over: paragraphs, headings, lists, quotes, links, code, dividers and [images](#images-in-the-round-up). Embeds and other blocks stay on the website, with a note in the email; the preview names them.
+- Carried over: paragraphs, headings, lists, quotes, links, code, dividers, [images](#images-in-the-round-up) and [videos and social posts](#videos-and-social-posts-in-the-round-up). Other blocks stay on the website, with a note in the email; the preview names them.
 - Both versions carry links to unsubscribe from that newsletter and from all, and the [one-click headers](#unsubscribing) on https sites. In a send each subscriber gets their own; in a test the links open the real page, but the buttons change nothing.
 - The preview shows the plain text. To see the HTML, send a test: the admin cannot show it.
 - The page is for users who can manage plugins (admins). EmDash requires its CSRF header on it. **An API token with the `admin` scope can also call it, including to approve a real send**, so give that scope only to what you would let email your subscribers. It shows counts, never subscribers.
@@ -410,8 +410,33 @@ In the admin, open **Plugins**, then **Round-up**. Choose one of the 20 latest p
 
 - Image and gallery blocks in the post's text are shown with their alt text (the block's, or else the file's), caption and link. One with a stored width is no wider than the email; one without is given no width, so it is never stretched, but a mail program that ignores `max-width` shows a large one at full size. The plain-text version says `[Image: alt text]` and the caption. A post with images and no text is still refused.
 - **Only the website's own picture files** (JPEG, PNG, GIF, WebP, AVIF, by the file name), over https, without a query string. Images on other sites, SVGs, other paths and blocks that give no file address are left out, with the note. So the site URL must be https, and the files must be readable without signing in (EmDash's media file route is public).
-- **They are linked, not attached.** The mail program loads each from the website, at the same address for every reader. Approval fixes which files the email shows, so editing the post afterwards changes nothing. But **a file deleted or replaced in the media library also changes in emails already sent or still to go**; a deleted one shows its alt text.
-- Images are sent as stored, not resized. Some mail programs do not show WebP or AVIF, and many ask before loading any picture.
+- **They are attached to each email**, not linked (save those [too large together](#large-pictures)), so a sent email keeps each picture as approved, and showing it fetches nothing from your website. Approval is bound to the files' contents: replace one after the preview and you are asked to preview again. **A picture cannot be taken out of an email once it is sent**, which matters for photos of people.
+- **Metadata is removed** from the attached copy: where and when a photo was taken, the camera, names and comments. Colour profiles, and which way up a JPEG is, are kept. Alt text and captions are part of the email's text.
+- **What can be attached:** JPEG, PNG, GIF and WebP from your media library, up to 2 MB a file and 5 MB an email ([what happens past that](#large-pictures)). An image block that names no media library item (only a file address), an AVIF file and the like cannot be: the preview says so, the email cannot be approved, and a test shows the note in its place. So does a file over 2 MB that cannot be made smaller. Some mail programs do not show WebP.
+- **Messages are much larger** than with linked pictures, which can affect what your email service charges and how fast it sends.
+- A send keeps a copy of its pictures in the plugin's storage until it finishes, or can no longer be approved again.
+
+#### Large pictures
+
+Where the pictures are more than an email holds, **smaller copies** are attached, if your site gives the plugin a way to make them: `resizePicture`, beside your transports. On Cloudflare, with an [Images binding](https://developers.cloudflare.com/images/transform-images/bindings/) (`"images": { "binding": "IMAGES" }` in your Wrangler configuration; transformations may be billed):
+
+```ts
+import { env } from "cloudflare:workers";
+import { cloudflareImagesResizer, createNewsletterPlugin } from "@cultpodcasts/emdash-newsletter";
+
+createNewsletterPlugin(options, { transports, resizePicture: cloudflareImagesResizer(env.IMAGES) });
+```
+
+**Not tried against Cloudflare**, only a stand-in in the tests. Elsewhere, give a function of the same shape (`PictureResizer`). Copies no wider than 1136 pixels are tried first, then 568 at lower quality; a GIF is left as it is. Originals up to 10 MB are read. Only the attached copy is changed, not your library. A preview makes the copies afresh, up to three for each picture, and one request does all of it, so mind your host's limits on a post with very many.
+
+**With no resizer**, or where smaller copies are still too much, the pictures that fit are attached and the rest are **loaded from your website** when the email is opened, as the preview says. Those tell your web server of the opening, and change or go if the file does.
+
+### Videos and social posts in the round-up
+
+- A video (YouTube, Vimeo or your own) or a social post (X, Bluesky, Mastodon) shows as a picture that links to the article, with its name under it, such as `Video on YouTube: A title`. Link previews, gists, audio and other embeds stay on the website, with the note.
+- **The picture is the website's own**, attached as other pictures are. A block's holding picture (`poster`) is used if it is one of the site's files and names its media library item (a file address alone is not enough). Otherwise the thumbnail of a YouTube or Vimeo video, or the first picture of a Bluesky post, is copied into your media library when the email is previewed, tested or approved, so that opening the email tells that host nothing. It is copied once and used again, and again if you delete it. Bluesky posts that their author or a label hides from signed-out readers are not copied, and Bluesky is asked again at each preview, test and approval: a picture since hidden or deleted is removed from your library (an email already approved keeps it). At most 20 pictures are copied for one post, and one that could not be had is not asked for again for an hour.
+- **Where there is no picture to copy** (X, Mastodon, a video of your own without a `poster`, a copy that failed, or a picture too large or not readable), the email has only the name, as a link to the article.
+- For this the plugin declares `media:write`, `media:bytes:read` (to attach pictures) and may reach `i.ytimg.com`, `vimeo.com`, `i.vimeocdn.com`, `public.api.bsky.app`, `cdn.bsky.app` and `video.bsky.app` from your server. Only the address of the embed is sent to them. Your site needs media storage, and you are responsible for having the right to show the pictures.
 
 ### Approval and sending
 
@@ -479,7 +504,7 @@ An agent can prepare, preview and test-send a round-up through EmDash's MCP serv
 | Tool | Arguments | What it does |
 |------|-----------|--------------|
 | `emdash-newsletter__roundup_prepare` | none | Lists the 20 latest published posts and the newsletters, and whether a test address is set. |
-| `emdash-newsletter__roundup_preview` | `post`, `newsletter` | The subject, sender and plain text, the number of images and of those without alt text, the blocks left out, the number of confirmed subscribers, the status of any send already approved, and why it cannot be sent yet. |
+| `emdash-newsletter__roundup_preview` | `post`, `newsletter` | The subject, sender and plain text, the number of images and of those without alt text, how videos and social posts show, the blocks left out, the number of confirmed subscribers, the status of any send already approved, and why it cannot be sent yet. |
 | `emdash-newsletter__roundup_test_send` | `post`, `newsletter` | Sends a test to the **Test address** setting and nowhere else. At most 10 an hour, counting failed attempts, for all tokens together. |
 
 1. An admin switches them on: **Plugins**, then the newsletter plugin, then **Enable plugin MCP tools**. If an upgrade changes the tools, they stop being offered until you switch them off and on again.
@@ -508,7 +533,7 @@ Unsubscribing also deletes the person's [delivery records](#privacy-behaviour) f
 | Cancelled more than 30 days ago | Deleted once the send task has marked the send as never to be approved again; until then as above |
 | An email that may be on its way | Left, and dealt with by a later run of the send task |
 
-The unsubscribe is recorded first and does not depend on this. The request itself reads every send, looks for a record in each except those whose records [have been deleted by age](#after-30-days), and changes at most 10 records; the rest, and whatever failed, is queued for the send task (`* * * * *`). That task works through the queue only in runs that find no send to work, so **while a send is going out it waits until the send finishes or pauses**, and takes a long history 50 sends at a time. EmDash may run it in the same invocation as the purge, so on a host with a low query limit a run can still fail; what failed is tried again an hour later. Where the task does not run (no Cron Trigger, see [batches and limits](#batches-and-limits)), what is left stays. Records of people who unsubscribed before this was added are not looked for; [erasing](#one-persons-data) removes them. Nor does an unsubscribe look for a record that a restored database backup brought back to a send whose records had been deleted by age; the send task [deletes those again](#after-30-days).
+The unsubscribe is recorded first and does not depend on this. The request itself finds that person's records by the keyed hash each holds, reading only those and the sends they are of, and changes at most 10 records; the rest, and whatever failed, is queued for the send task (`* * * * *`). That task works through the queue only in runs that find no send to work, so **while a send is going out it waits until the send finishes or pauses**. EmDash may run it in the same invocation as the purge, so on a host with a low query limit a run can still fail; what failed is tried again an hour later. Where the task does not run (no Cron Trigger, see [batches and limits](#batches-and-limits)), what is left stays. Records of people who unsubscribed before this was added are not looked for; [erasing](#one-persons-data) removes them.
 
 ### After 30 days
 
@@ -618,7 +643,7 @@ Plugin storage, where the list is, is left out of EmDash's backups, exports and 
 
 ## Scheduled purge
 
-A signup that is never confirmed is deleted within 7 days, and usually sooner once its link has expired. The hash of a used token is removed once its link has expired. An EmDash plugin task does both every 15 minutes, working for at most 20 seconds and leaving any rest to the next run; used-token hashes come last. The task is created by the first signup.
+A signup that is never confirmed is deleted within 7 days, and usually sooner once its link has expired. The hash of a used token is removed once its link has expired. An EmDash plugin task does both every 15 minutes, changing at most 10 records a run (about 960 a day), working for at most 20 seconds, and leaving any rest to the next run; used-token hashes come last. So that a run stays within a host's query limit, a larger backlog, such as after a flood of signups, takes longer than that to clear. In the minutes the purge is due (:00, :15, :30 and :45), the send task does no delivery-record cleanup or expiry. This widens the margin under a host's limit and does not guarantee it. The task is created by the first signup.
 
 - **Node:** EmDash runs the task itself.
 - **Cloudflare:** tasks run only if the Worker has a `scheduled()` handler and a Cron Trigger. EmDash's own entry has one. In `src/worker.ts`:
@@ -702,7 +727,7 @@ The `subscribers` collection holds one document per address:
 
 After [unsubscribing from everything](#unsubscribing) the document holds only `status: "unsubscribed"` and which key was used, plus `reason` after a [bounce or complaint](#bounces-and-complaints), and `optedOut` if they had also unsubscribed. While [signing up again](#signing-up-again) it also holds what a waiting signup does, including the encrypted address.
 
-For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address, the outcome, the time and, for a failure, the error's name. It holds no address. [Unsubscribing](#delivery-records) and [erasing one person's data](#one-persons-data) delete them, as far as is safe, and all of a finished send's are deleted [after 30 days](#after-30-days), leaving its counts in `sends`. With an [external subscriber database](#external-subscriber-database), `deliveries` and `cleanups` are tables there instead. While some are still to be dealt with, the `cleanups` collection holds the keyed hash, the newsletter, when they unsubscribed and how far through the sends it has got.
+For [sending](#approval-and-sending), the `sends` collection holds a copy of each approved email, when and by which user it was approved, and how far it got. The `deliveries` collection holds, per send and subscriber, the keyed hash of the address (indexed, so that one person's records are found without reading the sends), the outcome, the time and, for a failure, the error's name. It holds no address. [Unsubscribing](#delivery-records) and [erasing one person's data](#one-persons-data) delete them, as far as is safe, and all of a finished send's are deleted [after 30 days](#after-30-days), leaving its counts in `sends`. With an [external subscriber database](#external-subscriber-database), `deliveries` and `cleanups` are tables there instead. While some are still to be dealt with, the `cleanups` collection holds the keyed hash, the newsletter, when they unsubscribed and when it is next to be tried.
 
 The `counters` collection holds one hourly total, and `policies` each version of the [privacy text](#privacy-policy-text). The plugin stores no names, IP addresses or open or click tracking.
 
@@ -747,6 +772,8 @@ The address and body are made up: use your service's API. `send` must throw if t
 If the service refused the email for a reason that is not the recipient and may pass, such as sending too fast, set `retryable: true` on the error and a [send](#approval-and-sending) tries that subscriber again later. Set it only when the email certainly was not accepted: without it they are never tried twice.
 
 Set `suppressedRecipient: true` on an error from `send` if the service refused the message because it suppresses the recipient, so that signup does not show who is suppressed. A transport must also send on `message.headers`: they carry the [one-click unsubscribe](#unsubscribing) headers.
+
+Set `attachments: true` only if `send` passes `message.attachments` on as inline attachments, each under its `contentId`, which the HTML shows as `cid:`; without it, a newsletter with pictures cannot be sent through it.
 
 Set `newsletters: true` only if the service allows newsletters and `send` handles a message marked `newsletter: true` as it requires; without it the plugin sends signup email only.
 

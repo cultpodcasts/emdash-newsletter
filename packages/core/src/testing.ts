@@ -13,6 +13,7 @@ export function createFakeTransport(overrides: Partial<EmailTransport> = {}): Fa
     id: "fake",
     name: "Fake (sends nothing)",
     newsletters: true,
+    attachments: true,
     sent: [],
     failing: false,
     async send(message, { settings }) {

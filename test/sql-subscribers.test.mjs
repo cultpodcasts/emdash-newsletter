@@ -146,7 +146,7 @@ const block = (text) => ({
 /** The plugin on a libSQL list, in a site with its own in-memory database. */
 async function site(subscriberStore, options, more = {}, transport = {}) {
   const fake = createFakeTransport(transport);
-  const clock = { now: Date.parse("2030-01-01T00:00:00Z") };
+  const clock = { now: Date.parse("2030-01-01T00:01:00Z") };
   const logs = [];
   const scheduled = [];
   const db = new Kysely({ dialect: createDialect({ url: ":memory:" }) });
@@ -440,7 +440,7 @@ test("plugin on libSQL: records left in the site's storage are moved, and nobody
   const second = READERS.find((email) => email !== first);
   await s.records("deliveries").put(`${s.id}/${await idOf(second)}`, { campaign: s.id, state: "sent", at: "2030-01-01T00:00:00.000Z" });
   // More than one run moves, all ahead of the two claims.
-  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, state: "sent" });
+  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, subscriber: "old", state: "sent" });
   await s.records("cleanups").put("gone/_all", { subscriber: "gone", newsletter: null, before: "2029-01-01", due: s.clock.now + 1e9 });
 
   await s.run("send-roundup");
@@ -461,7 +461,7 @@ test("plugin on libSQL: while records are being moved, an unsubscribe waits its 
   const store = subscriberStore(connect(fileUrl()));
   const s = await upgraded({ store, options: {}, readers: READERS.slice(0, 2) });
   assert.equal((await s.send()).status, "sent");
-  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, state: "sent" });
+  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, subscriber: "old", state: "sent" });
   const [leaver, eraser] = READERS;
   const header = s.fake.sent.find(({ message }) => message.to === leaver).message.headers["List-Unsubscribe"];
   assert.ok((await s.invoke("unsubscribe", undefined, "POST", new URL(header.slice(1, -1)).search)).success);
@@ -560,7 +560,7 @@ test("plugin on libSQL: while moving fails, the waiting send says why and pauses
 test("plugin on libSQL: a long move is said on the send and does not pause it", async () => {
   const store = subscriberStore(connect(fileUrl()));
   const s = await upgraded({ store, options: { sendBatchSize: 1 }, readers: READERS });
-  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, state: "sent" });
+  for (let n = 0; n < 600; n++) await s.records("deliveries").put(`0.${n}/old`, { campaign: `0.${n}`, subscriber: "old", state: "sent" });
   await s.run("send-roundup");
   const { status, stalls, problem } = await s.send();
   assert.deepEqual([status, stalls], ["sending", 0]);
@@ -1185,6 +1185,40 @@ for (const from of ["site", "external"]) {
     assert.equal(from === "site" ? await s.records("deliveries").count() : await s.store.records.deliveries.count(), 0);
   });
 }
+
+for (const from of ["site", "external"]) {
+  test(`plugin on libSQL: deleting the old copy of the ${from} database part way through a send does not strand it`, async () => {
+    const s = await movable(from, { options: { sendBatchSize: 1 } });
+    for (const email of READERS) await s.subscribe(email);
+    await startMove(s, s.to);
+    await moved(s);
+    s.clock.now += MINUTES;
+    s.fake.sent.length = 0;
+    await s.approve();
+    // Far enough on that the send's place is in the new database's part of the list.
+    for (let n = 0; n < 20 && s.fake.sent.length < 2; n++) await s.run("send-roundup");
+    assert.equal((await s.send()).status, "sending", "part done");
+    await deleteOld(s);
+    for (let n = 0; n < 30; n++) await s.run("send-roundup");
+    assert.equal((await s.send()).status, "sent");
+    for (const email of ["first@example.org", ...READERS]) assert.equal(sentTo(s, email), 1, email);
+  });
+}
+
+test("plugin on libSQL: a move does not switch while the new database counts fewer records than were copied", async () => {
+  let short = true;
+  const wrap = (store) => ({
+    ...store,
+    count: async (where) => (short && where?.status?.in?.includes("removed") ? 0 : store.count(where)),
+  });
+  const s = await movable("site", { wrap });
+  await startMove(s, "external");
+  s.clock.now += 3 * MINUTES;
+  for (let n = 0; n < 10; n++) await s.run("send-roundup");
+  assert.doesNotMatch(await listPage(s), /every record was copied and checked/);
+  short = false;
+  await moved(s);
+});
 
 test("plugin on libSQL: a move stopped part way is taken up again, and an unsubscribe during a copy holds", async () => {
   let failing = false;
