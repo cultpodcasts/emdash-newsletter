@@ -16,7 +16,8 @@ import { unsubscribeLinks } from "../packages/core/dist/unsubscribe.js";
 import { openVaults } from "../packages/core/dist/vault.js";
 
 const SITE = "https://news.example.com";
-const APPROVED_AT = Date.parse("2030-01-02T00:00:00Z");
+// Not a minute the purge is due, when the send task leaves its other work alone.
+const APPROVED_AT = Date.parse("2030-01-02T00:01:00Z");
 process.env.EMDASH_ENCRYPTION_KEY = `emdash_enc_v1_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}`;
 
 const block = (text) => ({
@@ -1069,6 +1070,24 @@ test("a queued cleanup finds that person's records without reading the sends", a
   // The one page is the look for a send to work.
   assert.equal(s.fault.sendReads, 1);
   assert.deepEqual(await deliveryFor(s, id), []);
+  assert.deepEqual(await s.queued(), []);
+});
+
+test("the send task leaves cleanup alone in the minutes the purge is due", async () => {
+  const s = await site();
+  const id = await s.subscribe(ONE);
+  await s.approve();
+  await s.drain();
+  s.fault.deliveries = true;
+  await s.unsubscribe(id);
+  s.fault.deliveries = false;
+  for (const minute of [15, 30, 45]) {
+    s.clock.now = Date.parse(`2030-01-02T02:${minute}:30Z`);
+    await s.run();
+    assert.equal((await s.queued()).length, 1, String(minute));
+  }
+  s.clock.now += 60_000;
+  await s.run();
   assert.deepEqual(await s.queued(), []);
 });
 

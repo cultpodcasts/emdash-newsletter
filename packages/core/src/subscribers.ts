@@ -120,13 +120,15 @@ export const NO_USED = { usedTokenHash: null, usedTokenExpiresAt: null };
  * Deletes signups that were never confirmed, drops unconfirmed requests from subscribers, and
  * forgets used tokens once their links would have expired.
  * Needs no key. A run stops cleanly once `budgetMs` has passed, and the next one carries on. Signups
- * past the age limit go first. `maxBatches` further bounds the work done as part of a request.
+ * past the age limit go first. `maxBatches` further bounds the work done as part of a request, and
+ * `maxRecords` how many records a run changes, as a host may limit the queries of one invocation.
  */
 export async function purgeExpiredSignups(
   subscribers: SubscriberStore,
   now: number,
-  { budgetMs, maxBatches = Infinity }: { budgetMs: number; maxBatches?: number },
+  { budgetMs, maxBatches = Infinity, maxRecords = Infinity }: { budgetMs: number; maxBatches?: number; maxRecords?: number },
 ): Promise<void> {
+  let left = maxRecords;
   const deadline = Date.now() + budgetMs;
   const tooOld = { lte: now - MAX_PENDING_MS };
   const expired = { lte: now };
@@ -135,7 +137,10 @@ export async function purgeExpiredSignups(
     let cursor: string | undefined;
     for (let batch = 0; batch < maxBatches; batch++) {
       const page = await subscribers.query({ where, limit: 100, ...(cursor ? { cursor } : {}) });
-      for (const { id } of page.items) {
+      for (const { id, data } of page.items) {
+        // Seen from the page, without a query: one with nothing to be done to it takes no run's share.
+        if (!purged(data, now)) continue;
+        if (left-- <= 0) return;
         await purgeOne(subscribers, id, now);
         // Checked after the work, so that every run makes progress.
         if (Date.now() >= deadline) break;
@@ -147,29 +152,29 @@ export async function purgeExpiredSignups(
   }
 }
 
-async function purgeOne(subscribers: SubscriberStore, id: string, now: number): Promise<void> {
-  const current = await subscribers.getVersioned(id);
-  if (!current) return;
-  const record = current.value;
+/** What the purge makes of a record: what to write in its place, "delete", or null to leave it. */
+function purged(record: SubscriberDocument, now: number): SubscriberDocument | "delete" | null {
   // Null or absent when nothing is waiting.
   const tooOld = typeof record.pendingSince === "number" && record.pendingSince <= now - MAX_PENDING_MS;
   const expired = typeof record.tokenExpiresAt === "number" && record.tokenExpiresAt <= now;
   // An expired signup is otherwise kept while its emails still count towards the daily limit.
-  const spent = tooOld || (expired && !record.emailTimes!.some((time) => time > now - DAY_MS));
+  const counting = () => record.emailTimes!.some((time) => time > now - DAY_MS);
   if (record.status === "unsubscribed") {
     // A signup after unsubscribing that was never confirmed: back to the unsubscribe alone.
-    if (spent) await subscribers.compareAndSet(id, current.revision, { status: "unsubscribed", keyId: record.keyId });
-    return;
+    return tooOld || (expired && !counting()) ? { status: "unsubscribed", keyId: record.keyId } : null;
   }
   const forget = typeof record.usedTokenExpiresAt === "number" && record.usedTokenExpiresAt <= now;
-  if (!tooOld && !expired && !forget) return;
+  if (!tooOld && !expired && !forget) return null;
   if (record.status === "active") {
-    await subscribers.compareAndSet(id, current.revision, {
-      ...record,
-      ...(tooOld || expired ? NO_PENDING : {}),
-      ...(forget ? NO_USED : {}),
-    });
-  } else if (tooOld || !record.emailTimes.some((time) => time > now - DAY_MS)) {
-    await subscribers.compareAndDelete(id, current.revision);
+    return { ...record, ...(tooOld || expired ? NO_PENDING : {}), ...(forget ? NO_USED : {}) };
   }
+  return tooOld || !counting() ? "delete" : null;
+}
+
+async function purgeOne(subscribers: SubscriberStore, id: string, now: number): Promise<void> {
+  const current = await subscribers.getVersioned(id);
+  if (!current) return;
+  const change = purged(current.value, now);
+  if (change === "delete") await subscribers.compareAndDelete(id, current.revision);
+  else if (change) await subscribers.compareAndSet(id, current.revision, change);
 }

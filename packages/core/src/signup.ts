@@ -55,7 +55,10 @@ export interface SignupRequest {
 
 export const PURGE_TASK = "purge-unconfirmed";
 /** Every quarter of an hour; see PURGE_EVERY_MS. */
-const PURGE_SCHEDULE = "*/15 * * * *";
+const PURGE_MINUTES = 15;
+const PURGE_SCHEDULE = `*/${PURGE_MINUTES} * * * *`;
+/** Whether the purge is due in this minute, so that other work can keep out of its way. */
+export const isPurgeMinute = (now: number) => new Date(now).getUTCMinutes() % PURGE_MINUTES === 0;
 /** The most a signup request spends on the backstop purge. */
 const REQUEST_PURGE_BUDGET_MS = 2_000;
 
