@@ -649,6 +649,25 @@ test("pictures too large together are attached as smaller copies, all of them", 
   assert.deepEqual([...new Set(smaller.asked.map(({ width }) => width))], [1136]);
 });
 
+test("originals past what is held at once are read again to be made smaller", async () => {
+  const away = outside();
+  const blocks = [words];
+  for (let i = 0; i < 6; i++) {
+    away.put(`p${i}`, jpeg(`${i}.`.padEnd(1_900_000, "x")));
+    blocks.push({ _type: "image", _key: `k${i}`, asset: { _ref: `p${i}`, url: `${FILE}/p${i}.jpg` }, alt: `Photo ${i}` });
+  }
+  const reads = [];
+  const { readBytes } = away.library;
+  away.library.readBytes = (id, options) => (reads.push(id), readBytes(id, options));
+  const s = await site({ ...away, body: blocks, ...resizer() });
+  await s.sendTest();
+  const { attachments } = s.fake.sent[0].message;
+  assert.equal(attachments.length, 6);
+  assert.ok(total(attachments) <= 5_000_000, String(total(attachments)));
+  // Five are held; the sixth is read once more for each of the two smaller sizes needed.
+  assert.deepEqual(reads.slice(0, 8), ["p0", "p1", "p2", "p3", "p4", "p5", "p5", "p5"]);
+});
+
 test("without a resizer, the pictures past the limit are loaded from the website", async () => {
   const s = await site(week());
   assert.match(banners(await s.preview()), /Loaded from your website when the email is opened: \d+\./);

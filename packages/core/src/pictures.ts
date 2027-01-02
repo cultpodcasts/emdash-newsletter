@@ -19,6 +19,11 @@ export const MAX_PICTURE_BYTES = 2_000_000;
 export const MAX_PICTURES_BYTES = 5_000_000;
 /** The largest file read to make a smaller copy of. EmDash lets a plugin read no more by default. */
 const MAX_ORIGINAL_BYTES = 10_000_000;
+/**
+ * Of originals held in memory at once, besides the one being worked on: a post may have many, and a
+ * host may give a request little memory, such as a Worker's 128 MB. One not held is read again.
+ */
+const MAX_HELD_BYTES = 10_000_000;
 /** The smaller copies tried, in turn, until the pictures fit. The email's text column is 568 wide. */
 const SIZES = [
   { width: 1136, quality: 80 },
@@ -162,9 +167,24 @@ async function smaller(
   return null;
 }
 
-const fits = (pictures: LoadedPicture[]) =>
-  pictures.every(({ size }) => size <= MAX_PICTURE_BYTES) &&
-  pictures.reduce((total, { size }) => total + size, 0) <= MAX_PICTURES_BYTES;
+/**
+ * Which pictures an email takes: each, in turn, that is not too large and still fits with those taken
+ * before. Only those keep their contents, so that no more than one email's worth is held.
+ */
+function taking() {
+  let total = 0;
+  let all = true;
+  return {
+    take(picture: LoadedPicture): LoadedPicture & { taken: boolean } {
+      const taken = picture.size <= MAX_PICTURE_BYTES && total + picture.size <= MAX_PICTURES_BYTES;
+      if (taken) total += picture.size;
+      else all = false;
+      return { ...picture, content: taken ? picture.content : "", taken };
+    },
+    /** Whether every one so far was taken. */
+    all: () => all,
+  };
+}
 
 /**
  * The pictures of an email, by the address the website shows each at. `linked` are those of the post
@@ -180,27 +200,52 @@ export async function readPictures(ctx: PluginContext, sources: PictureSource[],
   const refused = new Map<keyof typeof UNREADABLE, number>();
   const refuse = (why: keyof typeof UNREADABLE) => refused.set(why, (refused.get(why) ?? 0) + 1);
 
+  const limit = resize ? MAX_ORIGINAL_BYTES : MAX_PICTURE_BYTES;
+  const held = new Map<string, Original>();
+  let heldBytes = 0;
+
   // One for each file, the post's own pictures first, so that they are the last to be left out.
-  const files = new Map<string, { original: Original; embed: boolean; addresses: string[] }>();
+  const files = new Map<string, { source: PictureSource; embed: boolean; addresses: string[] }>();
+  let chosen: (LoadedPicture & { taken: boolean })[] = [];
+  let choice = taking();
   for (const source of [...byAddress.values()].sort((a, b) => Number(!!a.embed) - Number(!!b.embed))) {
-    const found = await read(ctx, source, resize ? MAX_ORIGINAL_BYTES : MAX_PICTURE_BYTES);
+    const found = await read(ctx, source, limit);
     if (typeof found === "string") {
       if (!source.embed) refuse(found);
       continue;
     }
-    const held = files.get(found.hash);
-    if (held) held.addresses.push(source.src);
-    else files.set(found.hash, { original: found, embed: !!source.embed, addresses: [source.src] });
+    const file = files.get(found.hash);
+    if (file) {
+      file.addresses.push(source.src);
+      continue;
+    }
+    files.set(found.hash, { source, embed: !!source.embed, addresses: [source.src] });
+    chosen.push(choice.take(attachment(found)));
+    if (resize && heldBytes + found.bytes.length <= MAX_HELD_BYTES) {
+      held.set(found.hash, found);
+      heldBytes += found.bytes.length;
+    }
   }
 
-  const wanted = [...files.values()];
-  let chosen = wanted.map(({ original }) => attachment(original));
+  const wanted = [...files];
   if (resize) {
     for (const size of SIZES) {
-      if (fits(chosen)) break;
-      const next: LoadedPicture[] = [];
-      // One after another: a host may limit what one request does at once.
-      for (const [i, { original }] of wanted.entries()) next.push((await smaller(ctx, resize, original, size)) ?? chosen[i]!);
+      if (choice.all()) break;
+      choice = taking();
+      const next: typeof chosen = [];
+      // One after another: a host may limit what one request does at once, and one original at a time
+      // is all that is read.
+      for (const [i, [hash, { source }]] of wanted.entries()) {
+        const before = chosen[i]!;
+        const original = held.get(hash) ?? (await read(ctx, source, limit));
+        // Gone or replaced since it was first read: what was made of it then stands.
+        const same = typeof original !== "string" && original.hash === hash;
+        const made = same ? await smaller(ctx, resize, original, size) : null;
+        // Where no smaller copy can be had: the one before, or the file if its contents were let go.
+        next.push(choice.take(made ?? (before.content || !same ? before : attachment(original))));
+        // Let go as soon as it is replaced.
+        chosen[i] = { ...before, content: "" };
+      }
       chosen = next;
     }
   }
@@ -208,15 +253,13 @@ export async function readPictures(ctx: PluginContext, sources: PictureSource[],
   const bySource = new Map<string, LoadedPicture>();
   const pictures: LoadedPicture[] = [];
   const linked = new Set<string>();
-  let total = 0;
-  for (const [i, { embed, addresses }] of wanted.entries()) {
-    const picture = chosen[i]!;
+  for (const [i, [, { embed, addresses }]] of wanted.entries()) {
+    const { taken, ...picture } = chosen[i]!;
     if (picture.size > MAX_PICTURE_BYTES) {
       if (!embed) refuse("large");
-    } else if (total + picture.size > MAX_PICTURES_BYTES) {
+    } else if (!taken || !picture.content) {
       if (!embed) for (const address of addresses) linked.add(address);
     } else {
-      total += picture.size;
       pictures.push(picture);
       for (const address of addresses) bySource.set(address, picture);
     }
