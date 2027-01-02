@@ -11,6 +11,8 @@ import { runMigrations } from "emdash/db";
 import { createDialect } from "emdash/db/sqlite";
 import { createSettingsAccess, OptionsRepository, PluginStorageRepository } from "emdash/internal/plugins/host";
 import { Kysely } from "kysely";
+import { unsubscribeLinks } from "../packages/core/dist/unsubscribe.js";
+import { openVaults } from "../packages/core/dist/vault.js";
 
 const SITE = "https://news.example.com";
 const EMAIL = "reader@example.org";
@@ -176,6 +178,13 @@ async function site({ held = fakeService(), apiKey = "test-key" } = {}) {
     ...held,
     bounces,
     fake,
+    left: async (reference, newsletter) => {
+      const [vault] = await openVaults();
+      const where = { url: (path) => SITE + path, pagePath: "/newsletter" };
+      const links = await unsubscribeLinks(vault, where, { subscriber: reference, newsletter });
+      const query = new URL(links.headers["List-Unsubscribe"].slice(1, -1)).search;
+      assert.equal((await invoke("unsubscribe", undefined, query)).data.status, 200);
+    },
     clock,
     logs,
     db,
@@ -238,6 +247,49 @@ test("an unsubscribe ends the links made before it, and the page says the servic
   await admin("/subscribers", { type: "block_action", action_id: "remove", value: { address: EMAIL } });
   assert.equal(s.people.get(EMAIL).blocked, true);
   assert.equal(await s.confirm(waiting), "invalid-link");
+});
+
+test("a newsletter left since it was asked for does not come back with a later signup", async () => {
+  for (const scope of ["newsletter=weekly", "all=1"]) {
+    const s = await site();
+    await s.subscribe(EMAIL);
+    const proof = s.people.get(EMAIL).consent.weekly;
+    // Asked for again while subscribed, and left waiting.
+    s.clock.now += 15 * 60_000;
+    await s.signup(EMAIL, ["weekly"]);
+    const waiting = s.token();
+    s.clock.now += 1000;
+    await s.left(s.people.get(EMAIL).reference, scope === "all=1" ? null : "weekly");
+    s.clock.now += 15 * 60_000;
+    await s.signup(EMAIL, ["extra"]);
+    assert.equal(await s.confirm(s.token()), "confirmed");
+    assert.deepEqual([...s.people.get(EMAIL).newsletters], ["extra"], scope);
+    assert.equal(await s.confirm(waiting), "invalid-link");
+    // Asked for again after leaving, it is taken, with that request's date. A day on, as the limit on
+    // emails to one address has been reached.
+    s.clock.now += 25 * 60 * 60_000;
+    await s.signup(EMAIL, ["weekly"]);
+    const requestedAt = new Date(s.clock.now).toISOString();
+    assert.equal(await s.confirm(s.token()), "confirmed");
+    assert.notEqual(proof.requestedAt, requestedAt);
+    assert.ok(s.people.get(EMAIL).newsletters.has("weekly"));
+  }
+});
+
+test("only adding and sending need every newsletter set up, and erasing nothing says so", async () => {
+  const held = fakeService();
+  let unmapped = false;
+  held.service.checkSettings = (settings, newsletters) => {
+    if (unmapped && newsletters?.includes("extra")) throw new Error("lists: missing");
+  };
+  const s = await site({ held });
+  await s.subscribe(EMAIL);
+  unmapped = true;
+  assert.equal((await s.signup("other@example.org")).error.code, "UNAVAILABLE");
+  const erase = (address) => s.admin("/subscribers", { type: "block_action", action_id: "erase", value: { address } });
+  assert.equal((await erase("mistyped@example.org")).toast.message, "There was nothing to erase.");
+  assert.equal((await erase(EMAIL)).toast.message, "Erased.");
+  assert.equal(s.people.size, 0);
 });
 
 test("a bounce or complaint stops signups and confirmations, and blocks at the service", async () => {

@@ -46,13 +46,12 @@ interface Link {
   e: string;
   /** Which request this is: one that has been used or ended no longer matches. */
   n: string;
-  /** When it was made, and when it stops working. */
-  t: number;
+  /** When it stops working. */
   x: number;
   /** Version of the consent wording. */
   v: string;
-  /** Each newsletter, and which way it was asked for. */
-  l: [string, SignupSource][];
+  /** Each newsletter, which way it was asked for, and when it last was. */
+  l: [string, SignupSource, number][];
 }
 
 /** What is kept of an address that has signed up. */
@@ -70,7 +69,7 @@ interface Waiting {
   /** When the oldest request the link confirms was made. */
   since: number;
   textVersion: string;
-  pending: Record<string, SignupSource>;
+  pending: Record<string, [source: SignupSource, at: number]>;
   expiresAt: number;
   /** When it is deleted. */
   until: number;
@@ -134,13 +133,14 @@ export async function serviceContext(ctx: PluginContext, service: ContactService
 
 /** Work with the service. A failure is logged by its kind only and answered as unavailable. */
 export function serviceCalls(ctx: PluginContext, service: ContactService, options: ResolvedOptions, timeoutMs: number) {
-  const ready = async () => {
+  /**
+   * `adding` where someone is to be added or sent to, which needs every newsletter set up. Leaving,
+   * blocking and erasing must not wait on that.
+   */
+  const ready = async (adding = false) => {
     const context = await serviceContext(ctx, service, timeoutMs);
     try {
-      service.checkSettings(
-        context.settings,
-        options.newsletters.map(({ id }) => id),
-      );
+      service.checkSettings(context.settings, adding ? options.newsletters.map(({ id }) => id) : undefined);
     } catch (error) {
       ctx.log.error("newsletter contact service is not set up", { error: errorName(error) });
       throw unavailable();
@@ -252,7 +252,7 @@ export function contactList(
 
     async signup({ email, newsletters: requested, source }) {
       if (!vaults.length) throw unavailable();
-      await ready();
+      await ready(true);
       await restore?.(email);
       const asOf = now();
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -279,7 +279,9 @@ export function contactList(
         const { version } = options.consent;
         // The same link again, unless it would now confirm more, or under other wording.
         const reuse = waiting && record.textVersion === version && requested.every((newsletter) => newsletter in pending);
-        for (const newsletter of requested) pending[newsletter] ??= source;
+        // Only what is asked for now is dated now: one carried over from before must not pass for asked
+        // for again, as they may have left it since.
+        for (const newsletter of requested) pending[newsletter] = [source, asOf];
         const nonce = reuse ? record.nonce! : createToken();
         const expiresAt = Math.min(asOf + options.confirmHours * HOUR_MS, since + MAX_PENDING_MS);
         const document: Waiting = {
@@ -300,10 +302,9 @@ export function contactList(
         const token = await seal(vaults[0]!, {
           e: email,
           n: nonce,
-          t: asOf,
           x: expiresAt,
           v: version,
-          l: Object.entries(pending),
+          l: Object.entries(pending).map(([newsletter, [how, at]]) => [newsletter, how, at]),
         });
         const written = await signups.compareAndSet(id, current?.revision ?? null, document);
         if (!written.applied) continue;
@@ -338,20 +339,20 @@ export function contactList(
       const contact = await find(link.e);
       const ended = contact ? (await endedOf(ctx).get(endedKey(contact.reference)))?.ended : undefined;
       const left = link.l.filter(
-        ([newsletter]) =>
+        ([newsletter, , at]) =>
           options.newsletters.some((known) => known.id === newsletter) &&
-          !(link.t <= Math.max(ended?.[newsletter] ?? -1, ended?.[ALL] ?? -1)),
+          at > Math.max(ended?.[newsletter] ?? -1, ended?.[ALL] ?? -1),
       );
       if (!left.length) return "invalid-link";
       const version = await policyVersion?.();
       const confirmedAt = new Date(now()).toISOString();
       const consent: Record<string, Consent> = Object.fromEntries(
-        left.map(([newsletter, source]) => [
+        left.map(([newsletter, source, at]) => [
           newsletter,
           // What they already have keeps the proof it has, and so its date. It is still asked for, as
           // an earlier attempt may have stopped part way.
           (contact?.newsletters.includes(newsletter) && contact.consent[newsletter]) || {
-            requestedAt: new Date(link.t).toISOString(),
+            requestedAt: new Date(at).toISOString(),
             confirmedAt,
             textVersion: link.v,
             source,
@@ -359,7 +360,7 @@ export function contactList(
           },
         ]),
       );
-      const context = await ready();
+      const context = await ready(true);
       try {
         await service.activate(link.e, consent, context);
       } catch (error) {
@@ -482,15 +483,16 @@ export function contactList(
 /** What the send, the admin's pages and an erasure need of the service beyond the list itself. */
 export interface AtService {
   name: string;
-  /** Throws {@link unavailable} if its settings are not all there. */
+  /** Throws {@link unavailable} if it is not set up to add and send to every newsletter. */
   ready(): Promise<void>;
   /** How many it has for a newsletter, and how many of those it blocks. */
   counts(newsletter: string): Promise<{ listed: number; blocked: number }>;
   /**
-   * For an erasure: deletes what this site and the service hold, bar suppressions. "blocked" where the
-   * service cannot show that it deleted the contact, which is then blocked if it can be found.
+   * For an erasure: deletes what this site and the service hold, bar suppressions. "nothing" where it
+   * held no contact; "blocked" where it cannot show that it deleted one, which is then blocked if it
+   * can be found.
    */
-  erase(address: string, vaults: Vault[]): Promise<"deleted" | "blocked">;
+  erase(address: string, vaults: Vault[]): Promise<"deleted" | "nothing" | "blocked">;
   /** For one run of a send. */
   audience(vaults: Vault[], restore: (address: string) => Promise<void>): Audience;
 }
@@ -506,16 +508,18 @@ export function atService(
   return {
     name: service.name,
     async ready() {
-      await ready();
+      await ready(true);
     },
     counts: (newsletter) => call((context) => service.counts(newsletter, context)),
     async erase(address, vaults) {
       const ids = await Promise.all(vaults.map((vault) => vault.idFor(address)));
       await signupsOf(ctx).deleteMany(ids);
       return call(async (context) => {
+        // Asked first: deleting an address it does not hold succeeds too.
+        const held = await service.find(address, context);
         try {
           await service.erase(address, context);
-          return "deleted";
+          return held ? "deleted" : "nothing";
         } catch (error) {
           if (!errorName(error).includes("DeletionNotAllowed")) throw error;
           await service.suppress(address, context);

@@ -270,7 +270,7 @@ async function erase(
   // Never the address, or its hash.
   if (held || deleted || kept) ctx.log.info("newsletter subscriber data erased", { user: ctx.user?.id ?? null });
   // After their references are read, which it would take with it.
-  let atService: "deleted" | "blocked" | "failed" | null = null;
+  let atService: Awaited<ReturnType<AtService["erase"]>> | "failed" | null = null;
   if (service) {
     try {
       atService = await service.erase(address, vaults);

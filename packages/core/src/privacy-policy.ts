@@ -264,7 +264,10 @@ function atContactService(
         return `While you are subscribed, ${name} keeps your details until you unsubscribe or we remove you.`;
       }
       if (item.startsWith("If you unsubscribe from all")) {
-        return `If you unsubscribe from all newsletters, or we remove you, ${name} keeps your address, marked as not to be emailed, with no set time limit, and you are emailed again only if someone signs your address up again: then we send a confirmation email, and you stay unsubscribed unless you confirm.`;
+        return `If you unsubscribe from all newsletters, or we remove you, ${name} keeps your address, marked as not to be emailed, with no set time limit unless it is erased, and you are emailed again only if someone signs your address up again: then we send a confirmation email, and you stay unsubscribed unless you confirm.`;
+      }
+      if (item.startsWith("When you unsubscribe")) {
+        return `${item} So that an earlier confirmation link stops working, we also note the reference the service gives you, and when you unsubscribed, for ${Math.ceil(MAX_PENDING_MS / DAY_MS)} days.`;
       }
       if (item.startsWith("If your address is reported")) {
         return `If your address is reported as unable to receive email, or a message as spam, we keep the code, with the reason, and ${name} keeps your address marked as not to be emailed. The report itself does not delete our records of which newsletters were sent to you; you can ask us to erase them.`;
@@ -273,7 +276,7 @@ function atContactService(
     });
     const record = {
       ...paragraph(
-        `So that we do not email an address that has unsubscribed from all newsletters, or been erased or removed, ${name} keeps it marked as not to be emailed, and we keep the code calculated from it for a bounce or complaint.`,
+        `If we remove you, erase your information while you are on the list, or learn from our email service that you unsubscribed, we also keep the code calculated from your address with a note not to email it. We keep the code too where your address is reported as unable to receive email, or a message as spam.`,
         "The UK Information Commissioner's Office says that such a record should hold only what is needed, and that there is no automatic right to be removed from a suppression list.",
       ),
       link: (suppression as Extract<PolicyBlock, { type: "paragraph" }>).link!,
@@ -286,7 +289,7 @@ function atContactService(
     blocks: [
       intro,
       paragraph(
-        `If you ask us to erase your information, we ask ${name} to delete it. Where ${name} does not let us, or cannot confirm that it has, we keep your address there marked as not to be emailed and delete it in its own screens where we can. Erasing does not remove:`,
+        `If you ask us to erase your information, we ask ${name} to delete it, after which it no longer keeps your address. Where ${name} does not let us, or cannot confirm that it has, your address stays there, marked as not to be emailed where it can be, until we delete it in its own screens. Erasing does not remove:`,
       ),
       list(...remaining.items.filter((item) => !item.startsWith("what "))),
       paragraph(`It also does not remove what ${email?.name ?? "our email service"} holds, the servers' own logs, or emails already in your mailbox.`),
