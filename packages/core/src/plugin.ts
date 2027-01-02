@@ -12,6 +12,8 @@ import { resolveOptions, type NewsletterOptions } from "./options.js";
 import type { EmailTransport } from "./transport.js";
 import { EMAIL_EVENTS_MAX_BYTES, emailEvents } from "./email-events.js";
 import { COUNTER_INDEXES } from "./rate-limit.js";
+import { PICTURE_STORAGE, type PictureResizer } from "./pictures.js";
+import { THUMBNAIL_HOSTS, THUMBNAIL_STORAGE } from "./embeds.js";
 import { roundupAdmin, ROUNDUP_PAGE } from "./roundup.js";
 import { MCP_TOOLS, mcpRoutes } from "./mcp.js";
 import { suppressionsAdmin, SUPPRESSIONS_PAGE } from "./suppressions.js";
@@ -79,6 +81,12 @@ export interface PluginDependencies {
    * since its restore point.
    */
   restoreRecord?: RestoreRecord;
+  /**
+   * Makes smaller copies of a round-up's pictures where they are too large together to be attached,
+   * such as {@link cloudflareImagesResizer} with your Images binding. Left out, those past the limit
+   * are linked from your website instead.
+   */
+  resizePicture?: PictureResizer;
   /** For tests. */
   now?: () => number;
   /** How long to wait for a transport. Defaults to 10 seconds. */
@@ -156,7 +164,7 @@ export function createNewsletterPlugin(
   dependencies: PluginDependencies = {},
 ): ResolvedPlugin {
   const { transports = [], now = Date.now, sendTimeoutMs = 10_000, purgeBudgetMs = 20_000, sendBudgetMs = 20_000 } = dependencies;
-  const { subscriberStore, restoreRecord } = dependencies;
+  const { subscriberStore, restoreRecord, resizePicture } = dependencies;
   if ("restoreRecord" in dependencies && !restoreRecord) {
     throw new Error("newsletter: restoreRecord was given but is empty");
   }
@@ -178,6 +186,7 @@ export function createNewsletterPlugin(
     options: resolved,
     transports,
     ...(restoreRecord ? { restoreRecord } : {}),
+    ...(resizePicture ? { resizePicture } : {}),
     store: (ctx) => external(ctx)?.sending ?? storeFor(ctx),
     records: (ctx) => external(ctx)?.deliveryRecords() ?? siteRecords(ctx),
     subscribers: (ctx, request) => {
@@ -210,7 +219,7 @@ export function createNewsletterPlugin(
     purgeBudgetMs,
     sendBudgetMs,
   };
-  const allowedHosts = [...new Set(transports.flatMap((transport) => transport.allowedHosts ?? []))];
+  const allowedHosts = [...new Set([...transports.flatMap((transport) => transport.allowedHosts ?? []), ...THUMBNAIL_HOSTS])];
 
   /** Plain HTML forms get sent back to the site's page, since plugin routes cannot return HTML. */
   const redirect = (result: string) =>
@@ -257,8 +266,10 @@ export function createNewsletterPlugin(
   return definePlugin({
     id: PLUGIN_ID,
     version: VERSION,
-    // Content is only read, to build a newsletter from a published post.
-    capabilities: allowedHosts.length ? ["content:read", "network:request"] : ["content:read"],
+    // Content is only read, to build a newsletter from a published post. The media library is read for
+    // the pictures attached to it (pictures.ts), and written, with the network, for copies of the
+    // thumbnails of embedded videos and posts (embeds.ts).
+    capabilities: ["content:read", "media:write", "media:bytes:read", "network:request"],
     allowedHosts,
     storage: {
       subscribers: { indexes: SUBSCRIBER_INDEXES },
@@ -266,6 +277,8 @@ export function createNewsletterPlugin(
       sends: { indexes: SEND_INDEXES },
       deliveries: { indexes: DELIVERY_INDEXES },
       cleanups: { indexes: CLEANUP_INDEXES },
+      [THUMBNAIL_STORAGE]: { indexes: [] },
+      [PICTURE_STORAGE]: { indexes: [] },
       policies: { indexes: POLICY_INDEXES },
     },
     mcp: MCP_TOOLS,

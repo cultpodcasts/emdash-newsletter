@@ -19,6 +19,7 @@ import { Kysely } from "kysely";
 import { builtinSubscribers } from "../packages/core/dist/builtin-subscribers.js";
 import { resolveOptions } from "../packages/core/dist/options.js";
 import { openVaults } from "../packages/core/dist/vault.js";
+import { THUMBNAIL_HOSTS } from "../packages/core/dist/embeds.js";
 
 const SITE = "https://news.example.com";
 const MINUTE = 60_000;
@@ -607,8 +608,8 @@ test("the admin chooses the transport, which gets its own settings with secrets 
     transports: [first, second],
     settings: { ...SENDER, fromName: "News", transport: "second", second_key: "made-up-value" },
   });
-  assert.deepEqual(s.plugin.capabilities, ["content:read", "network:request"]);
-  assert.deepEqual(s.plugin.allowedHosts, ["api.example.com"]);
+  assert.deepEqual(s.plugin.capabilities, ["content:read", "media:write", "media:bytes:read", "network:request", "media:read"]);
+  assert.deepEqual(s.plugin.allowedHosts, ["api.example.com", ...THUMBNAIL_HOSTS]);
   assert.equal(s.plugin.admin.settingsSchema.second_key.type, "secret");
   assert.deepEqual(s.plugin.admin.settingsSchema.transport.options.map((o) => o.value), ["fake", "second"]);
   await s.signup({ email: EMAIL });
@@ -782,7 +783,7 @@ test("sends through Amazon SES with the settings saved in the admin, the key enc
       },
     },
   });
-  assert.deepEqual(s.plugin.allowedHosts, sesTransport().allowedHosts);
+  assert.deepEqual(s.plugin.allowedHosts, [...sesTransport().allowedHosts, ...THUMBNAIL_HOSTS]);
   const stored = await s.db.selectFrom("options").selectAll().execute();
   assert.ok(JSON.stringify(stored).includes("AKIAEXAMPLE"), "the settings are in this table");
   assert.ok(!JSON.stringify(stored).includes("not-a-real-secret-key"));

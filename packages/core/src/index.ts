@@ -1,4 +1,5 @@
 export * from "./plugin.js";
+export { cloudflareImagesResizer, type ImagesBinding, type PictureResizer } from "./pictures.js";
 export {
   DEFAULT_CONSENT,
   WEEKLY_ROUND_UP,
@@ -13,6 +14,7 @@ export type {
   DeliveryEvent,
   EmailTransport,
   OutgoingEmail,
+  EmailAttachment,
   SendResult,
   TransportContext,
   TransportPrivacyFacts,

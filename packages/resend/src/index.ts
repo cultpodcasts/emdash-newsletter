@@ -50,6 +50,15 @@ function requestBody(message: OutgoingEmail): string {
     text: message.text,
     html: message.html,
     ...(Object.keys(headers).length ? { headers } : {}),
+    ...(message.attachments?.length
+      ? {
+          attachments: message.attachments.map(({ contentId, filename, content }) => ({
+            filename,
+            content,
+            content_id: contentId,
+          })),
+        }
+      : {}),
   });
 }
 
@@ -91,6 +100,7 @@ export function resendTransport(): EmailTransport {
   return {
     id: "resend",
     name: "Resend",
+    attachments: true,
     allowedHosts: [HOST],
     settings: {
       apiKey: {
