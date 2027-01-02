@@ -553,11 +553,13 @@ test("an expired request for an extra newsletter is dropped from a subscriber", 
   );
 });
 
-test("the scheduled purge works through every batch", async () => {
+test("a scheduled purge changes at most ten records, and later runs get through the rest", async () => {
   const s = await site({ options: { signupsPerHour: 1000 } });
   for (let n = 0; n < 230; n++) await s.signup({ email: `reader${n}@example.org` });
   s.clock.now += 7 * DAY;
   await s.purge();
+  assert.equal((await s.subscribers.count()), 220);
+  for (let run = 0; run < 22; run++) await s.purge();
   assert.equal(await s.count(), 0);
 });
 

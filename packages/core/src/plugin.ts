@@ -27,6 +27,7 @@ import {
   unsubscribe,
   unsubscribeTarget,
   type SignupConfig,
+  isPurgeMinute,
 } from "./signup.js";
 import { unavailable } from "./subscriber-provider.js";
 import { builtinSubscribers } from "./builtin-subscribers.js";
@@ -63,6 +64,9 @@ export function newsletter({ entrypoint, ...options }: DescriptorOptions = {}): 
     options,
   };
 }
+
+/** How many records one scheduled purge run changes at most. */
+const PURGE_RECORDS = 10;
 
 export interface PluginDependencies {
   transports?: EmailTransport[];
@@ -276,19 +280,25 @@ export function createNewsletterPlugin(
         timeout: Math.max(purgeBudgetMs, sendBudgetMs + sendTimeoutMs) + 10_000,
         handler: async (event, ctx) => {
           if (event.name === PURGE_TASK) {
-            await sweepRecord(ctx, config);
+            // A host may allow one invocation only about 50 queries (Cloudflare's free plan), so a run
+            // changes few records, and fewer when it also had the restore record to apply.
+            const most = (await sweepRecord(ctx, config)) ? PURGE_RECORDS / 2 : PURGE_RECORDS;
             const outside = external(ctx);
             if (outside) {
               // Both, whichever is in use: what was never confirmed is deleted on time.
-              await purgeExpiredSignups(storeFor(ctx), now(), { budgetMs: purgeBudgetMs });
-              await purgeExpiredSignups(outside.remote, now(), { budgetMs: purgeBudgetMs });
-            } else await config.subscribers(ctx).purge({ budgetMs: purgeBudgetMs });
+              const limits = { budgetMs: purgeBudgetMs, maxRecords: Math.ceil(most / 2) };
+              await purgeExpiredSignups(storeFor(ctx), now(), limits);
+              await purgeExpiredSignups(outside.remote, now(), limits);
+            } else await config.subscribers(ctx).purge({ budgetMs: purgeBudgetMs, maxRecords: most });
           }
           if (event.name === SEND_TASK) {
             const batch = await runSend(ctx, config, undefined, MOVE_PAGES);
             // One kind of work a run, so that none share a host's limits: a batch that sends nothing
             // can still have made many queries.
             if (batch) return;
+            // EmDash runs due tasks one after another in one invocation, where the purge would share
+            // the host's limits with what follows. A tick that comes late can still bring them together.
+            if (isPurgeMinute(config.now())) return;
             const records = config.records(ctx);
             // Nothing else until all are where they belong, or some would be missed.
             if (!(await records.settled(config.now(), MOVE_PAGES))) return;

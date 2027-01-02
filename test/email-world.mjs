@@ -35,7 +35,8 @@ export const SITE = "https://news.example.com";
 export const MINUTE = 60_000;
 export const HOUR = 60 * MINUTE;
 export const DAY = 24 * HOUR;
-export const START = Date.parse("2030-01-01T00:00:00Z");
+// Not a minute the purge is due, when the send task leaves its other work alone.
+export const START = Date.parse("2030-01-01T00:01:00Z");
 export const POSTAL_ADDRESS = "1 Example Street, Exampletown";
 export const CONTACT = "hello@example.com";
 export const ADMIN_EMAIL = "admin@example.com";

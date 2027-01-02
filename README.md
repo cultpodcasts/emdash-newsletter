@@ -610,7 +610,7 @@ Plugin storage, where the list is, is left out of EmDash's backups, exports and 
 
 ## Scheduled purge
 
-A signup that is never confirmed is deleted within 7 days, and usually sooner once its link has expired. The hash of a used token is removed once its link has expired. An EmDash plugin task does both every 15 minutes, working for at most 20 seconds and leaving any rest to the next run; used-token hashes come last. The task is created by the first signup.
+A signup that is never confirmed is deleted within 7 days, and usually sooner once its link has expired. The hash of a used token is removed once its link has expired. An EmDash plugin task does both every 15 minutes, changing at most 10 records a run (about 960 a day), working for at most 20 seconds, and leaving any rest to the next run; used-token hashes come last. So that a run stays within a host's query limit, a larger backlog, such as after a flood of signups, takes longer than that to clear. In the minutes the purge is due (:00, :15, :30 and :45), the send task does no delivery-record cleanup or expiry. This widens the margin under a host's limit and does not guarantee it. The task is created by the first signup.
 
 - **Node:** EmDash runs the task itself.
 - **Cloudflare:** tasks run only if the Worker has a `scheduled()` handler and a Cron Trigger. EmDash's own entry has one. In `src/worker.ts`:

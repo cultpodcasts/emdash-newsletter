@@ -145,7 +145,7 @@ const block = (text) => ({
 /** The plugin on a libSQL list, in a site with its own in-memory database. */
 async function site(subscriberStore, options, more = {}, transport = {}) {
   const fake = createFakeTransport(transport);
-  const clock = { now: Date.parse("2030-01-01T00:00:00Z") };
+  const clock = { now: Date.parse("2030-01-01T00:01:00Z") };
   const logs = [];
   const scheduled = [];
   const db = new Kysely({ dialect: createDialect({ url: ":memory:" }) });
