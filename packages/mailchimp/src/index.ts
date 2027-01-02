@@ -275,8 +275,9 @@ export function mailchimpContactService(): ContactService {
         description: 'The tag of a text merge field for each newsletter\'s proof of consent, such as "weekly=CONSWEEK".',
       },
     },
-    checkSettings(settings) {
-      setupOf(settings);
+    checkSettings(settings, newsletters = []) {
+      const setup = setupOf(settings);
+      for (const newsletter of newsletters) entryFor(setup, newsletter);
     },
     privacyFacts: () => ({
       heldIn:

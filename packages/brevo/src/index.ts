@@ -229,9 +229,10 @@ export function brevoContactService(): ContactService {
         description: 'The Brevo list for each newsletter, such as "weekly=3".',
       },
     },
-    checkSettings(settings) {
+    checkSettings(settings, newsletters = []) {
       apiKeyOf(settings);
-      listsOf(settings);
+      const lists = listsOf(settings);
+      for (const newsletter of newsletters) listFor(lists, newsletter);
       attributeOf(settings);
     },
     privacyFacts: () => ({ heldIn: "Our mailing list is held for us by Brevo, a contact management service." }),
@@ -286,6 +287,11 @@ export function brevoContactService(): ContactService {
         throw unexpected();
       }
       if (stored.attributes?.[attribute] !== proof) {
+        // Taken off the lists this put them on, and any asked for with no proof at all, such as by a
+        // run whose undoing failed: no campaign may reach them without proof.
+        const kept = consentOn(stored, attribute);
+        const off = listIds.filter((id, i) => !before?.listIds.includes(id) || !kept[newsletters[i]!]);
+        if (off.length) await call(context, "PUT", `/contacts/${stored.id}`, { unlinkListIds: off });
         throw new BrevoError("BrevoConsentNotKept", "Brevo did not keep the proof of consent");
       }
       if (blocked) {

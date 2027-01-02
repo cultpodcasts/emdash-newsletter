@@ -202,6 +202,10 @@ test("mailchimp: refuses bad settings without calling Mailchimp", async () => {
     await assert.rejects(service.find(ADA, context), /check these/);
     assert.equal(fake.requests.length, 0);
   }
+  // Where someone is to be added or emailed, every newsletter of the site's must be set up.
+  const { service: mailchimp, context: set } = setUp(SETTINGS);
+  assert.throws(() => mailchimp.checkSettings(set.settings, ["weekly", "not-set-up"]), /group IDs/);
+  mailchimp.checkSettings(set.settings, ["weekly", "monthly"]);
   const wrong = setUp({ ...SETTINGS, audienceId: "other" });
   await assert.rejects(wrong.service.find(ADA, wrong.context), /audience ID/);
 });

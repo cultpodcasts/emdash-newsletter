@@ -2,7 +2,7 @@
   "name": "@cultpodcasts/emdash-newsletter-kit",
   "version": "0.0.1",
   "private": true,
-  "description": "Kit contact list service for the EmDash newsletter plugin (in development; the plugin cannot use it yet)",
+  "description": "Kit contact list service for the EmDash newsletter plugin (in development, not published)",
   "license": "MIT",
   "type": "module",
   "exports": {

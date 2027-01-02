@@ -2,7 +2,7 @@
 
 [Brevo](https://www.brevo.com/) as the holder of the mailing list, for the [EmDash newsletter plugin](https://github.com/cultpodcasts/emdash-newsletter#readme). It manages the list only: an email transport still sends.
 
-**In development. The plugin cannot use it yet, so there is nothing to set up, and it is not published. It has never been run against Brevo.** It implements the plugin's `ContactService` interface ([`contact-service.ts`](../core/src/contact-service.ts)).
+**It has never been run against Brevo.** Pass `brevoContactService()` to the plugin as `contactService` ([how that works](https://github.com/cultpodcasts/emdash-newsletter#contact-service)). Every newsletter needs a list.
 
 ## What it does in Brevo
 
@@ -10,7 +10,7 @@
 |-|-|
 | A newsletter | One Brevo list |
 | Proof of consent | JSON in a text contact attribute, `NEWSLETTER_CONSENT` unless set otherwise |
-| Subscribing | Creates or updates the contact, adds it to the list and saves the proof. Only then is a campaign block cleared |
+| Subscribing | Creates or updates the contact, adds it to the list and saves the proof. Only then is a campaign block cleared. Where the proof reads back changed, the contact is taken off the lists just added, and off any asked for that it holds no proof for |
 | Unsubscribing from one newsletter | Removes the contact from that list, and its proof |
 | Unsubscribing from all, or from the last newsletter left | Also blocks the contact for email campaigns (provisional, [freedomtimes#351](https://github.com/cultpodcasts/freedomtimes/issues/351)) |
 | A bounce or complaint | Blocks the contact |

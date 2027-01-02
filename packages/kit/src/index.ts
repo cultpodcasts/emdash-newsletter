@@ -280,9 +280,10 @@ export function kitContactService(): ContactService {
         description: `The key of a custom field you have made in Kit, for proof of consent. Empty means "${CONSENT_FIELD}".`,
       },
     },
-    checkSettings(settings) {
+    checkSettings(settings, newsletters = []) {
       apiKeyOf(settings);
-      tagsOf(settings);
+      const tags = tagsOf(settings);
+      for (const newsletter of newsletters) tagFor(tags, newsletter);
       fieldOf(settings);
     },
     privacyFacts: () => ({

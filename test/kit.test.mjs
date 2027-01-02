@@ -228,6 +228,10 @@ test("kit: refuses bad settings without calling Kit, and a missing tag before wr
     await assert.rejects(service.find(ADA, context), /check these/);
     assert.equal(fake.requests.length, 0);
   }
+  // Where someone is to be added or emailed, every newsletter of the site's must have its tag.
+  const { service: kit } = setUp({ ...SETTINGS, tags: "weekly=3" });
+  assert.throws(() => kit.checkSettings({ ...SETTINGS, tags: "weekly=3" }, ["weekly", "monthly"]), /tag IDs/);
+  kit.checkSettings({ ...SETTINGS, tags: "weekly=3" }, ["weekly"]);
   const wrong = setUp({ ...SETTINGS, tags: "weekly=8" });
   await assert.rejects(wrong.service.activate(ADA, proof("weekly"), wrong.context), /tag IDs/);
   assert.equal(writes(wrong.fake), 0);

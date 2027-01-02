@@ -2,7 +2,7 @@
 
 [Kit](https://kit.com/) (formerly ConvertKit) as the holder of the mailing list, for the [EmDash newsletter plugin](https://github.com/cultpodcasts/emdash-newsletter#readme). It manages the list only: an email transport still sends.
 
-**In development. The plugin cannot use it yet, so there is nothing to set up, and it is not published. It has never been run against Kit.** It implements the plugin's `ContactService` interface ([`contact-service.ts`](../core/src/contact-service.ts)).
+**In development, and not published. The plugin can take it as its [`contactService`](../../README.md#contact-service). It has never been run against Kit.** It implements the plugin's `ContactService` interface ([`contact-service.ts`](../core/src/contact-service.ts)).
 
 ## Two things Kit's API cannot do
 

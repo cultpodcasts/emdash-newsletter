@@ -10,6 +10,7 @@
  */
 import type { RouteContext } from "emdash";
 import { banner, record, type Block } from "./blocks.js";
+import type { AtService } from "./contact-list.js";
 import type { DeliveryRecords } from "./delivery-records.js";
 import type { MoveStatus } from "./external-store.js";
 import type { Side } from "./move.js";
@@ -40,7 +41,7 @@ const BACK: Block = { type: "actions", elements: [BACK_BUTTON] };
 /** Block Kit takes at most 64 KiB in one string; this leaves room for characters of up to 4 bytes. */
 const PART_LENGTH = 16_000;
 
-const day = (time: string) => time.slice(0, 10);
+const day = (time: string) => time.slice(0, 10) || "Not known";
 
 const stats = ({ confirmed, unconfirmed, notEmailed }: Counts): Block => ({
   type: "stats",
@@ -55,28 +56,53 @@ const nameOf = (id: string, { newsletters }: ResolvedOptions) => newsletters.fin
 
 const isConfirmed = ({ subscriptions }: Held) => Object.keys(subscriptions).length > 0;
 
+/** With a contact service the counts are its own, a newsletter at a time. */
+async function serviceStats(service: AtService, { newsletters }: ResolvedOptions): Promise<Block> {
+  const items = await Promise.all(
+    newsletters.map(async ({ id, name }) => {
+      const { listed, blocked } = await service.counts(id);
+      return [
+        { label: `${name}: listed`, value: listed },
+        { label: `${name}: blocked`, value: blocked },
+      ];
+    }),
+  );
+  return { type: "stats", items: items.flat() };
+}
+
+const countsOf = async (subscribers: SubscriberProvider, options: ResolvedOptions, service: AtService | null) =>
+  service ? serviceStats(service, options) : stats(await subscribers.counts());
+
 /** The newsletters of one row, saying which are still waiting. */
-function newslettersOf({ subscriptions, pending }: Held, options: ResolvedOptions): string {
+function newslettersOf({ subscriptions, pending, unproven = [] }: Held, options: ResolvedOptions): string {
   const waiting = Object.keys(pending).filter((id) => !subscriptions[id]);
   return [
     ...Object.keys(subscriptions).map((id) => nameOf(id, options)),
     ...waiting.map((id) => `${nameOf(id, options)} (not confirmed)`),
+    ...unproven.map((id) => `${nameOf(id, options)} (no proof of consent)`),
   ].join(", ");
 }
 
-async function list(subscribers: SubscriberProvider, options: ResolvedOptions, cursor?: string): Promise<Response> {
+async function list(
+  subscribers: SubscriberProvider,
+  options: ResolvedOptions,
+  service: AtService | null,
+  cursor?: string,
+): Promise<Response> {
   const [counts, { items, cursor: next }] = await Promise.all([
-    subscribers.counts(),
+    countsOf(subscribers, options, service),
     subscribers.list({ limit: PAGE_SIZE, ...(cursor ? { cursor } : {}) }),
   ]);
   const unreadable = items.some(({ address }) => address === null);
   return {
     blocks: [
       HEADER,
-      stats(counts),
+      counts,
       {
         type: "context",
-        text: "Newest first. Addresses that unsubscribed, bounced or complained are not listed: look one up on the Suppressions page. Admins cannot add anyone: people sign up and confirm for themselves.",
+        text: service
+          ? `${service.name} holds the list, and this shows one newsletter's at a time. Someone with no proof of consent, such as one added at ${service.name}, is not sent newsletters. Admins cannot add anyone here: people sign up and confirm for themselves.`
+          : "Newest first. Addresses that unsubscribed, bounced or complained are not listed: look one up on the Suppressions page. Admins cannot add anyone: people sign up and confirm for themselves.",
       },
       ...(unreadable
         ? [banner("Some addresses cannot be read", "The key they were stored under is not in EMDASH_ENCRYPTION_KEY.")]
@@ -96,7 +122,7 @@ async function list(subscribers: SubscriberProvider, options: ResolvedOptions, c
         ],
         rows: items.map((held) => ({
           address: held.address ?? "Cannot be read",
-          status: isConfirmed(held) ? "Confirmed" : "Not confirmed",
+          status: isConfirmed(held) ? "Confirmed" : held.unproven?.length ? "No proof of consent" : "Not confirmed",
           newsletters: newslettersOf(held, options),
           since: day(held.createdAt),
           view: held.address
@@ -192,9 +218,10 @@ async function movePart(ctx: RouteContext, config: SignupConfig): Promise<Block[
 }
 
 /** One line per newsletter, with the proof of consent. */
-function consents({ subscriptions, pending }: Held, options: ResolvedOptions): Block[] {
+function consents({ subscriptions, pending, unproven = [] }: Held, options: ResolvedOptions): Block[] {
   const how = (source: string) => (source === "form" ? "the signup form" : "the JSON route");
   return [
+    ...unproven.map((id) => ({ label: nameOf(id, options), value: "No proof of consent" })),
     ...Object.entries(subscriptions).map(([id, consent]) => ({
       label: nameOf(id, options),
       value: `Confirmed ${day(consent.confirmedAt)}, asked for ${day(consent.requestedAt)} by ${how(consent.source)}, consent wording ${consent.textVersion}`,
@@ -207,7 +234,7 @@ function consents({ subscriptions, pending }: Held, options: ResolvedOptions): B
 }
 
 /** The buttons about one person, whether or not the list still holds them. */
-function personButtons(address: string): Block[] {
+function personButtons(address: string, service: AtService | null): Block[] {
   return [
     { type: "button", action_id: "download", label: "Show their data", value: { address } },
     {
@@ -218,7 +245,7 @@ function personButtons(address: string): Block[] {
       style: "danger",
       confirm: {
         title: "Erase this person's data?",
-        text: `${address} is removed from the list as if they had unsubscribed from everything, keeping a keyed hash so they are not emailed. Delivery records of round-ups that finished sending are deleted, as are those of a cancelled one once the send task has closed it, ${DELIVERY_KEPT_DAYS} days or more after it was cancelled. For any other still sending, paused or cancelled, which round-up and how it ended stay, so it is not sent twice. Database backups and the email service's own records are not touched. You cannot undo this.`,
+        text: `${address} is removed from the list as if they had unsubscribed from everything, keeping a keyed hash so they are not emailed. Delivery records of round-ups that finished sending are deleted, as are those of a cancelled one once the send task has closed it, ${DELIVERY_KEPT_DAYS} days or more after it was cancelled. For any other still sending, paused or cancelled, which round-up and how it ended stay, so it is not sent twice. ${service ? ` ${service.name} is asked to delete its contact.` : ""} Database backups and the email service's own records are not touched. You cannot undo this.`,
         confirm: "Erase",
         deny: "Keep",
         style: "danger",
@@ -310,6 +337,7 @@ async function erase(
 ): Promise<Response> {
   const records = config.records(ctx);
   const { options } = config;
+  const service = (await config.atService?.(ctx)) ?? null;
   const now = config.now();
   // Off the list first, so that no batch takes them up afterwards. An address the list does not
   // hold is not recorded.
@@ -324,7 +352,23 @@ async function erase(
   const { deleted, kept, busy, moving } = erased;
   // Never the address, or its hash.
   if (held || deleted || kept) ctx.log.info("newsletter subscriber data erased", { user: ctx.user?.id ?? null });
-  const page = await detail(subscribers, options, address);
+  // After their references are read, which it would take with it.
+  let atService: Awaited<ReturnType<AtService["erase"]>> | "failed" | null = null;
+  if (service) {
+    try {
+      atService = await service.erase(address, vaults);
+    } catch {
+      atService = "failed";
+    }
+  }
+  const page = await detail(subscribers, options, service, address);
+  if (atService === "failed" || atService === "blocked") {
+    const message =
+      atService === "failed"
+        ? `Erased here, but ${service!.name} did not delete its contact. Erase again.`
+        : `Erased here, but ${service!.name} could not confirm its contact is deleted. Check, and delete it in ${service!.name}'s own screens.`;
+    return { ...page, toast: { type: "error", message } };
+  }
   if (!written) {
     return { ...page, toast: { type: "error", message: `Erased here, ${NOT_RECORDED}. Erase again.` } };
   }
@@ -338,11 +382,16 @@ async function erase(
       toast: { type: "error", message: "Partly erased: an email may still be on its way. Erase again in a few minutes." },
     };
   }
-  const message = held || deleted || kept ? "Erased." : "There was nothing to erase.";
-  return { ...page, toast: { type: held || deleted || kept ? "success" : "error", message } };
+  const any = held || deleted || kept || atService === "deleted";
+  return { ...page, toast: { type: any ? "success" : "error", message: any ? "Erased." : "There was nothing to erase." } };
 }
 
-async function detail(subscribers: SubscriberProvider, options: ResolvedOptions, address: string): Promise<Response> {
+async function detail(
+  subscribers: SubscriberProvider,
+  options: ResolvedOptions,
+  service: AtService | null,
+  address: string,
+): Promise<Response> {
   const [found, standing] = await Promise.all([subscribers.held(address), subscribers.suppression(address)]);
   const suppressed = standing.unsubscribed || standing.reported !== null;
   const notEmailed: Block = {
@@ -355,7 +404,7 @@ async function detail(subscribers: SubscriberProvider, options: ResolvedOptions,
         HEADER,
         banner("Not on the list", `Nothing is held on the list about ${address}.`, "default"),
         ...(suppressed ? [notEmailed] : []),
-        { type: "actions", elements: [...personButtons(address), BACK_BUTTON] },
+        { type: "actions", elements: [...personButtons(address, service), BACK_BUTTON] },
       ],
     };
   }
@@ -384,13 +433,15 @@ async function detail(subscribers: SubscriberProvider, options: ResolvedOptions,
             style: "danger",
             confirm: {
               title: "Remove this address?",
-              text: `As if ${address} had unsubscribed from everything: what is held is deleted, except a keyed hash so it is not emailed again, and so are delivery records of round-ups that finished sending. You cannot undo this. Only they can, by signing up and confirming.`,
+              text: service
+                ? `As if ${address} had unsubscribed from everything: ${service.name} keeps the address, marked as not to be emailed, and delivery records of round-ups that finished sending are deleted. You cannot undo this. Only they can, by signing up and confirming.`
+                : `As if ${address} had unsubscribed from everything: what is held is deleted, except a keyed hash so it is not emailed again, and so are delivery records of round-ups that finished sending. You cannot undo this. Only they can, by signing up and confirming.`,
               confirm: "Remove",
               deny: "Keep",
               style: "danger",
             },
           },
-          ...personButtons(address),
+          ...personButtons(address, service),
           BACK_BUTTON,
         ],
       },
@@ -408,9 +459,10 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
       return { blocks: [HEADER, banner("Subscribers", "Set EMDASH_ENCRYPTION_KEY first.", "error")] };
     }
     const subscribers = config.subscribers(ctx, { vaults });
+    const service = (await config.atService?.(ctx)) ?? null;
     // Before the action is looked at: nothing below this is for a token.
     if (!isSignedInPerson(ctx)) {
-      return { blocks: [HEADER, stats(await subscribers.counts()), banner("Counts only", COUNTS_ONLY, "default")] };
+      return { blocks: [HEADER, await countsOf(subscribers, config.options, service), banner("Counts only", COUNTS_ONLY, "default")] };
     }
     if (["lookup", "view", "remove", "download", "erase"].includes(action as string)) {
       let address: string;
@@ -427,7 +479,7 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
       if (action === "erase") {
         return await erase(ctx, config, subscribers, vaults, address);
       }
-      if (action !== "remove") return await detail(subscribers, config.options, address);
+      if (action !== "remove") return await detail(subscribers, config.options, service, address);
       // Only what is held is removed: this must not record an address nobody signed up with.
       const held = (await subscribers.held(address)).length > 0;
       if (held) {
@@ -438,11 +490,11 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
         await forgetAddress(ctx, config.records(ctx), subscribers, address, config.now());
         if (!written) {
           const message = `Removed, ${NOT_RECORDED}. Use Erase their data on this address to record it.`;
-          return { ...(await detail(subscribers, config.options, address)), toast: { type: "error", message } };
+          return { ...(await detail(subscribers, config.options, service, address)), toast: { type: "error", message } };
         }
       }
       return {
-        ...(await list(subscribers, config.options)),
+        ...(await list(subscribers, config.options, service)),
         toast: held
           ? { type: "success", message: "Removed from the list." }
           : { type: "error", message: "There was nothing to remove." },
@@ -455,7 +507,7 @@ export async function subscribersAdmin(ctx: RouteContext, config: SignupConfig):
     const move = await movePart(ctx, config);
     // Made after the move's step, so that it shows what is there now.
     const after = config.subscribers(ctx, { vaults });
-    const page = await list(after, config.options, typeof cursor === "string" ? cursor : undefined);
+    const page = await list(after, config.options, service, typeof cursor === "string" ? cursor : undefined);
     const blocks = [page.blocks[0]!, ...move, ...page.blocks.slice(1)];
     return { blocks, ...(toast ? { toast } : {}) };
   } catch (error) {

@@ -80,7 +80,14 @@ export type SignupDecision =
    */
   | { action: "none"; lastSendFailed: boolean };
 
-export type Confirmation = "confirmed" | "already-confirmed" | "invalid-link";
+export type Confirmation =
+  | "confirmed"
+  | "already-confirmed"
+  | "invalid-link"
+  /** A contact service that holds the list will not subscribe them again through its API. */
+  | "resubscribe-at-service"
+  /** It did not subscribe them just now; the link still works. */
+  | "confirm-failed";
 
 /** "unsubscribed-all" when the subscriber has no newsletter left. */
 export type Unsubscription = "unsubscribed" | "unsubscribed-all";
@@ -106,6 +113,8 @@ export interface Held {
   subscriptions: Record<string, Consent>;
   /** Asked for and not yet confirmed, by newsletter id. */
   pending: Record<string, ConsentRequest>;
+  /** On the list with no proof of consent, such as someone added at a contact service. */
+  unproven?: string[];
 }
 
 /** What the list holds under one of the references an address can have. */
@@ -143,6 +152,8 @@ export interface SubscriberFacts {
    * `holdsRecords` when the delivery records are in it too.
    */
   separate?: { dataLocation?: string; backupRetention?: string; holdsRecords?: boolean };
+  /** Set when a contact service holds the list, with what the site says of it. */
+  service?: { name: string; location?: string; agreement?: string };
 }
 
 export interface SubscriberProvider {
