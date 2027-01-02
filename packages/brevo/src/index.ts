@@ -286,9 +286,11 @@ export function brevoContactService(): ContactService {
         throw unexpected();
       }
       if (stored.attributes?.[attribute] !== proof) {
-        // Taken off the lists this put them on, so that no campaign reaches them without proof.
-        const added = listIds.filter((id) => !before?.listIds.includes(id));
-        if (added.length) await call(context, "PUT", `/contacts/${stored.id}`, { unlinkListIds: added });
+        // Taken off the lists this put them on, and any asked for with no proof at all, such as by a
+        // run whose undoing failed: no campaign may reach them without proof.
+        const kept = consentOn(stored, attribute);
+        const off = listIds.filter((id, i) => !before?.listIds.includes(id) || !kept[newsletters[i]!]);
+        if (off.length) await call(context, "PUT", `/contacts/${stored.id}`, { unlinkListIds: off });
         throw new BrevoError("BrevoConsentNotKept", "Brevo did not keep the proof of consent");
       }
       if (blocked) {
