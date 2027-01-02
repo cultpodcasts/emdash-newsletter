@@ -1,0 +1,44 @@
+# @cultpodcasts/emdash-newsletter-kit
+
+[Kit](https://kit.com/) (formerly ConvertKit) as the holder of the mailing list, for the [EmDash newsletter plugin](https://github.com/cultpodcasts/emdash-newsletter#readme). It manages the list only: an email transport still sends.
+
+**In development. The plugin cannot use it yet, so there is nothing to set up, and it is not published. It has never been run against Kit.** It implements the plugin's `ContactService` interface ([`contact-service.ts`](../core/src/contact-service.ts)).
+
+## Two things Kit's API cannot do
+
+- **Subscribe again someone who has left.** Unsubscribing, and a bounce or complaint, put the subscriber in Kit's `cancelled` state, which its API does not undo. Signing up again on your site then fails (`KitNotActive`): they need a Kit form, or you. This covers leaving the last newsletter, as someone who left is [kept, blocked](https://github.com/cultpodcasts/freedomtimes/issues/351). So does a subscriber Kit holds as not yet confirmed (`inactive`).
+- **Delete a subscriber.** Erasing unsubscribes them, removes the site's tags and the proof of consent, then fails (`KitDeletionNotAllowed`) so that you delete them in Kit's own screens. It succeeds once Kit no longer holds the address.
+
+## What it does in Kit
+
+| | |
+|-|-|
+| A newsletter | One Kit tag |
+| Proof of consent | JSON in a custom field, `newsletter_consent` unless set otherwise |
+| Subscribing | Creates the subscriber if new, saves the proof and reads it back, then adds the tag |
+| Unsubscribing from one newsletter | Removes the tag and its proof |
+| Unsubscribing from all, or from the last newsletter left | Also unsubscribes them in Kit (`cancelled`), which stops every email of the account to them |
+| A bounce or complaint | Unsubscribes them in Kit |
+
+## Settings
+
+Before using it, make a tag for each newsletter and a custom field for proof of consent.
+
+| Setting | |
+|---------|-|
+| API key | A v4 key, a `secret` setting, stored encrypted by EmDash |
+| Tag IDs | The tag for each newsletter, such as `weekly=3` |
+| Consent field | The custom field's key. Empty means `newsletter_consent` |
+
+## What is untested
+
+Written from [Kit's API reference](https://developers.kit.com/llms.txt) (read 2 January 2027) and tested against a fake built from the same pages, so the tests show nothing about Kit itself. To check with a real account:
+
+- how long a custom field value can be, and whether Kit gives it back unchanged;
+- whether the subscribers of a tag carry custom fields, which the proof is read from, and where `total_count` is given;
+- what unsubscribing or tagging someone already `cancelled` answers;
+- how soon a new subscriber is found by address: Kit says its lists are eventually consistent;
+- whether someone deleted in Kit's screens can be added again through the API;
+- the rate limit, documented as 120 requests a minute for an API key. One signup takes about 10.
+
+Kit takes the email address in the request's URL when it looks someone up, so a host that logs outgoing URLs logs it.

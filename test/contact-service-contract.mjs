@@ -1,5 +1,7 @@
 // What any ContactService must do (packages/core/src/contact-service.ts). `setUp` gives a service and
 // the context to call it with, over an empty account with lists for "weekly" and "monthly".
+// `resubscribes: false` is for a service whose API cannot lift its block, and `deletes: false` for one
+// that cannot delete: each must say so, and still leave no one mailable.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -21,7 +23,7 @@ export const proof = (...newsletters) =>
     ]),
   );
 
-export function contactServiceContract(name, setUp) {
+export function contactServiceContract(name, setUp, { resubscribes = true, deletes = true } = {}) {
   const contract = (title, run) => test(`${name}: ${title}`, () => run(setUp()));
   const addresses = async (service, context, newsletter = "weekly") =>
     (await service.recipients(newsletter, { limit: 100 }, context)).items.map(({ address }) => address);
@@ -59,6 +61,11 @@ export function contactServiceContract(name, setUp) {
     assert.equal(await service.unsubscribe(reference, null, context), "unsubscribed-all");
     assert.deepEqual(await service.find(ADA, context), { reference, newsletters: [], blocked: true, consent: {} });
     assert.deepEqual(await addresses(service, context), []);
+    if (!resubscribes) {
+      await assert.rejects(service.activate(ADA, proof("weekly"), context), { resubscribeAtService: true });
+      assert.deepEqual(await addresses(service, context), []);
+      return;
+    }
     assert.deepEqual((await service.activate(ADA, proof("weekly"), context)).newsletters, ["weekly"]);
     assert.deepEqual(await addresses(service, context), [ADA]);
   });
@@ -75,6 +82,12 @@ export function contactServiceContract(name, setUp) {
   contract("confirming after a report brings back only what was confirmed", async ({ service, context }) => {
     await service.activate(ADA, proof("weekly", "monthly"), context);
     await service.suppress(ADA, context);
+    if (!resubscribes) {
+      await assert.rejects(service.activate(ADA, proof("weekly"), context), { resubscribeAtService: true });
+      assert.deepEqual(await addresses(service, context), []);
+      assert.deepEqual(await addresses(service, context, "monthly"), []);
+      return;
+    }
     const contact = await service.activate(ADA, proof("weekly"), context);
     assert.deepEqual(contact.newsletters, ["weekly"]);
     assert.deepEqual(contact.consent, proof("weekly"));
@@ -111,10 +124,18 @@ export function contactServiceContract(name, setUp) {
   });
 
   contract("erases, safely repeated", async ({ service, context }) => {
-    await service.activate(ADA, proof("weekly"), context);
-    await service.erase(ADA, context);
-    await service.erase(ADA, context);
-    assert.equal(await service.find(ADA, context), null);
+    const { reference } = await service.activate(ADA, proof("weekly"), context);
+    await service.erase(BOB, context);
+    if (deletes) {
+      await service.erase(ADA, context);
+      await service.erase(ADA, context);
+      assert.equal(await service.find(ADA, context), null);
+    } else {
+      await assert.rejects(service.erase(ADA, context), { retryable: false });
+      await assert.rejects(service.erase(ADA, context), { retryable: false });
+      assert.deepEqual(await service.find(ADA, context), { reference, newsletters: [], blocked: true, consent: {} });
+      assert.ok(!JSON.stringify(await service.exportData(ADA, context)).includes("policyVersion"));
+    }
     assert.deepEqual(await addresses(service, context), []);
   });
 
