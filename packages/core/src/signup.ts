@@ -2,6 +2,7 @@ import { PluginRouteError, type PluginContext, type RouteContext } from "emdash"
 import { alreadySubscribedMessage, confirmationMessage, type MessageBody, type MessageContext } from "./messages.js";
 import type { ResolvedOptions } from "./options.js";
 import type { DeliveryRecords } from "./delivery-records.js";
+import type { externalList } from "./external-store.js";
 import type { PictureResizer } from "./pictures.js";
 import type { AtService } from "./contact-list.js";
 import { forgetDeliveries } from "./person.js";
@@ -26,6 +27,8 @@ export interface SignupConfig {
   transports: EmailTransport[];
   /** The subscriber records themselves, for the send: the site's storage, or the external database. */
   store: (ctx: PluginContext) => SubscriberStore;
+  /** Set when a separate database was given: where the list is, and moving it (external-store.ts). */
+  list?: (ctx: PluginContext) => ReturnType<typeof externalList>;
   /** Delivery records and queued cleanups: wherever the list is. */
   records: (ctx: PluginContext) => DeliveryRecords;
   /** Where unsubscribes and erasures are also recorded, for restores (restore-record.ts). */
@@ -170,7 +173,7 @@ async function createMailer(ctx: RouteContext, config: SignupConfig) {
   }
   if (await config.notMoved?.(ctx)) {
     ctx.log.error(
-      "signup unavailable, this site's storage still holds subscribers, so the contact service is not in use. See the plugin's README",
+      "signup unavailable, the list is still in this site's storage or a separate database, so the contact service is not in use. See the plugin's README",
     );
     throw unavailable();
   }

@@ -256,7 +256,7 @@ async function blockers(
 ): Promise<string[]> {
   const reasons = [...problems];
   if (await config.notMoved?.(ctx)) {
-    reasons.push("This site's storage still holds subscribers, so the contact service is not in use. See the plugin's README.");
+    reasons.push("The list is still in this site's storage or a separate database, so the contact service is not in use. See the plugin's README.");
   }
   try {
     await (await config.atService?.(ctx))?.ready();

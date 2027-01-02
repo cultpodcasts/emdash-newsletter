@@ -37,7 +37,8 @@ import { unavailable, type SubscriberProvider } from "./subscriber-provider.js";
 import { builtinSubscribers } from "./builtin-subscribers.js";
 import { loadSender, senderLine, WITHDRAWAL } from "./sender.js";
 import { purgeExpiredSignups, storeFor, SUBSCRIBER_INDEXES } from "./subscribers.js";
-import { externalList, type ExternalSubscriberStore } from "./external-store.js";
+import { externalList, siteList, type ExternalSubscriberStore } from "./external-store.js";
+import { readListState } from "./move.js";
 import { siteRecords } from "./delivery-records.js";
 import { openVaults } from "./vault.js";
 import { applyTo, applyToAddress, sweepRecord, type RestoreRecord } from "./restore-record.js";
@@ -228,15 +229,23 @@ export function createNewsletterPlugin(
     }
   }
   const resolved = resolveOptions(options);
-  /** Subscribers still in this site's storage mean that the list has not moved to the service. */
-  const notMoved = async (ctx: PluginContext) => !!(await storeFor(ctx).count({ status: "active" }));
+  /**
+   * Subscribers still in this site's storage, or a list a move took to a separate database, mean that
+   * the list is not the service's, and neither is what is known of who is not to be emailed.
+   */
+  const notMoved = async (ctx: PluginContext) => {
+    const state = (await readListState(ctx))?.value;
+    if (state && (state.at === "external" || state.move)) return true;
+    return !!(await storeFor(ctx).count({ status: "active" }));
+  };
   const external = (ctx: PluginContext) => (subscriberStore ? externalList(ctx, subscriberStore) : null);
   const config: SignupConfig = {
     options: resolved,
     transports,
     ...(restoreRecord ? { restoreRecord } : {}),
     ...(resizePicture ? { resizePicture } : {}),
-    store: (ctx) => external(ctx)?.sending ?? storeFor(ctx),
+    ...(subscriberStore ? { list: (ctx: PluginContext) => externalList(ctx, subscriberStore) } : {}),
+    store: (ctx) => external(ctx)?.records ?? siteList(ctx),
     records: (ctx) => external(ctx)?.deliveryRecords() ?? siteRecords(ctx),
     ...(contactService
       ? {
@@ -251,8 +260,9 @@ export function createNewsletterPlugin(
           // Without a usable key, what needs one answers that it is unavailable.
           const vaults = request?.vaults ?? (await openVaults().catch(() => []));
           if (await notMoved(ctx)) {
-            // The list is still the one here. It can be left, but not joined.
-            const here = builtinSubscribers(storeFor(ctx), resolved, { now, ...request, vaults });
+            // The list is still the one here. It can be left, but not joined. Where it was moved away,
+            // siteList answers that it is unavailable.
+            const here = builtinSubscribers(siteList(ctx), resolved, { now, ...request, vaults });
             const closed = async (): Promise<never> => {
               throw unavailable();
             };
@@ -267,20 +277,18 @@ export function createNewsletterPlugin(
         });
       }
       const outside = external(ctx);
-      const list = builtinSubscribers(outside?.records ?? storeFor(ctx), resolved, { now, ...request });
-      if (!outside && !restoreRecord) return list;
+      const list = builtinSubscribers(outside?.records ?? siteList(ctx), resolved, { now, ...request });
+      if (!restoreRecord) return list;
       return {
         ...list,
         async signup(input) {
-          await outside?.requireExternal();
           // A restored list may not know of a bounce or an unsubscribe yet.
           await applyToAddress(ctx, config, request?.vaults ?? [], input.email);
           return list.signup(input);
         },
         async confirm(token) {
-          await outside?.requireExternal();
           // A link on a restored list may be to something ended since.
-          const holder = restoreRecord ? await list.holderOf(token) : undefined;
+          const holder = await list.holderOf(token);
           if (holder) await applyTo(ctx, config, [holder]);
           return list.confirm(token);
         },
@@ -388,7 +396,8 @@ export function createNewsletterPlugin(
             // changes few records, and fewer when it also had the restore record to apply.
             const most = (await sweepRecord(ctx, config)) ? PURGE_RECORDS / 2 : PURGE_RECORDS;
             const outside = external(ctx);
-            if (outside) {
+            // During a move the provider purges both, and the old copy is cut down with it.
+            if (outside && !(await readListState(ctx))?.value.move) {
               // Both, whichever is in use: what was never confirmed is deleted on time.
               const limits = { budgetMs: purgeBudgetMs, maxRecords: Math.ceil(most / 2) };
               await purgeExpiredSignups(storeFor(ctx), now(), limits);
@@ -396,6 +405,8 @@ export function createNewsletterPlugin(
             } else await config.subscribers(ctx).purge({ budgetMs: purgeBudgetMs, maxRecords: most });
           }
           if (event.name === SEND_TASK) {
+            // A move of the list has the run to itself.
+            if (await external(ctx)?.moveStep(config.now(), resolved.sendBatchSize)) return;
             const batch = await runSend(ctx, config, undefined, MOVE_PAGES);
             // One kind of work a run, so that none share a host's limits: a batch that sends nothing
             // can still have made many queries.

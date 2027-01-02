@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 
 export const REGISTRY = "https://npm.pkg.github.com";
 // Core first: the other packages declare it as a peer dependency.
-export const PACKAGE_DIRS = ["core", "ses", "postmark", "resend", "sql", "brevo"];
+export const PACKAGE_DIRS = ["core", "ses", "postmark", "resend", "sql", "brevo", "kit", "mailchimp"];
 
 // Both flags are needed: an "@cultpodcasts:registry" line in any .npmrc beats a bare
 // --registry, and could send the request to another feed, including npmjs.com.

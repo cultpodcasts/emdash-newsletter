@@ -369,6 +369,16 @@ test("while this site's storage holds subscribers the service is not used", asyn
   assert.deepEqual([s.fake.sent.length, s.calls], [0, []]);
 });
 
+test("a list moved to a separate database is not taken for the service's", async () => {
+  for (const state of [{ at: "external" }, { at: "site", move: {} }]) {
+    const s = await site();
+    const counters = new PluginStorageRepository(s.db, PLUGIN_ID, "counters", s.plugin.storage.counters.indexes);
+    await counters.put("list-location", state);
+    assert.equal((await s.signup()).error.code, "UNAVAILABLE");
+    assert.deepEqual([s.fake.sent.length, s.calls], [0, []]);
+  }
+});
+
 test("without the service's settings nothing is stored or sent", async () => {
   const s = await site({ apiKey: "" });
   assert.equal((await s.signup()).error.code, "UNAVAILABLE");
