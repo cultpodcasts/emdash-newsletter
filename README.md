@@ -427,7 +427,7 @@ import { cloudflareImagesResizer, createNewsletterPlugin } from "@cultpodcasts/e
 createNewsletterPlugin(options, { transports, resizePicture: cloudflareImagesResizer(env.IMAGES) });
 ```
 
-**Not tried against Cloudflare**, only a stand-in in the tests. Elsewhere, give a function of the same shape (`PictureResizer`). Copies no wider than 1136 pixels are tried first, then 568 at lower quality; a GIF is left as it is. Originals up to 10 MB are read. Only the attached copy is changed, not your library. A preview makes the copies afresh, up to three for each picture, and one request does all of it, so mind your host's limits on a post with very many.
+**Not tried against Cloudflare**, only a stand-in in the tests. Elsewhere, give a function of the same shape (`PictureResizer`). Copies no wider than 1136 pixels are tried first, then 568 at lower quality; a GIF is left as it is. Originals up to 10 MB are read, one at a time, and about 10 MB of them are kept in memory, so a post with many large photos reads some of them again for each size tried. Only the attached copy is changed, not your library. A preview makes the copies afresh, up to three for each picture, and one request does all of it, so mind your host's limits on a post with very many.
 
 **With no resizer**, or where smaller copies are still too much, the pictures that fit are attached and the rest are **loaded from your website** when the email is opened, as the preview says. Those tell your web server of the opening, and change or go if the file does.
 
