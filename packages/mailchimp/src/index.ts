@@ -197,6 +197,8 @@ async function member(context: ContactServiceContext, setup: Setup, id: string):
   return null;
 }
 
+const TEXT_FIELD_BYTES = 255;
+
 /** Kept as a list of values, as a text merge field holds 255 bytes at most. */
 const written = ({ requestedAt, confirmedAt, source, textVersion, policyVersion }: Consent) =>
   JSON.stringify([requestedAt, confirmedAt, source, textVersion, ...(policyVersion === undefined ? [] : [policyVersion])]);
@@ -302,9 +304,24 @@ export function mailchimpContactService(): ContactService {
       const path = `${setup.list}/members/${hashOf(address)}`;
       const before = await member(context, setup, hashOf(address));
       const blocked = !!before && before.status !== "subscribed";
+      const groups = [...setup.newsletters.values()].map(({ group }) => group);
+      // The status is the whole audience's: lifting it must not make mailable what is not this site's.
+      if (blocked && Object.entries(before!.interests ?? {}).some(([group, on]) => on && !groups.includes(group))) {
+        throw new MailchimpError(
+          "MailchimpBlockCoversOtherGroups",
+          "Their unsubscribe also covers groups that are not this site's",
+          false,
+          undefined,
+          true,
+        );
+      }
       // A new member is "subscribed" in no group until the proof is seen to be kept. One already held
       // keeps their status, so that a failure leaves a blocked one blocked.
       const proof = Object.fromEntries(newsletters.map((name, i) => [wanted[i]!.field, written(consent[name]!)]));
+      // A longer value is cut short, so it is refused before anyone is written to.
+      if (Object.values(proof).some((value) => new TextEncoder().encode(value).length > TEXT_FIELD_BYTES)) {
+        throw new MailchimpError("MailchimpConsentNotKept", "The proof of consent does not fit in a merge field");
+      }
       await call(context, "PUT", `${path}?skip_merge_validation=true`, {
         email_address: address,
         status_if_new: "subscribed",
@@ -317,12 +334,16 @@ export function mailchimpContactService(): ContactService {
         throw new MailchimpError("MailchimpConsentNotKept", "Mailchimp did not keep the proof of consent");
       }
       // With a block to lift, the groups it was holding back, which were not just confirmed, are left.
-      const groups = [...setup.newsletters.values()].map(({ group }) => group);
       const confirmed = wanted.map(({ group }) => group);
       const interests = Object.fromEntries(
         groups.filter((group) => blocked || confirmed.includes(group)).map((group) => [group, confirmed.includes(group)]),
       );
-      await call(context, "PATCH", `${path}?skip_merge_validation=true`, { interests });
+      // The proof of a newsletter ended here goes with it.
+      const ended = [...setup.newsletters.values()].filter(({ group }) => interests[group] === false);
+      await call(context, "PATCH", `${path}?skip_merge_validation=true`, {
+        interests,
+        ...(ended.length ? { merge_fields: Object.fromEntries(ended.map(({ field }) => [field, ""])) } : {}),
+      });
       one = await member(context, setup, hashOf(address));
       if (!one) throw unexpected();
       const set = one;

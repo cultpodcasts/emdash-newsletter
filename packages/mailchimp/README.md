@@ -18,6 +18,8 @@
 
 ## Who cannot be subscribed again
 
+Their unsubscribe is from the whole audience. Where they are also in a group that is not one of this site's, signing up here again is refused (`MailchimpBlockCoversOtherGroups`) rather than making that mailable too. Tags and segments are not looked at.
+
 Mailchimp may refuse to let its API subscribe again someone who unsubscribed through its own links or complained (`MailchimpComplianceState`), or whose details were permanently deleted (`MailchimpForgotten`). They need Mailchimp's own signup form. Mailchimp also bills unsubscribed contacts.
 
 ## Settings
@@ -38,7 +40,7 @@ Written from [Mailchimp's API reference](https://mailchimp.com/developer/marketi
 
 - the names of its refusals to subscribe again, which the reference pages read do not give;
 - that the server is the ending of the API key, which they do not give either;
-- whether a proof fits in a text merge field (255 bytes; a longer one is refused as not kept), and comes back unchanged;
+- whether a proof fits in a text merge field (255 bytes; a longer one is refused before anything is written), and comes back unchanged. If Mailchimp did not keep a proof that fits, a new member would be left subscribed, in no group;
 - whether someone the API unsubscribed can be subscribed again through it, and what a `cleaned` address answers;
 - whether `total_items` and the list of members honour the group filter, and include every status when none is asked;
 - the order of a list's pages. They are counted by offset, so a change between them can repeat or skip people;

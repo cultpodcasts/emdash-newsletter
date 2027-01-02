@@ -217,17 +217,49 @@ const only = (consent: Record<string, Consent>, newsletters: string[]) =>
 const tagged = (on: number[], tags: Map<string, number>) =>
   [...tags].filter(([, tag]) => on.includes(tag)).map(([newsletter]) => newsletter);
 
-function describe(one: Subscriber, on: number[], tags: Map<string, number>, field: string): Contact {
+/** The newsletters a subscriber's proof names. The proof is on the subscriber, which Kit gives current. */
+const proven = (one: Subscriber, tags: Map<string, number>, field: string) =>
+  Object.keys(only(consentOn(one, field), [...tags.keys()]));
+
+/**
+ * Kit's lists, of a subscriber's tags among them, can be minutes behind, so the proof says what they
+ * have. `listed`, the tags as Kit lists them, counts only where there is no proof at all.
+ */
+function describe(one: Subscriber, listed: number[], tags: Map<string, number>, field: string): Contact {
   const blocked = one.state !== "active";
-  const newsletters = blocked ? [] : tagged(on, tags);
+  const kept = proven(one, tags, field);
+  const newsletters = blocked ? [] : kept.length ? kept : tagged(listed, tags);
   return { reference: String(one.id), newsletters, blocked, consent: only(consentOn(one, field), newsletters) };
 }
 
-/** Moves them to "cancelled", which is permanent as far as the API goes. */
-const cancel = (context: ContactServiceContext, id: number) => call(context, "POST", `/subscribers/${id}/unsubscribe`, {});
+/** States from which an email could still reach them: "inactive" can yet be confirmed in Kit. */
+const mailable = (one: Subscriber) => one.state === "active" || one.state === "inactive";
+
+/** Moves them to "cancelled", which is permanent as far as the API goes, and sees that it did. */
+async function cancel(context: ContactServiceContext, id: number) {
+  await call(context, "POST", `/subscribers/${id}/unsubscribe`, {});
+  const one = await byId(context, id);
+  if (one && mailable(one)) throw new KitError("KitNotCancelled", "Kit did not unsubscribe them", true);
+}
 
 const setField = (context: ContactServiceContext, one: Subscriber, field: string, value: string) =>
   call(context, "PUT", `/subscribers/${one.id}`, { email_address: one.email_address, fields: { [field]: value } });
+
+/** By its id, which needs no list of theirs: Kit answers 404 only for a tag or subscriber it has not. */
+async function untag(context: ContactServiceContext, tag: number, id: number) {
+  if (!(await call(context, "DELETE", `/tags/${tag}/subscribers/${id}`))) throw invalid("tag IDs");
+}
+
+/**
+ * The subscriber of an address, as Kit has them now. Only Kit's list finds an address, and it can be
+ * minutes behind, so null does not show that Kit does not hold them.
+ */
+async function lookUp(context: ContactServiceContext, address: string): Promise<Subscriber | null> {
+  const listed = await byAddress(context, address);
+  return listed && (await byId(context, listed.id));
+}
+
+const notDeleted = (message: string) => new KitError("KitDeletionNotAllowed", message);
 
 /** Kit as the holder of the list. Not yet used by the plugin, and never tried against Kit. */
 export function kitContactService(): ContactService {
@@ -261,12 +293,14 @@ export function kitContactService(): ContactService {
     async find(address, context) {
       const tags = tagsOf(context.settings);
       const field = fieldOf(context.settings);
-      const one = await byAddress(context, address);
-      return one && describe(one, await tagsOn(context, one.id), tags, field);
+      const one = await lookUp(context, address);
+      if (!one) return null;
+      const listed = proven(one, tags, field).length ? [] : await tagsOn(context, one.id);
+      return describe(one, listed, tags, field);
     },
 
     async exportData(address, context) {
-      const one = await byAddress(context, address);
+      const one = await lookUp(context, address);
       if (!one) return null;
       return { subscriber: one, tags: (await all(context, `/subscribers/${one.id}/tags`, "tags")) ?? [] };
     },
@@ -283,86 +317,83 @@ export function kitContactService(): ContactService {
       const held = await all(context, "/tags", "tags");
       if (!wanted.every((tag) => held?.some((one) => (one as { id?: unknown }).id === tag))) throw invalid("tag IDs");
 
-      const before = await byAddress(context, address);
-      if (before && before.state !== "active") throw notActive();
-      const on = before ? await tagsOn(context, before.id) : [];
-      const earlier = before ? only(consentOn(before, field), tagged(on, tags)) : {};
-      const proof = JSON.stringify({ ...earlier, ...consent });
-      let id = before?.id;
-      if (id === undefined) {
-        const made = await call(context, "POST", "/subscribers", { email_address: address, fields: { [field]: proof } });
-        const one = asSubscriber(made?.body["subscriber"]);
-        // Kit leaves the state of one it already holds as it was.
-        if (one.state !== "active") throw notActive();
-        id = one.id;
+      let one = await lookUp(context, address);
+      if (!one) {
+        // Not listed does not mean not held. Creating answers with the one Kit already has, unchanged,
+        // and they have just confirmed, so they may be added.
+        const made = await call(context, "POST", "/subscribers", { email_address: address });
+        one = await byId(context, asSubscriber(made?.body["subscriber"]).id);
       }
-      // Read back, and written again where it differs: the proof is kept before a tag makes them mailable.
-      let one = await byId(context, id);
-      if (one && one.fields?.[field] !== proof) {
+      if (!one) throw unexpected();
+      if (one.state !== "active") throw notActive();
+      const { id } = one;
+      // Read from the subscriber, not from their listed tags, so that a signup just before is not lost.
+      const proof = JSON.stringify({ ...only(consentOn(one, field), [...tags.keys()]), ...consent });
+      // Written and read again where it differs: the proof is kept before a tag makes them mailable.
+      if (one.fields?.[field] !== proof) {
         await setField(context, one, field, proof);
         one = await byId(context, id);
       }
       if (!one) throw unexpected();
       if (one.state !== "active") throw notActive();
       if (one.fields?.[field] !== proof) throw new KitError("KitConsentNotKept", "Kit did not keep the proof of consent");
+      // Kit answers each with the tag added, or already there; its list of their tags lags behind.
       for (const tag of wanted) {
         if (!(await call(context, "POST", `/tags/${tag}/subscribers/${id}`, {}))) throw invalid("tag IDs");
       }
       one = await byId(context, id);
       if (!one) throw unexpected();
       if (one.state !== "active") throw notActive();
-      const now = await tagsOn(context, id);
-      if (!wanted.every((tag) => now.includes(tag))) throw unexpected();
-      return describe(one, now, tags, field);
+      return describe(one, wanted, tags, field);
     },
 
     async unsubscribe(reference, newsletter, context) {
       const tags = tagsOf(context.settings);
       const field = fieldOf(context.settings);
-      const tag = newsletter === null ? null : tagFor(tags, newsletter);
+      if (newsletter !== null) tagFor(tags, newsletter);
       const done = newsletter === null ? "unsubscribed-all" : "unsubscribed";
       // It goes into the URL, so only what `find` and `recipients` give.
       if (!/^[1-9]\d{0,14}$/.test(reference)) return done;
       const one = await byId(context, reference);
       if (!one) return done;
-      const ours = (await tagsOn(context, one.id)).filter((id) => [...tags.values()].includes(id));
-      const ending = tag === null ? ours : ours.filter((id) => id === tag);
-      const left = tagged(
-        ours.filter((id) => !ending.includes(id)),
-        tags,
-      );
+      const kept = proven(one, tags, field);
+      const listed = tagged(await tagsOn(context, one.id), tags);
+      const ending = newsletter === null ? [...tags.keys()] : [newsletter];
+      // Someone already cancelled has nothing left, whatever a list still shows.
+      const left = mailable(one) ? (kept.length ? kept : listed).filter((name) => !ending.includes(name)) : [];
       // Ending the last one, one at a time, is the same as ending all of them.
-      const noneLeft = !left.length && (tag === null || ending.length > 0);
+      const noneLeft = !left.length && (newsletter === null || kept.includes(newsletter) || listed.includes(newsletter));
       // The block first and the tags last, so that a run that fails part way is done again by a repeat.
-      if (noneLeft && one.state === "active") await cancel(context, one.id);
-      if (ending.length || noneLeft) {
+      if (noneLeft && mailable(one)) await cancel(context, one.id);
+      if (noneLeft || kept.some((name) => ending.includes(name))) {
         await setField(context, one, field, JSON.stringify(only(consentOn(one, field), left)));
       }
-      for (const id of ending) await call(context, "DELETE", `/tags/${id}/subscribers/${one.id}`);
-      return tag !== null && left.length ? "unsubscribed" : "unsubscribed-all";
+      // Taken off whether or not Kit lists the tag yet.
+      for (const name of ending) await untag(context, tagFor(tags, name), one.id);
+      return newsletter !== null && !noneLeft ? "unsubscribed" : "unsubscribed-all";
     },
 
     async suppress(address, context) {
-      // One Kit does not hold is not added, and one not active is already left alone.
-      const one = await byAddress(context, address);
-      if (one?.state === "active") await cancel(context, one.id);
+      // One Kit does not hold is not added. One it does not list yet cannot be found to be blocked.
+      const one = await lookUp(context, address);
+      if (one && mailable(one)) await cancel(context, one.id);
     },
 
     async erase(address, context) {
       const tags = tagsOf(context.settings);
       const field = fieldOf(context.settings);
-      const one = await byAddress(context, address);
-      if (!one) return;
-      // What can be removed is, before saying that the rest cannot.
-      if (one.state === "active") await cancel(context, one.id);
-      if (one.fields?.[field]) await setField(context, one, field, "");
-      for (const id of await tagsOn(context, one.id)) {
-        if ([...tags.values()].includes(id)) await call(context, "DELETE", `/tags/${id}/subscribers/${one.id}`);
+      const one = await lookUp(context, address);
+      // Never reported as done: the API deletes no one, and its list may not show them yet.
+      if (!one) {
+        throw notDeleted(
+          "Kit does not list this address, which can take some minutes: check for it in Kit's own screens, and delete it there",
+        );
       }
-      throw new KitError(
-        "KitDeletionNotAllowed",
-        "Kit's API cannot delete a subscriber: delete them in Kit's own screens",
-      );
+      // What can be removed is, before saying that the rest cannot.
+      if (mailable(one)) await cancel(context, one.id);
+      if (one.fields?.[field]) await setField(context, one, field, "");
+      for (const tag of tags.values()) await untag(context, tag, one.id);
+      throw notDeleted("Kit's API cannot delete a subscriber: delete them in Kit's own screens");
     },
 
     async recipients(newsletter, { limit, cursor }, context) {

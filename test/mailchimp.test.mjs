@@ -137,7 +137,7 @@ test("mailchimp: keeps proof of consent or adds no one to a group", async () => 
   long.weekly.policyVersion = "p".repeat(300);
   const { service, context, fake } = setUp();
   await assert.rejects(service.activate(ADA, long, context), { name: "MailchimpConsentNotKept" });
-  assert.deepEqual(fake.held().interests, {});
+  assert.equal(writes(fake), 0);
 
   // A proof of the sizes the plugin gives fits.
   const real = {
@@ -163,6 +163,28 @@ test("mailchimp: leaves groups that are not the site's alone", async () => {
   fake.held().interests.g9 = true;
   await service.unsubscribe(reference, null, context);
   assert.equal(fake.held().interests.g9, true);
+});
+
+test("mailchimp: does not lift a block that covers groups not the site's", async () => {
+  const { service, context, fake } = setUp();
+  await service.activate(ADA, proof("weekly"), context);
+  fake.held().interests.g9 = true;
+  await service.suppress(ADA, context);
+  const written = writes(fake);
+  await assert.rejects(service.activate(ADA, proof("weekly"), context), {
+    name: "MailchimpBlockCoversOtherGroups",
+    resubscribeAtService: true,
+  });
+  assert.equal(writes(fake), written);
+  assert.equal(fake.held().status, "unsubscribed");
+});
+
+test("mailchimp: lifting a block drops the proof of newsletters not confirmed again", async () => {
+  const { service, context, fake } = setUp();
+  await service.activate(ADA, proof("weekly", "monthly"), context);
+  await service.suppress(ADA, context);
+  await service.activate(ADA, proof("weekly"), context);
+  assert.equal(fake.held().merge_fields.CONSMONTH, "");
 });
 
 test("mailchimp: refuses bad settings without calling Mailchimp", async () => {

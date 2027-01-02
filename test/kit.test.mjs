@@ -16,6 +16,9 @@ function fakeKit() {
   let nextId = 1;
   const json = (status, body) => new Response(JSON.stringify(body), { status });
   const shown = ({ tags: _, ...one }) => structuredClone(one);
+  /** Kit's lists can be behind its writes: while held back they show what was there. */
+  let behind = null;
+  const listedNow = () => behind ?? subscribers;
   /** As documented: a field the account does not have is ignored. */
   const write = (one, given = {}) => {
     for (const [key, value] of Object.entries(given)) if (fields.some((f) => f.key === key)) one.fields[key] = value;
@@ -46,7 +49,7 @@ function fakeKit() {
     if (pathname === "/v4/tags") return paged(tags, searchParams, "tags");
     if (pathname === "/v4/subscribers" && method === "GET") {
       const address = searchParams.get("email_address");
-      const one = subscribers.get(address);
+      const one = listedNow().get(address);
       return paged(one ? [shown(one)] : [], searchParams, "subscribers");
     }
     if (pathname === "/v4/subscribers" && method === "POST") {
@@ -61,7 +64,7 @@ function fakeKit() {
       const tag = Number(match[1]);
       if (!tags.some((t) => t.id === tag)) return notFound();
       const status = searchParams.get("status") ?? "active";
-      const members = [...subscribers.values()].filter((one) => one.tags.has(tag) && (status === "all" || one.state === status));
+      const members = [...listedNow().values()].filter((one) => one.tags.has(tag) && (status === "all" || one.state === status));
       return paged(members.map(shown), searchParams, "subscribers");
     }
     if ((match = /^\/v4\/tags\/(\d+)\/subscribers\/(\d+)$/.exec(pathname))) {
@@ -78,7 +81,8 @@ function fakeKit() {
     if ((match = /^\/v4\/subscribers\/(\d+)(\/tags|\/unsubscribe)?$/.exec(pathname))) {
       const one = byId(match[1]);
       if (!one) return notFound();
-      if (match[2] === "/tags") return paged([...one.tags].map((id) => tags.find((t) => t.id === id)), searchParams, "tags");
+      const listed = [...listedNow().values()].find((other) => other.id === one.id);
+      if (match[2] === "/tags") return paged([...(listed?.tags ?? [])].map((id) => tags.find((t) => t.id === id)), searchParams, "tags");
       if (match[2] === "/unsubscribe") {
         one.state = "cancelled";
         return new Response(null, { status: 204 });
@@ -88,7 +92,10 @@ function fakeKit() {
     }
     return json(422, { errors: ["bad request"] });
   };
-  return { subscribers, requests, fields, tags, fetch };
+  const holdLists = () => {
+    behind = new Map([...subscribers].map(([address, one]) => [address, structuredClone(one)]));
+  };
+  return { subscribers, requests, fields, tags, fetch, holdLists, catchUp: () => (behind = null) };
 }
 
 const setUp = (settings = SETTINGS, fake = fakeKit()) => ({
@@ -162,6 +169,48 @@ test("kit: an unsubscribe that failed at any step is finished by a repeat", asyn
     await service.unsubscribe(reference, "weekly", context);
     const held = fake.subscribers.get(ADA);
     assert.deepEqual([held.state, held.tags.size, held.fields.newsletter_consent], ["cancelled", 0, "{}"], `request ${failing}`);
+  }
+});
+
+test("kit: an erase is never reported as done while Kit's list is behind", async () => {
+  const { service, context, fake } = setUp();
+  fake.holdLists();
+  await service.activate(ADA, proof("weekly"), context);
+  await assert.rejects(service.erase(ADA, context), { name: "KitDeletionNotAllowed", message: /does not list/ });
+  fake.catchUp();
+  await assert.rejects(service.erase(ADA, context), { name: "KitDeletionNotAllowed", message: /cannot delete/ });
+  const held = fake.subscribers.get(ADA);
+  assert.deepEqual([held.state, held.tags.size, held.fields.newsletter_consent], ["cancelled", 0, ""]);
+});
+
+test("kit: unsubscribing takes a tag off that Kit does not list yet", async () => {
+  const { service, context, fake } = setUp();
+  const { reference } = await service.activate(ADA, proof("monthly"), context);
+  fake.holdLists();
+  await service.activate(ADA, proof("weekly"), context);
+  assert.equal(await service.unsubscribe(reference, "weekly", context), "unsubscribed");
+  assert.deepEqual([...fake.subscribers.get(ADA).tags], [4]);
+  assert.equal(fake.subscribers.get(ADA).state, "active");
+  assert.equal(await service.unsubscribe(reference, "monthly", context), "unsubscribed-all");
+  assert.deepEqual([fake.subscribers.get(ADA).state, fake.subscribers.get(ADA).tags.size], ["cancelled", 0]);
+});
+
+test("kit: a second signup while the lists are behind keeps the first one's proof", async () => {
+  const { service, context, fake } = setUp();
+  fake.holdLists();
+  await service.activate(ADA, proof("weekly"), context);
+  const contact = await service.activate(ADA, proof("monthly"), context);
+  assert.deepEqual([...contact.newsletters].sort(), ["monthly", "weekly"]);
+  assert.deepEqual(contact.consent, proof("weekly", "monthly"));
+});
+
+test("kit: a report also ends a subscriber not yet confirmed in Kit", async () => {
+  for (const end of ["suppress", "erase"]) {
+    const { service, context, fake } = setUp();
+    await service.activate(ADA, proof("weekly"), context);
+    fake.subscribers.get(ADA).state = "inactive";
+    await service[end](ADA, context).catch(() => {});
+    assert.equal(fake.subscribers.get(ADA).state, "cancelled", end);
   }
 });
 

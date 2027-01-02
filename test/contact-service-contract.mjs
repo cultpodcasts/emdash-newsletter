@@ -125,12 +125,14 @@ export function contactServiceContract(name, setUp, { resubscribes = true, delet
 
   contract("erases, safely repeated", async ({ service, context }) => {
     const { reference } = await service.activate(ADA, proof("weekly"), context);
-    await service.erase(BOB, context);
     if (deletes) {
+      await service.erase(BOB, context);
       await service.erase(ADA, context);
       await service.erase(ADA, context);
       assert.equal(await service.find(ADA, context), null);
     } else {
+      // One that cannot delete cannot tell either that it holds nothing, so neither is reported done.
+      await assert.rejects(service.erase(BOB, context), { retryable: false });
       await assert.rejects(service.erase(ADA, context), { retryable: false });
       await assert.rejects(service.erase(ADA, context), { retryable: false });
       assert.deepEqual(await service.find(ADA, context), { reference, newsletters: [], blocked: true, consent: {} });
