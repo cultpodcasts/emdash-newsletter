@@ -688,8 +688,8 @@ export async function runSend(
   if (!settled) {
     // Said on the send. Only a move that fails counts towards pausing it: a long one is getting on.
     const changes = records.failure
-      ? stalledFrom(current.value, `delivery records could not be moved to the subscriber database (${records.failure})`)
-      : { stalls: 0, problem: "delivery records are still being moved to the subscriber database; sending starts when all are there" };
+      ? stalledFrom(current.value, `delivery records could not be moved to the database that holds the list (${records.failure})`)
+      : { stalls: 0, problem: "the list or its delivery records are still being moved between databases; sending starts when all are there" };
     await sends.compareAndSet(id, current.revision, { ...current.value, ...changes });
     return { sent: 0, failed: 0 };
   }

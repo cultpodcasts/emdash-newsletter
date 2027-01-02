@@ -3,11 +3,14 @@
  * a send's place in the list. It goes where the list goes: the plugin's EmDash storage, or the
  * separate subscriber database, so that the site's database then holds nothing about a subscriber.
  *
- * A separate database can be given to a site that already has records in its own storage. They are
- * moved across, and until none is left nothing is sent: a claim not moved yet would be missed, and
- * the email sent a second time.
+ * While the list is being moved (move.ts) they stay where they were, and nothing is sent. Once it
+ * has moved they follow, and until none is left nothing is sent: a claim not moved yet would be
+ * missed, and the email sent a second time. A site whose list is already in a separate database may
+ * still have some from an earlier build, which follow in the same way.
  */
 import type { PluginContext, StorageCollection } from "emdash";
+import type { Location } from "./external-store.js";
+import { otherSide } from "./move.js";
 import type { Cleanup } from "./person.js";
 import type { Delivery, Send } from "./send.js";
 
@@ -57,6 +60,8 @@ export interface DeliveryRecords {
 /** What a send holds in place of a position kept in the separate database. It names nobody. */
 const REFERENCE = "ref:";
 const PAGE_SIZE = 100;
+/** Moved to the site's own storage one query each, so few at a time. */
+const BACK_PAGE_SIZE = 5;
 /** Longer than one mover takes. */
 const MOVE_LEASE_MS = 2 * 60_000;
 
@@ -107,14 +112,11 @@ function guarded(collection: RecordCollection, call: <T>(work: () => Promise<T>)
   };
 }
 
-/**
- * The records of a site with a separate database. `heldHere` says whether the list is still in the
- * site's own storage (external-store.ts), in which case its records stay there with it.
- */
+/** The records of a site with a separate database. `location` says where the list is (external-store.ts). */
 export function separateRecords(
   ctx: PluginContext,
   external: ExternalRecords,
-  heldHere: () => Promise<boolean>,
+  location: () => Promise<Location>,
   call: <T>(work: () => Promise<T>) => Promise<T>,
 ): DeliveryRecords {
   const deliveries = guarded(external.deliveries, call);
@@ -122,8 +124,15 @@ export function separateRecords(
   const positions = guarded(external.positions, call);
   const own = siteRecords(ctx);
 
+  /** Whether the records are in the site's own storage: with the list, or where it is moving from. */
+  const inSite = async () => {
+    const { at, move, both } = await location();
+    if (both) return true;
+    return (move && !move.switched ? otherSide(at) : at) === "site";
+  };
+
   const savePosition = async (position: string | null) => {
-    if (position === null || (await heldHere())) return position;
+    if (position === null || (await inSite())) return position;
     const id = crypto.randomUUID();
     await positions.compareAndSet(id, null, { position });
     return REFERENCE + id;
@@ -204,28 +213,62 @@ export function separateRecords(
     return true;
   };
 
+  /** The other way, once the list has moved to the site's own storage. */
+  const moveBack = async (pages: number) => {
+    let left = pages;
+    for (const [name, source] of [["deliveries", deliveries], ["cleanups", cleanups]] as const) {
+      const mine = stored<object>(ctx, name);
+      let more = true;
+      while (more) {
+        const page = await source.query({ limit: BACK_PAGE_SIZE });
+        if (!page.items.length) break;
+        if (left-- <= 0) return false;
+        // Added only where absent, and before it is deleted.
+        for (const { id, data } of page.items) await mine.compareAndSet(id, null, data);
+        await source.deleteMany(page.items.map(({ id }) => id));
+        more = page.hasMore;
+      }
+    }
+    return true;
+  };
+
+  /** Runs one move of records in its turn. */
+  const inTurn = async (now: number, work: () => Promise<boolean>) => {
+    const done = await takeTurn(now);
+    if (!done) return false;
+    try {
+      return await work();
+    } finally {
+      await done();
+    }
+  };
+
   let failure: string | undefined;
 
   return {
     deliveries: through<Delivery>(async () =>
-      (await heldHere()) ? own.deliveries : (deliveries as unknown as Collection<Delivery>),
+      (await inSite()) ? own.deliveries : (deliveries as unknown as Collection<Delivery>),
     ),
-    cleanups: through<Cleanup>(async () => ((await heldHere()) ? own.cleanups : (cleanups as unknown as Collection<Cleanup>))),
+    cleanups: through<Cleanup>(async () => ((await inSite()) ? own.cleanups : (cleanups as unknown as Collection<Cleanup>))),
 
     async settled(now, pages = 1) {
       failure = undefined;
       try {
-        if (await heldHere()) return true;
+        const { at, move: moving, both } = await location();
+        // Nothing is to be sent while the list is in two places.
+        if (moving && !moving.switched) return false;
+        if (both) return true;
+        if (at === "site") {
+          // Left behind only by a move back, which is over once the old copy is deleted.
+          if (!moving) return true;
+          const counts = [deliveries.count(), cleanups.count()];
+          if ((await Promise.all(counts)).every((count) => !count)) return true;
+          return await inTurn(now, () => moveBack(pages));
+        }
         await movePositions(now);
         const counts = [stored(ctx, "deliveries").count(), stored(ctx, "cleanups").count()];
         if ((await Promise.all(counts)).every((count) => !count)) return true;
-        const done = await takeTurn(now);
-        if (!done) return false;
-        try {
-          return await move(now, pages);
-        } finally {
-          await done();
-        }
+        return await inTurn(now, () => move(now, pages));
       } catch (error) {
         failure = error instanceof Error ? error.name : "unknown";
         ctx.log.error("newsletter delivery records could not be moved", { error: failure });
@@ -237,11 +280,11 @@ export function separateRecords(
       return failure;
     },
 
-    apart: async () => !(await heldHere()),
+    apart: async () => !(await inSite()),
 
     async sweepPositions(now) {
       try {
-        if (await heldHere()) return;
+        if (await inSite()) return;
         const ids: string[] = [];
         let cursor: string | undefined;
         do {
@@ -273,6 +316,9 @@ export function separateRecords(
 
     async position(saved) {
       if (!saved?.startsWith(REFERENCE)) return saved;
+      // A list moved back to the site's own storage is started again.
+      const { at, move: moving } = await location();
+      if (moving?.switched && at === "site") return null;
       const found = await positions.getVersioned(saved.slice(REFERENCE.length));
       return (found?.value as { position?: string } | undefined)?.position ?? null;
     },

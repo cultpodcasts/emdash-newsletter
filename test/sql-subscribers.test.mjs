@@ -11,6 +11,7 @@ import { runMigrations } from "emdash/db";
 import { createDialect } from "emdash/db/sqlite";
 import { createSettingsAccess, OptionsRepository, PluginStorageRepository } from "emdash/internal/plugins/host";
 import { Kysely } from "kysely";
+import { across, copyRecord } from "../packages/core/dist/move.js";
 import { builtinSubscribers } from "../packages/core/dist/builtin-subscribers.js";
 import { resolveOptions } from "../packages/core/dist/options.js";
 import { unsubscribeLinks } from "../packages/core/dist/unsubscribe.js";
@@ -161,7 +162,7 @@ async function site(subscriberStore, options, more = {}, transport = {}) {
     data: { title: "Weekly summary", content: [block("The first words")] },
     publishedAt: "2030-01-01T00:00:00.000Z",
   });
-  const plugin = createNewsletterPlugin(options, { transports: [fake], now: () => clock.now, subscriberStore, ...more });
+  const plugin = createNewsletterPlugin(options, { transports: [fake], now: () => clock.now, ...(subscriberStore ? { subscriberStore } : {}), ...more });
   const record = (level) => (message, data) => logs.push(`${level} ${message} ${JSON.stringify(data)}`);
   const cron = {
     list: async () => scheduled,
@@ -213,15 +214,15 @@ async function site(subscriberStore, options, more = {}, transport = {}) {
   const send = async () => (await sends.query({})).items[0].data;
   const records = (name) => new PluginStorageRepository(db, PLUGIN_ID, name, plugin.storage[name].indexes);
   /** A signed-in admin, as the Subscribers page asks for. */
-  const person = async (action_id, address) =>
+  const person = async (action_id, address, value = { address }) =>
     (
       await manager.invokeRoute(PLUGIN_ID, "admin", {
         request: new Request(`${SITE}/_emdash/api/plugins/${PLUGIN_ID}/admin`, { method: "POST", headers: { "x-emdash-request": "1" } }),
         user: { id: "admin-1", email: "admin@example.com", name: "Admin", role: 50, createdAt: new Date().toISOString() },
-        body: { page: "/subscribers", type: "block_action", action_id, value: { address } },
+        body: { page: "/subscribers", type: "block_action", action_id, value },
       })
     ).data;
-  return { manager, fake, clock, logs, post, invoke, signup, subscribe, admin, approve, send, run, own, policy, records, person, sends };
+  return { manager, fake, clock, logs, post, invoke, signup, confirm, subscribe, admin, approve, send, run, own, policy, records, person, sends };
 }
 
 test("plugin on libSQL: signups are kept there, and a round-up run twice at once reaches each reader once", async () => {
@@ -333,15 +334,15 @@ async function switched(store) {
   return { ...s, own: s.own, ownList: own, unsubscribeAll };
 }
 
-test("plugin on libSQL: while the site's own storage holds the list, it stays there and nothing is added or sent", async () => {
+test("plugin on libSQL: while the site's own storage holds the list, it stays there and stays in use", async () => {
   const store = subscriberStore(connect(), { dataLocation: "Frankfurt" });
   const s = await switched(store);
   const text = await textOf(s);
   assert.match(text, /ourselves, in this website's own database\./);
   assert.doesNotMatch(text, /connect to for that purpose|Frankfurt|mailing list database/);
 
-  assert.equal((await s.signup("new@example.org")).status, 503);
-  assert.equal(s.fake.sent.length, 0);
+  assert.ok((await s.signup("new@example.org")).success);
+  assert.equal(s.fake.sent.length, 1);
 
   assert.equal((await s.unsubscribeAll()).data.status, 200);
   assert.deepEqual(await s.ownList.suppression(EMAIL), { unsubscribed: true, reported: null });
@@ -349,7 +350,7 @@ test("plugin on libSQL: while the site's own storage holds the list, it stays th
 
   s.clock.now += 8 * 24 * 60 * 60 * 1000;
   await s.run("purge-unconfirmed");
-  assert.equal(await s.own.count(), 1, "the unconfirmed one is gone, the unsubscribe remains");
+  assert.equal(await s.own.count(), 1, "the unconfirmed ones are gone, the unsubscribe remains");
 });
 
 test("plugin on libSQL: with records in both databases neither is used, and the privacy text names both", async () => {
@@ -549,7 +550,7 @@ test("plugin on libSQL: while moving fails, the waiting send says why and pauses
   });
   down = true;
   await s.run("send-roundup");
-  assert.match((await s.send()).problem, /could not be moved to the subscriber database/);
+  assert.match((await s.send()).problem, /could not be moved to the database that holds the list/);
   assert.equal((await s.send()).status, "sending");
   for (let n = 0; n < 9; n++) await s.run("send-roundup");
   assert.equal((await s.send()).status, "paused");
@@ -1053,4 +1054,237 @@ nodeTest("the record on Cloudflare D1, stood in for by local SQLite", { skip: NA
       }),
     }),
   );
+});
+
+const MINUTES = 60_000;
+const COPY = "newsletter_subscribers";
+
+/** Runs the send task until the page says the list has moved. */
+async function moved(s) {
+  s.clock.now += 3 * MINUTES;
+  for (let n = 0; n < 60; n++) {
+    await s.run("send-roundup");
+    if (/every record was copied and checked/.test(await listPage(s))) return;
+  }
+  assert.fail("the move did not finish");
+}
+
+const listPage = async (s) => JSON.stringify(await s.person("page_load", undefined, {}));
+const startMove = (s, to) => s.person("move-list", undefined, { to });
+const deleteOld = async (s) => {
+  await s.person("delete-old-copy", undefined, {});
+  for (let n = 0; n < 30; n++) await s.run("send-roundup");
+  assert.match(await listPage(s), /Move the list to/);
+};
+
+const unsubscribeLink = async (email) => {
+  const vaults = await openVaults();
+  const where = { url: (path) => SITE + path, pagePath: "/newsletter" };
+  const links = await unsubscribeLinks(vaults[0], where, { subscriber: await idOf(email), newsletter: null });
+  return new URL(links.headers["List-Unsubscribe"].slice(1, -1)).search;
+};
+const leave = async (s, email) =>
+  assert.equal((await s.invoke("unsubscribe", undefined, "POST", await unsubscribeLink(email))).data.status, 200);
+
+const tokenIn = (s, email) =>
+  s.fake.sent.findLast(({ message }) => message.to === email).message.text.match(/token=([A-Za-z0-9_-]{43})/)[1];
+const confirmed = async (s, token) => assert.equal((await s.confirm(token)).data.status, 303);
+
+const site_ = (s) => builtinSubscribers(s.own, resolveOptions(), { now: () => s.clock.now, vaults: s.vaults });
+const external_ = (s, store) => builtinSubscribers(store, resolveOptions(), { now: () => s.clock.now, vaults: s.vaults });
+
+/** The moves' two directions: a site with its list on the side it starts from. */
+async function movable(from, { options = { sendBatchSize: 2 }, wrap = (store) => store, bounce = [] } = {}) {
+  const store = subscriberStore(connect(fileUrl()));
+  const transport = { webhook: async () => bounce.map((address) => ({ address, type: "bounce" })) };
+  let s;
+  if (from === "external") s = await site(wrap(store), options, {}, transport);
+  else {
+    // Put in the site's storage by a build with no separate database.
+    s = await site(wrap(store), options, {}, transport);
+    s.vaults = await openVaults();
+    const list = site_(s);
+    const { token } = await list.signup({ email: "first@example.org", newsletters: ["weekly"], source: "json" });
+    await list.confirm(token);
+  }
+  s.vaults = await openVaults();
+  if (from === "external") await s.subscribe("first@example.org");
+  return { ...s, store, to: from === "site" ? "external" : "site" };
+}
+
+for (const from of ["site", "external"]) {
+  test(`plugin on libSQL: a live move from the ${from} database keeps signups, unsubscribes and reports`, async () => {
+    const bounce = [];
+    const s = await movable(from, { bounce });
+    for (const name of ["leaver", "during", "bouncer", "kept", "second"]) await s.subscribe(`${name}@example.org`);
+    await s.subscribe("gone@example.org");
+    await leave(s, "gone@example.org");
+    await s.signup("waiting@example.org");
+    const waiting = tokenIn(s, "waiting@example.org");
+    const emails = s.fake.sent.length;
+    const source = from === "site" ? site_(s) : external_(s, s.store);
+    const target = from === "site" ? external_(s, s.store) : site_(s);
+    const proof = (await source.held("kept@example.org"))[0];
+
+    await startMove(s, s.to);
+    assert.match(await listPage(s), /Moving the list to/);
+    assert.equal(s.fake.sent.length, emails, "the move sends nothing");
+
+    // With some records moved and some not.
+    await s.subscribe("new@example.org");
+    await confirmed(s, waiting);
+    await leave(s, "leaver@example.org");
+    await leave(s, "first@example.org");
+    bounce.push("bouncer@example.org", "stranger@example.org");
+    assert.equal((await s.invoke("email-events", new Uint8Array(), "POST", "?transport=fake")).data.status, 200);
+    await s.run("send-roundup");
+    await leave(s, "during@example.org");
+    await moved(s);
+
+    for (const email of ["leaver", "first", "during", "gone"].map((name) => `${name}@example.org`)) {
+      assert.deepEqual(await target.suppression(email), { unsubscribed: true, reported: null }, email);
+    }
+    for (const email of ["bouncer@example.org", "stranger@example.org"]) {
+      assert.equal((await target.suppression(email)).reported, "bounce", email);
+    }
+    for (const email of ["kept", "second", "new", "waiting"].map((name) => `${name}@example.org`)) {
+      assert.deepEqual(Object.keys((await target.held(email))[0].subscriptions), ["weekly"], email);
+    }
+    assert.deepEqual((await target.held("kept@example.org"))[0], proof, "with its proof of consent");
+    assert.deepEqual(await target.counts(), { confirmed: 4, unconfirmed: 0, notEmailed: 6 });
+
+    await deleteOld(s);
+    assert.equal(from === "site" ? await s.own.count() : await s.store.count(), 0);
+    await leave(s, "kept@example.org");
+    assert.equal((await target.suppression("kept@example.org")).unsubscribed, true);
+    await s.subscribe("after@example.org");
+    assert.equal((await target.held("after@example.org")).length, 1);
+  });
+
+  test(`plugin on libSQL: a send part done is held while the list moves from the ${from} database, then reaches each reader once`, async () => {
+    const s = await movable(from, { options: { sendBatchSize: 1 } });
+    const readers = ["first@example.org", ...READERS];
+    for (const email of READERS) await s.subscribe(email);
+    s.clock.now += MINUTES;
+    s.fake.sent.length = 0;
+    await s.approve();
+    await s.run("send-roundup");
+    assert.equal(s.fake.sent.length, 1);
+
+    await startMove(s, s.to);
+    await s.run("send-roundup");
+    await s.admin({ type: "block_action", action_id: "send", value: { id: (await s.sends.query({})).items[0].id } });
+    assert.equal(s.fake.sent.length, 1, "nothing is sent while the list is moving");
+    await moved(s);
+    for (let n = 0; n < 20; n++) await s.run("send-roundup");
+    assert.equal((await s.send()).status, "sent");
+    for (const email of readers) assert.equal(sentTo(s, email), 1, email);
+    const there = from === "site" ? await s.store.records.deliveries.count() : await s.records("deliveries").count();
+    assert.equal(there, readers.length, "the delivery records went with the list");
+    await deleteOld(s);
+    assert.equal(from === "site" ? await s.records("deliveries").count() : await s.store.records.deliveries.count(), 0);
+  });
+}
+
+for (const from of ["site", "external"]) {
+  test(`plugin on libSQL: deleting the old copy of the ${from} database part way through a send does not strand it`, async () => {
+    const s = await movable(from, { options: { sendBatchSize: 1 } });
+    for (const email of READERS) await s.subscribe(email);
+    await startMove(s, s.to);
+    await moved(s);
+    s.clock.now += MINUTES;
+    s.fake.sent.length = 0;
+    await s.approve();
+    // Far enough on that the send's place is in the new database's part of the list.
+    for (let n = 0; n < 20 && s.fake.sent.length < 2; n++) await s.run("send-roundup");
+    assert.equal((await s.send()).status, "sending", "part done");
+    await deleteOld(s);
+    for (let n = 0; n < 30; n++) await s.run("send-roundup");
+    assert.equal((await s.send()).status, "sent");
+    for (const email of ["first@example.org", ...READERS]) assert.equal(sentTo(s, email), 1, email);
+  });
+}
+
+test("plugin on libSQL: a move does not switch while the new database counts fewer records than were copied", async () => {
+  let short = true;
+  const wrap = (store) => ({
+    ...store,
+    count: async (where) => (short && where?.status?.in?.includes("removed") ? 0 : store.count(where)),
+  });
+  const s = await movable("site", { wrap });
+  await startMove(s, "external");
+  s.clock.now += 3 * MINUTES;
+  for (let n = 0; n < 10; n++) await s.run("send-roundup");
+  assert.doesNotMatch(await listPage(s), /every record was copied and checked/);
+  short = false;
+  await moved(s);
+});
+
+test("plugin on libSQL: a move stopped part way is taken up again, and an unsubscribe during a copy holds", async () => {
+  let failing = false;
+  let during = null;
+  const wrap = (store) => ({
+    ...store,
+    async compareAndSet(id, revision, value) {
+      if (failing && revision === null) {
+        failing = false;
+        throw new Error("gone");
+      }
+      if (during?.id === id && revision === null) {
+        const { work } = during;
+        during = null;
+        await work();
+      }
+      return store.compareAndSet(id, revision, value);
+    },
+  });
+  const s = await movable("site", { options: { sendBatchSize: 1 }, wrap });
+  await s.subscribe("one@example.org");
+  await s.subscribe("two@example.org");
+  // The admin's button moves a batch at once, which fails here.
+  failing = true;
+  await startMove(s, "external");
+  assert.equal(await s.store.count(), 0, "the copy failed, with its record marked as being moved");
+  assert.equal(await s.own.count({ status: "moving" }), 1);
+
+  during = { id: await idOf("two@example.org"), work: () => leave(s, "two@example.org") };
+  await moved(s);
+  assert.equal(during, null);
+  const target = external_(s, s.store);
+  assert.deepEqual(await target.suppression("two@example.org"), { unsubscribed: true, reported: null });
+  assert.deepEqual(await target.counts(), { confirmed: 2, unconfirmed: 0, notEmailed: 1 });
+});
+
+test("libSQL: a request that began before a move follows what has been moved", async () => {
+  const [from, to] = [subscriberStore(connect()), subscriberStore(connect())];
+  const record = { status: "unsubscribed", keyId: "k" };
+  const id = "a".repeat(64);
+  await from.compareAndSet(id, null, record);
+  const before = across(from, to, false);
+  const held = await before.getVersioned(id);
+
+  await copyRecord(from, to, id);
+  await copyRecord(from, to, id);
+  assert.equal((await before.compareAndSet(id, held.revision, { ...record, reason: "bounce" })).applied, false);
+  const now = await before.getVersioned(id);
+  assert.deepEqual(now.value, record);
+  assert.equal((await before.compareAndSet(id, null, record)).applied, false);
+  assert.equal((await before.compareAndDelete(id, now.revision)).applied, true);
+  // A copy still on its way cannot put it back.
+  await copyRecord(from, to, id);
+  assert.equal(await before.getVersioned(id), null);
+  assert.equal((await across(from, to, true).getVersioned(id)), null);
+
+  const other = "b".repeat(64);
+  assert.equal((await across(from, to, true).compareAndSet(other, null, record)).applied, true);
+  assert.equal((await before.compareAndSet(other, null, record)).applied, false, "not made twice");
+  assert.equal(await from.count({ status: "unsubscribed" }), 0);
+});
+
+test("plugin on libSQL: without its store, a site whose list was moved away says it is unavailable", async () => {
+  const s = await site(undefined);
+  await s.records("counters").put("list-location", { at: "external" });
+  assert.equal((await s.signup(EMAIL)).status, 503);
+  assert.equal(await s.own.count(), 0);
+  assert.equal(s.fake.sent.length, 0);
 });
